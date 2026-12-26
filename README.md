@@ -41,6 +41,19 @@ Bookmarks and history are stored locally as JSON; a corrupted data file falls ba
 
 ![Hampa home page](assets/tangkapan-beranda.png)
 
+## Measured memory
+
+Measured on an i5-8265U laptop with 8 GB RAM on 26 December 2026, counting the private memory of the Hampa process tree (shell plus its own WebView2 processes), the same number the toolbar RAM meter shows. Both versions opened the same session: home page plus Wikipedia, GitHub, and Mozilla tabs, each tab clicked awake and left to settle.
+
+| | v0.1.0 | v0.2.0 |
+| --- | ---: | ---: |
+| Executable size | 640 KB | 645.5 KB |
+| Home page, 3 tabs asleep | 261 MB, 13 processes | 176 MB, 8 processes |
+| All tabs clicked awake, settled | 535 MB, 16 processes | 453–459 MB, 10 processes |
+| Window startup | about 1.6 s | about 1.7 s |
+
+In v0.2.0 at most 3 tabs stay awake, so the home tab went back to sleep while the three sites stayed open; v0.1.0 kept all four awake. The shell itself uses about 4 MB of private memory; the rest is WebView2. For size comparison, Madify's executable is about 1.4–1.6 MB with a 2.1 MB installer, so Hampa's single executable is more than twice as small. A same-machine RAM comparison against Madify has not been measured yet and is not claimed here.
+
 ## Installation
 
 Requirements: Windows 10 or 11 with the WebView2 Runtime (included with Windows 11). Hampa is currently a portable executable prototype, with no installer yet.
