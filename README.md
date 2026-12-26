@@ -52,7 +52,19 @@ Measured on an i5-8265U laptop with 8 GB RAM on 26 December 2026, counting the p
 | All tabs clicked awake, settled | 535 MB, 16 processes | 453–459 MB, 10 processes |
 | Window startup | about 1.6 s | about 1.7 s |
 
-In v0.2.0 at most 3 tabs stay awake, so the home tab went back to sleep while the three sites stayed open; v0.1.0 kept all four awake. The shell itself uses about 4 MB of private memory; the rest is WebView2. For size comparison, Madify's executable is about 1.4–1.6 MB with a 2.1 MB installer, so Hampa's single executable is more than twice as small. A same-machine RAM comparison against Madify has not been measured yet and is not claimed here.
+In v0.2.0 at most 3 tabs stay awake, so the home tab went back to sleep while the three sites stayed open; v0.1.0 kept all four awake. The shell itself uses about 4 MB of private memory; the rest is WebView2.
+
+The same session was also measured in Madify 1.2.2 (portable build from its official GitHub release) on the same laptop, with the same private-memory process-tree method, three readings each:
+
+| | Hampa v0.2.0 | Madify 1.2.2 |
+| --- | ---: | ---: |
+| Executable size | 645.5 KB | 1,687 KB |
+| Home page only | 170–172 MB, 8 processes (3 more tabs asleep) | 7 MB, 1 process (fresh profile, engine not started yet) |
+| Home + Wikipedia, GitHub, Mozilla awake | 426–471 MB private, 767–838 MB working set, 10 processes | 271–275 MB private, 577–610 MB working set, 9 processes |
+| After 60 s idle, same tabs | not measured | 267 MB private, about 30 MB working set (background tabs suspended) |
+| Window startup | about 1.7 s | about 1.3 s by the same remote-launch timing |
+
+In this test Madify used less memory with the three sites open, mainly because its interface is native and its engine starts only when a site opens, while Hampa's interface and home page run in WebView2. Hampa's executable is smaller. Madify's installer is 2,260,992 bytes and its portable zip is 1,252,891 bytes.
 
 ## Installation
 
