@@ -49,6 +49,7 @@ Bookmarks and history are stored locally as JSON; a corrupted data file falls ba
 - Page translation from the menu (auto-detect to the interface language). Note: translation sends the page address to Google Translate.
 - Optional unpacked extensions: off by default. When enabled in Settings and Hampa is restarted, extension folders containing `manifest.json` under `%APPDATA%\Hampa\extensions` are loaded. Warning: unpacked extensions are unsigned and can read and change every page; only load folders from sources you trust.
 - Panels scroll with the mouse wheel; home cards and shortcuts use rounded native drawing.
+- Clear browsing history from Settings: the row shows how many entries the active profile holds, the first click asks for confirmation on the same row, and the second click deletes that profile's history file. Bookmarks, the tab session, downloads, cookies, and cache are not touched; the row label says so.
 
 ## Measured memory
 

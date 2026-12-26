@@ -696,8 +696,8 @@ window.ipc.postMessage(JSON.stringify({{src:'tab',id:{id},cmd:'shortcut',action:
                             (if en { "Extensions (unpacked, restart)" } else { "Ekstensi (folder unpacked, buka ulang)" }.into(), on(s.extensions)),
                             (
                                 if self.confirm_clear_history {
-                                    if en { "Clear history: click again to confirm" } else { "Hapus riwayat: klik lagi buat konfirmasi" }.into()
-                                } else if en { "Clear browsing history".into() } else { "Hapus riwayat penjelajahan".into() },
+                                    if en { "Sure? This profile's history will be permanently deleted. Click again to delete.".into() } else { "Yakin? Riwayat profil aktif akan dihapus permanen. Klik lagi untuk menghapus.".into() }
+                                } else if en { "Clear browsing history for this profile only (cookies and cache are kept)".into() } else { "Hapus riwayat penjelajahan profil ini saja (cookie dan cache tetap tersimpan)".into() },
                                 format!("{} {}", self.store.history.len(), if en { "entries" } else { "entri" }),
                             ),
                         ],
