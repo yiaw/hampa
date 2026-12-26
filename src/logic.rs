@@ -365,6 +365,12 @@ pub fn tabs_to_sleep(awake: &[(usize, u64)], active: usize, max_awake: usize) ->
     latar.into_iter().take(awake.len() - max_awake).map(|(i, _)| i).collect()
 }
 
+/// Posisi sisip duplikat tab: tepat di kanan tab asal, tidak
+/// pernah melewati ujung daftar.
+pub fn duplicate_insert_index(active: usize, tab_count: usize) -> usize {
+    (active + 1).min(tab_count)
+}
+
 pub fn ram_ratio(ram_mb: u64, ram_limit_mb: u64) -> f64 {
     if ram_limit_mb == 0 {
         return 0.0;
@@ -656,6 +662,14 @@ mod tests {
         assert!(s2.browser_args().contains("SpareRendererForSitePerProcess"));
         assert!(!Settings::default().browser_args().is_empty());
         assert_eq!(Settings::default().accent(), ACCENT_DARK);
+    }
+
+    #[test]
+    fn duplikat_tab_di_kanan_asal() {
+        assert_eq!(duplicate_insert_index(0, 1), 1);
+        assert_eq!(duplicate_insert_index(1, 4), 2);
+        assert_eq!(duplicate_insert_index(3, 4), 4);
+        assert_eq!(duplicate_insert_index(9, 4), 4);
     }
 
     #[test]

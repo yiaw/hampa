@@ -33,8 +33,9 @@ Bookmarks and history are stored locally as JSON; a corrupted data file falls ba
 - Work dashboard home page: clock, RAM usage and its cap, open and sleeping tab counts, search, and site shortcuts drawn as small orbiting planets. Internal address: `hampa://beranda`.
 - Disposable tabs (Ctrl+Shift+E): no history, a separate data folder deleted when the tab closes, and an auto-close timer of 5 to 60 minutes with a countdown on the tab.
 - Private WebView2 incognito tabs (Ctrl+Shift+N) with no history.
-- Shortcuts: Ctrl+T/W/Shift+T, Ctrl+Tab, Ctrl+L, Ctrl+D, Ctrl+Shift+O, Ctrl+H, Ctrl+J, Ctrl+F, Ctrl+P, F11.
+- Shortcuts: Ctrl+T/W/Shift+T, Ctrl+Tab, Ctrl+L, Ctrl+D, Ctrl+Shift+O, Ctrl+Shift+K (duplicate tab), Ctrl+H, Ctrl+J, Ctrl+F, Ctrl+P, F11.
 - Bookmarks, history, find in page, zoom, and print.
+- Duplicate tab (Ctrl+Shift+K): the copy opens right after the current tab with the same address, title, and zoom, and keeps its kind, so a private tab stays private and a disposable tab gets its own new folder. Loading the copy does not add a second history entry.
 - Bookmark import and export in the standard Netscape HTML format (Bookmarks panel, file picker): import flattens folders, skips duplicates and non-http(s) links such as `javascript:`, at most 1,000 bookmarks per import; export writes a file Chrome, Edge, and Firefox can import back. No extra dependency added.
 - Dark and light themes, three-dot menu, Indonesian and English UI.
 - Ad and tracker blocking for main-frame navigation to listed domains.

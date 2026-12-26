@@ -61,6 +61,7 @@ mod app {
         created: u64,
         last_active: Instant,
         zoom: f64,
+        skip_history_once: bool,
     }
 
     #[derive(Clone)]
@@ -185,7 +186,7 @@ mod app {
             r#"(function(){{if(window.__hampaKeys)return;window.__hampaKeys=1;
 document.addEventListener('keydown',function(e){{var k=(e.key||'').toLowerCase();var c=null;
 if(e.ctrlKey&&e.shiftKey&&k==='e')c='newSekaliPakai';else if(e.ctrlKey&&e.shiftKey&&k==='n')c='newPriv';
-else if(e.ctrlKey&&e.shiftKey&&k==='t')c='reopen';else if(e.ctrlKey&&e.shiftKey&&k==='o')c='bookmarks';
+else if(e.ctrlKey&&e.shiftKey&&k==='t')c='reopen';else if(e.ctrlKey&&e.shiftKey&&k==='k')c='duplicate';else if(e.ctrlKey&&e.shiftKey&&k==='o')c='bookmarks';
 else if(e.ctrlKey&&k==='t')c='new';else if(e.ctrlKey&&k==='w')c='close';
 else if(e.ctrlKey&&k==='tab')c=e.shiftKey?'cyclePrev':'cycle';
 else if(e.ctrlKey&&k==='l')c='addr';else if(e.ctrlKey&&k==='d')c='bookmark';
@@ -476,6 +477,7 @@ window.ipc.postMessage(JSON.stringify({{src:'tab',id:{id},cmd:'shortcut',action:
                 created: now_unix(),
                 last_active: Instant::now(),
                 zoom: 1.0,
+                skip_history_once: false,
             });
             if activate || self.tabs.len() == 1 {
                 self.active = self.tabs.len() - 1;
@@ -484,6 +486,43 @@ window.ipc.postMessage(JSON.stringify({{src:'tab',id:{id},cmd:'shortcut',action:
                 if url == HOME_URL {
                     native::focus_addr(false);
                 }
+            }
+            self.save_session();
+        }
+
+        /// Duplikat tab aktif tepat di kanannya: jenis, URL, judul,
+        /// dan zoom sama. Tab privat tetap privat, sekali pakai
+        /// dapat folder barunya sendiri lewat make_view. Muat
+        /// halaman duplikat tidak dicatat sebagai kunjungan baru.
+        fn duplicate_tab(&mut self, window: &tao::window::Window, w: f64, h: f64) {
+            let Some(src) = self.tabs.get(self.active) else { return };
+            let (kind, url, title, zoom) =
+                (src.kind, src.url.clone(), src.title.clone(), src.zoom);
+            let at = duplicate_insert_index(self.active, self.tabs.len());
+            let id = self.next_id;
+            self.next_id += 1;
+            let (view, ctx, data_dir) = self.make_view(window, id, kind, &url, w, h);
+            if let Some(view) = &view {
+                let _ = view.zoom(zoom);
+            }
+            self.tabs.insert(at, Tab {
+                id,
+                kind,
+                title,
+                url,
+                view,
+                ctx,
+                data_dir,
+                created: now_unix(),
+                last_active: Instant::now(),
+                zoom,
+                skip_history_once: true,
+            });
+            self.active = at;
+            self.panel = Panel::None;
+            self.layout(w, h);
+            if self.tabs[at].url == HOME_URL {
+                native::focus_addr(false);
             }
             self.save_session();
         }
@@ -650,7 +689,13 @@ window.ipc.postMessage(JSON.stringify({{src:'tab',id:{id},cmd:'shortcut',action:
                         url: canonical_url(&t.url),
                     })
                     .collect(),
-                active: self.active.min(self.tabs.len().saturating_sub(1)),
+                active: self
+                    .tabs
+                    .iter()
+                    .take(self.active + 1)
+                    .filter(|t| t.kind == Kind::Normal)
+                    .count()
+                    .saturating_sub(1),
             };
             self.store.save_session();
         }
@@ -1117,11 +1162,16 @@ window.ipc.postMessage(JSON.stringify({{src:'tab',id:{id},cmd:'shortcut',action:
             UserEvent::Loaded(id, url) => {
                 let found = app
                     .tabs
-                    .iter()
+                    .iter_mut()
                     .find(|t| t.id == id)
-                    .map(|t| (t.kind, t.title.clone()));
-                if let Some((kind, title)) = found {
+                    .map(|t| {
+                        let skip = t.skip_history_once;
+                        t.skip_history_once = false;
+                        (t.kind, t.title.clone(), skip)
+                    });
+                if let Some((kind, title, skip_history)) = found {
                     if kind == Kind::Normal
+                        && !skip_history
                         && (url.starts_with("http://")
                             || url.starts_with("https://")
                             || url.starts_with("file:"))
@@ -1241,6 +1291,7 @@ window.ipc.postMessage(JSON.stringify({{src:'tab',id:{id},cmd:'shortcut',action:
             "new" => app.new_tab(window, Kind::Normal, HOME_URL, w, h, true),
             "newSekaliPakai" => app.new_tab(window, Kind::SekaliPakai, HOME_URL, w, h, true),
             "newPriv" => app.new_tab(window, Kind::Private, HOME_URL, w, h, true),
+            "duplicate" => app.duplicate_tab(window, w, h),
             "close" => {
                 let i = app.active;
                 app.close_tab(window, i, w, h);

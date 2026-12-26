@@ -735,6 +735,7 @@ fn shortcut_for(vk: u32) -> Option<&'static str> {
         (0x4E, true) => Some("newPriv"),
         (0x54, true) => Some("reopen"),
         (0x4F, true) => Some("bookmarks"),
+        (0x4B, true) => Some("duplicate"),
         (0x54, false) => Some("new"),
         (0x57, false) => Some("close"),
         (0x09, false) => Some("cycle"),
