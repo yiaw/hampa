@@ -1,5 +1,5 @@
 //! Penyimpanan JSON lokal: settings, bookmark, riwayat, sesi.
-use crate::logic::{parse_bookmark_import, Settings};
+use crate::logic::{export_bookmarks_html, parse_bookmark_import, Settings};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -136,6 +136,20 @@ impl Store {
             self.save_bookmarks();
         }
         added
+    }
+
+    /// Ekspor semua bookmark ke HTML Netscape siap impor browser lain.
+    pub fn export_bookmarks(&self) -> String {
+        let pairs: Vec<(String, String)> = self
+            .bookmarks
+            .iter()
+            .map(|b| (b.title.clone(), b.url.clone()))
+            .collect();
+        let add_date = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        export_bookmarks_html(&pairs, add_date)
     }
 
     pub fn is_bookmarked(&self, url: &str) -> bool {

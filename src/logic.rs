@@ -416,6 +416,44 @@ pub fn parse_bookmark_import(html: &str) -> Vec<(String, String)> {
     out
 }
 
+fn escape_html(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            // newline di judul diratakan jadi spasi supaya satu
+            // bookmark tidak pecah jadi dua baris (masukan Baldur)
+            '\n' | '\r' | '\t' => out.push(' '),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Ekspor bookmark ke format Netscape yang bisa diimpor balik
+/// Chrome/Firefox/Edge dan Hampa sendiri. Semua rata di satu
+/// <DL> karena bookmark Hampa cuma judul+url, tanpa folder.
+/// Judul kosong diekspor sebagai url-nya.
+pub fn export_bookmarks_html(bookmarks: &[(String, String)], add_date: u64) -> String {
+    let mut out = String::from(
+        "<!DOCTYPE NETSCAPE-Bookmark-file-1>\n<META HTTP-EQUIV=\"Content-Type\" CONTENT=\"text/html; charset=UTF-8\">\n<TITLE>Bookmarks</TITLE>\n<H1>Bookmarks</H1>\n<DL><p>\n",
+    );
+    for (title, url) in bookmarks {
+        let label = if title.trim().is_empty() { url.as_str() } else { title.as_str() };
+        out.push_str(&format!(
+            "    <DT><A HREF=\"{}\" ADD_DATE=\"{add_date}\">{}</A>\n",
+            escape_html(url),
+            escape_html(label)
+        ));
+    }
+    out.push_str("</DL><p>\n");
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -543,5 +581,33 @@ mod tests {
         }
         assert_eq!(parse_bookmark_import(&html).len(), MAX_BOOKMARK_IMPORT);
         assert!(parse_bookmark_import("bukan html").is_empty());
+    }
+
+    #[test]
+    fn ekspor_bookmark_round_trip() {
+        let store = vec![
+            ("Tom & Jerry".to_string(), "https://example.com/?a=1&b=2".to_string()),
+            ("".to_string(), "https://rust-lang.org".to_string()),
+            ("Ketiga <bukan tag> \"kutip\"".to_string(), "https://example.com/ketiga".to_string()),
+            ("Baris\nbaru \u{1f600}".to_string(), "https://example.com/emoji".to_string()),
+        ];
+        let html = export_bookmarks_html(&store, 1_700_000_000);
+        assert!(html.starts_with("<!DOCTYPE NETSCAPE-Bookmark-file-1>"));
+        let back = parse_bookmark_import(&html);
+        assert_eq!(back.len(), store.len());
+        assert_eq!(back[0], store[0]);
+        // judul kosong diekspor sebagai url, impor balik judulnya url
+        assert_eq!(back[1].0, "https://rust-lang.org");
+        assert_eq!(back[1].1, store[1].1);
+        assert_eq!(back[2], store[2]);
+        // newline diratakan, emoji utuh
+        assert_eq!(back[3].0, "Baris baru \u{1f600}");
+    }
+
+    #[test]
+    fn ekspor_bookmark_kosong_tetap_valid() {
+        let html = export_bookmarks_html(&[], 1);
+        assert!(html.contains("<DL><p>"));
+        assert!(parse_bookmark_import(&html).is_empty());
     }
 }

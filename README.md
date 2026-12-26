@@ -35,7 +35,7 @@ Bookmarks and history are stored locally as JSON; a corrupted data file falls ba
 - Private WebView2 incognito tabs (Ctrl+Shift+N) with no history.
 - Shortcuts: Ctrl+T/W/Shift+T, Ctrl+Tab, Ctrl+L, Ctrl+D, Ctrl+Shift+O, Ctrl+H, Ctrl+J, Ctrl+F, Ctrl+P, F11.
 - Bookmarks, history, find in page, zoom, and print.
-- Bookmark import from a Chrome, Edge, or Firefox HTML export file (Bookmarks panel, file picker): folders are flattened, duplicates and non-http(s) links such as `javascript:` are skipped, at most 1,000 bookmarks per import, no extra dependency added.
+- Bookmark import and export in the standard Netscape HTML format (Bookmarks panel, file picker): import flattens folders, skips duplicates and non-http(s) links such as `javascript:`, at most 1,000 bookmarks per import; export writes a file Chrome, Edge, and Firefox can import back. No extra dependency added.
 - Dark and light themes, three-dot menu, Indonesian and English UI.
 - Ad and tracker blocking for main-frame navigation to listed domains.
 - Encrypted DNS choices (System, Google, Cloudflare, Quad9, AdGuard, OpenDNS, CleanBrowsing, or custom), applied as WebView2 browser arguments.

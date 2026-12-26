@@ -40,6 +40,7 @@ pub enum Action {
     PanelRow(usize),
     PanelClose,
     ImportBookmarks,
+    ExportBookmarks,
     Shortcut(String),
 }
 
@@ -499,20 +500,23 @@ unsafe fn paint_panel(hdc: HDC, w: i32, h: i32, snap: &Snap, p: &Palette) {
     text(hdc, &close_r, "×", p.muted, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
     let import_row = snap.panel == Panel::Bookmarks;
     if import_row {
-        let r = RECT {
-            left: s(scale, 24),
-            top: CHROME_H + s(scale, 56),
-            right: w - s(scale, 24),
-            bottom: CHROME_H + s(scale, 96),
-        };
-        frame(hdc, &r, p.accent);
-        let label = if snap.lang_en {
-            "Import bookmarks from a Chrome/Firefox HTML file…"
+        let mid = w / 2;
+        let labels = if snap.lang_en {
+            ["Import bookmarks (Chrome/Firefox HTML)…", "Export bookmarks to HTML…"]
         } else {
-            "Impor bookmark dari file HTML Chrome/Firefox…"
+            ["Impor bookmark (HTML Chrome/Firefox)…", "Ekspor bookmark ke HTML…"]
         };
-        let lr = RECT { left: r.left + s(scale, 12), ..r };
-        text(hdc, &lr, label, p.accent, DT_SINGLELINE | DT_VCENTER);
+        for (i, label) in labels.iter().enumerate() {
+            let r = RECT {
+                left: if i == 0 { s(scale, 24) } else { mid + s(scale, 6) },
+                top: CHROME_H + s(scale, 56),
+                right: if i == 0 { mid - s(scale, 6) } else { w - s(scale, 24) },
+                bottom: CHROME_H + s(scale, 96),
+            };
+            frame(hdc, &r, p.accent);
+            let lr = RECT { left: r.left + s(scale, 12), ..r };
+            text(hdc, &lr, label, p.accent, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+        }
     }
     if snap.panel_rows.is_empty() {
         let r = RECT { left: s(scale, 24), top: CHROME_H + s(scale, 70), right: w, bottom: CHROME_H + s(scale, 110) };
@@ -658,9 +662,14 @@ unsafe fn on_click(hwnd: HWND, x: i32, y: i32) {
             return;
         }
         if snap.panel == Panel::Bookmarks {
+            let mid = w / 2;
             let r = RECT { left: s(scale, 24), top: CHROME_H + s(scale, 56), right: w - s(scale, 24), bottom: CHROME_H + s(scale, 96) };
             if in_rect(&r, x, y) {
-                push_action(Action::ImportBookmarks);
+                if x < mid {
+                    push_action(Action::ImportBookmarks);
+                } else {
+                    push_action(Action::ExportBookmarks);
+                }
                 return;
             }
         }

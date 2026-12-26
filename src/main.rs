@@ -721,6 +721,36 @@ window.ipc.postMessage(JSON.stringify({{src:'tab',id:{id},cmd:'shortcut',action:
                 }
             }
         }
+        fn export_bookmarks_dialog(&mut self) {
+            use std::os::windows::ffi::OsStrExt;
+            use windows_sys::Win32::UI::Controls::Dialogs::{
+                GetSaveFileNameW, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+            };
+            let mut file = [0u16; 1024];
+            for (i, c) in "hampa-bookmarks.html".encode_utf16().enumerate() {
+                file[i] = c;
+            }
+            let filter: Vec<u16> = "HTML\0*.html;*.htm\0\0".encode_utf16().collect();
+            let title: Vec<u16> = std::ffi::OsStr::new("Ekspor bookmark")
+                .encode_wide()
+                .chain([0])
+                .collect();
+            unsafe {
+                let mut ofn: OPENFILENAMEW = std::mem::zeroed();
+                ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+                ofn.hwndOwner = self.hwnd as _;
+                ofn.lpstrFilter = filter.as_ptr();
+                ofn.lpstrFile = file.as_mut_ptr();
+                ofn.nMaxFile = file.len() as u32;
+                ofn.lpstrTitle = title.as_ptr();
+                ofn.Flags = OFN_PATHMUSTEXIST | OFN_OVERWRITEPROMPT;
+                if GetSaveFileNameW(&mut ofn) != 0 {
+                    let end = file.iter().position(|c| *c == 0).unwrap_or(file.len());
+                    let path = String::from_utf16_lossy(&file[..end]);
+                    let _ = std::fs::write(&path, self.store.export_bookmarks());
+                }
+            }
+        }
     }
 
     pub fn run() {
@@ -1012,6 +1042,7 @@ window.ipc.postMessage(JSON.stringify({{src:'tab',id:{id},cmd:'shortcut',action:
                 }
             }
             Action::ImportBookmarks => app.import_bookmarks_dialog(),
+            Action::ExportBookmarks => app.export_bookmarks_dialog(),
             Action::Shortcut(action) => shortcut_action(app, window, &action, w, h),
         }
     }
