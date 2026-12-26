@@ -589,6 +589,13 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 ctx = retry.1;
                 data_dir = retry.2;
             }
+            // Tab normal langsung memakai zoom tersimpan
+            // origin-nya; tab restore yang belum dibuka cukup
+            // peek, bangunnya nanti membaca yang terbaru lagi.
+            let zoom = self.zoom_for_tab(kind, url, 1.0, activate);
+            if let Some(view) = &view {
+                let _ = view.zoom(zoom);
+            }
             let title = if url == HOME_URL {
                 "Tab baru".to_string()
             } else {
@@ -604,7 +611,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 data_dir,
                 created: now_unix(),
                 last_active: Instant::now(),
-                zoom: 1.0,
+                zoom,
                 skip_history_once: false,
                 pinned: false,
                 muted: false,
@@ -635,6 +642,10 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 (src.kind, src.url.clone(), src.title.clone(), src.zoom, src.muted);
             let pinned: Vec<bool> = self.tabs.iter().map(|t| t.pinned).collect();
             let at = duplicate_insert_index(self.active, self.tabs.len(), &pinned);
+            // Duplikat normal mengikuti zoom origin-nya yang
+            // tersimpan; privat/sekali pakai mewarisi zoom tab
+            // sumbernya tanpa membaca entri profil.
+            let zoom = self.zoom_for_tab(kind, &url, zoom, true);
             let id = self.next_id;
             self.next_id += 1;
             let (view, ctx, data_dir) = self.make_view(window, id, kind, &url, w, h);
@@ -693,6 +704,29 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             }
         }
 
+        /// Zoom buat tab yang menampilkan URL ini. Tab normal
+        /// http/https mengikuti zoom tersimpan origin-nya di
+        /// profil (tidak ada entri = 100%); tab privat dan sekali
+        /// pakai tidak pernah membaca entri profil, zoom-nya
+        /// zoom tab sendiri (fallback). URL bukan http/https
+        /// (beranda/about/data/file) juga fallback. touch=true
+        /// menandai entri paling baru dipakai dan menyimpan
+        /// urutan LRU-nya; tab yang belum dibuka cukup peek.
+        fn zoom_for_tab(&mut self, kind: Kind, url: &str, fallback: f64, touch: bool) -> f64 {
+            if kind != Kind::Normal || site_origin(url).is_none() {
+                return fallback;
+            }
+            let stored = if touch {
+                self.store.settings.site_zoom_for(url)
+            } else {
+                self.store.settings.site_zoom_peek(url)
+            };
+            if touch && stored.is_some() {
+                self.store.save_settings();
+            }
+            stored.unwrap_or(1.0)
+        }
+
         fn activate(&mut self, window: &tao::window::Window, index: usize, w: f64, h: f64) {
             if index >= self.tabs.len() {
                 return;
@@ -708,6 +742,12 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                     let t = &self.tabs[index];
                     (t.id, t.kind, t.url.clone())
                 };
+                // Tab tidur dibangunkan memakai zoom tersimpan
+                // terbaru origin-nya, bukan snapshot sebelum tidur
+                // (tab lain bisa saja mengubahnya). Privat/sekali
+                // pakai tetap zoom tab-nya sendiri.
+                let zoom = self.zoom_for_tab(kind, &url, self.tabs[index].zoom, true);
+                self.tabs[index].zoom = zoom;
                 let (view, ctx, data_dir) = self.make_view(window, id, kind, &url, w, h);
                 let tab = &mut self.tabs[index];
                 tab.view = view;
@@ -779,12 +819,16 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             let Some(closed) = self.closed.pop() else { return };
             let pinned: Vec<bool> = self.tabs.iter().map(|t| t.pinned).collect();
             let at = reopen_insert_index(closed.index, self.tabs.len(), &pinned);
+            // Pulihkan mengikuti zoom origin-nya yang tersimpan
+            // sekarang; snapshot zoom tab tertutup hanya buat URL
+            // bukan http/https.
+            let zoom = self.zoom_for_tab(Kind::Normal, &closed.url, closed.zoom, true);
             let id = self.next_id;
             self.next_id += 1;
             let (view, ctx, data_dir) =
                 self.make_view(window, id, Kind::Normal, &closed.url, w, h);
             if let Some(view) = &view {
-                let _ = view.zoom(closed.zoom);
+                let _ = view.zoom(zoom);
                 apply_mute(view, closed.muted);
             }
             self.tabs.insert(at, Tab {
@@ -797,7 +841,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 data_dir,
                 created: now_unix(),
                 last_active: Instant::now(),
-                zoom: closed.zoom,
+                zoom,
                 skip_history_once: true,
                 pinned: false,
                 muted: closed.muted,
@@ -1620,10 +1664,32 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 }
             }
             UserEvent::Nav(id, url) => {
+                let mut save_lru = false;
                 if let Some(tab) = app.tabs.iter_mut().find(|t| t.id == id) {
                     if !url.starts_with("about:") && !url.starts_with("data:") {
                         tab.url = canonical_url(&url);
                     }
+                    // Zoom per situs diterapkan saat navigasi
+                    // mulai (event ini), bukan sesudah tampil:
+                    // tab normal ke origin lain memakai zoom
+                    // tersimpan origin tujuan, tidak ada entri
+                    // berarti 100%. Tab privat/sekali pakai tidak
+                    // membaca entri profil. Navigasi yang diblokir
+                    // adblock tidak mengubah zoom tab.
+                    if tab.kind == Kind::Normal
+                        && site_origin(&url).is_some()
+                        && !(app.store.settings.adblock && is_blocked_url(&url))
+                    {
+                        let stored = app.store.settings.site_zoom_for(&url);
+                        tab.zoom = stored.unwrap_or(1.0);
+                        if let Some(view) = &tab.view {
+                            let _ = view.zoom(tab.zoom);
+                        }
+                        save_lru = stored.is_some();
+                    }
+                }
+                if save_lru {
+                    app.store.save_settings();
                 }
             }
             UserEvent::Title(id, title) => {
@@ -1835,14 +1901,26 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             }
             "zoomIn" | "zoomOut" | "zoomReset" => {
                 if let Some(tab) = app.tabs.get_mut(app.active) {
+                    // Dibulatkan ke persepuluh biar kembali ke
+                    // 100% persis (reset menghapus entri), tidak
+                    // menyisakan 1.0000000000000002.
                     tab.zoom = match action {
-                        "zoomIn" => (tab.zoom + 0.1).min(3.0),
-                        "zoomOut" => (tab.zoom - 0.1).max(0.3),
+                        "zoomIn" => ((tab.zoom + 0.1) * 10.0).round() / 10.0,
+                        "zoomOut" => ((tab.zoom - 0.1) * 10.0).round() / 10.0,
                         _ => 1.0,
-                    };
+                    }
+                    .clamp(ZOOM_MIN, ZOOM_MAX);
                     let zoom = tab.zoom;
                     if let Some(view) = &tab.view {
                         let _ = view.zoom(zoom);
+                    }
+                    // Hanya tab normal http/https yang disimpan ke
+                    // profil (100% menghapus entri); privat/sekali
+                    // pakai dan beranda/internal zoom tab saja.
+                    if tab.kind == Kind::Normal
+                        && app.store.settings.set_site_zoom(&tab.url.clone(), zoom)
+                    {
+                        app.store.save_settings();
                     }
                 }
             }

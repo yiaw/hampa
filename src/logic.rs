@@ -1,5 +1,5 @@
 //! Logika murni Hampa: tanpa GUI, bisa dites di platform mana pun.
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 pub const HOME_URL: &str = "hampa://beranda";
 
@@ -406,6 +406,208 @@ pub fn adblock_filters() -> Vec<String> {
     out
 }
 
+/// Rentang zoom halaman yang sama dengan aksi zoomIn/zoomOut.
+pub const ZOOM_MIN: f64 = 0.3;
+pub const ZOOM_MAX: f64 = 3.0;
+/// Batas entri zoom per situs per profil; yang paling lama tidak
+/// dipakai dibuang lebih dulu.
+pub const SITE_ZOOM_MAX_ENTRIES: usize = 200;
+
+/// Kunci origin persis buat zoom per situs: `skema://host[:port]`.
+/// Hanya http/https; beranda/internal/about/data/file tidak pernah
+/// jadi entri. Host huruf kecil, userinfo dibuang, IPv6 berkurung,
+/// subdomain/port/skema beda berarti entri beda. Port bawaan skema
+/// (80/443) ditulis tanpa port, sama seperti origin web pada
+/// umumnya, jadi `https://a:443` dan `https://a` satu entri.
+pub fn site_origin(url: &str) -> Option<String> {
+    let (scheme, rest) = url.split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return None;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    // Userinfo (user:pass@) bukan bagian origin.
+    let hostport = authority.rsplit('@').next().unwrap_or("");
+    if hostport.is_empty() || hostport.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+    let (host, port) = if let Some(after_bracket) = hostport.strip_prefix('[') {
+        // IPv6 berkurung, boleh berport: [::1], [2001:db8::1]:8080.
+        let (inside, after) = after_bracket.split_once(']')?;
+        if !inside.contains(':')
+            || !inside
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() || matches!(c, ':' | '.' | '%'))
+        {
+            return None;
+        }
+        let port = if after.is_empty() {
+            None
+        } else {
+            Some(parse_origin_port(after.strip_prefix(':')?)?)
+        };
+        (format!("[{}]", inside.to_ascii_lowercase()), port)
+    } else {
+        let (host, port) = match hostport.split_once(':') {
+            Some((h, p)) => {
+                // Titik dua kedua berarti IPv6 tanpa kurung: bukan
+                // authority yang sah.
+                if p.contains(':') {
+                    return None;
+                }
+                (h, Some(parse_origin_port(p)?))
+            }
+            None => (hostport, None),
+        };
+        let host = host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase();
+        if !valid_origin_host(&host) {
+            return None;
+        }
+        (host, port)
+    };
+    let default_port = if scheme == "https" { 443 } else { 80 };
+    match port {
+        Some(p) if p != default_port => Some(format!("{scheme}://{host}:{p}")),
+        _ => Some(format!("{scheme}://{host}")),
+    }
+}
+
+fn parse_origin_port(p: &str) -> Option<u16> {
+    if p.is_empty() || !p.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    // Port dinormalkan ke angka (080 -> 80) biar kunci tidak dobel.
+    p.parse::<u32>()
+        .ok()
+        .filter(|n| (1..=65535).contains(n))
+        .map(|n| n as u16)
+}
+
+fn valid_origin_host(host: &str) -> bool {
+    if host.is_empty()
+        || host.len() > 253
+        || host.starts_with('.')
+        || host.ends_with('.')
+        || host.contains("..")
+        || !host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_'))
+    {
+        return false;
+    }
+    // Bentuk IPv4 harus empat oktet 0-255; angka bertitik lain
+    // (999.1.1.1, 1.2.3) bukan host yang sah.
+    let labels: Vec<&str> = host.split('.').collect();
+    if labels.iter().all(|l| l.chars().all(|c| c.is_ascii_digit())) {
+        return labels.len() == 4
+            && labels.iter().all(|l| l.parse::<u32>().map(|o| o <= 255).unwrap_or(false));
+    }
+    labels.iter().all(|l| {
+        !l.is_empty()
+            && l.len() <= 63
+            && !l.starts_with('-')
+            && !l.ends_with('-')
+    })
+}
+
+/// site_zoom di settings.json disimpan sebagai daftar pasangan
+/// `[origin, zoom]` (Value mentah), bukan map f64: satu entri rusak
+/// (bukan angka, di luar rentang, kunci tidak sah) dilewati di
+/// sanitized() tanpa menggagalkan seluruh settings. Bentuk yang
+/// bukan daftar sama sekali (mis. map/string hasil edit tangan)
+/// jadi daftar kosong, pengaturan lain tetap terbaca.
+fn de_site_zoom<'de, D>(deserializer: D) -> Result<Vec<serde_json::Value>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    // Tiap entri diambil sebagai teks JSON mentah dulu, baru
+    // diparse sendiri-sendiri: angka di luar jangkauan f64 di
+    // settings.json (mis. 1e400, bentuk inf yang bisa ditulis di
+    // JSON) menggagalkan parse Value-nya sendiri saja, bukan
+    // seluruh settings. Entri yang gagal parse dibuang di sini;
+    // sisanya dibersihkan sanitized().
+    let v = Box::<serde_json::value::RawValue>::deserialize(deserializer)?;
+    let Ok(entries) = serde_json::from_str::<Vec<&serde_json::value::RawValue>>(v.get()) else {
+        return Ok(Vec::new());
+    };
+    Ok(entries
+        .iter()
+        .filter_map(|e| serde_json::from_str::<serde_json::Value>(e.get()).ok())
+        .collect())
+}
+
+/// Baca settings.json dengan toleransi per entri: token NaN /
+/// Infinity / -Infinity di luar string (bukan JSON sah, tapi bisa
+/// muncul dari edit tangan atau penulis lain) diganti null dulu
+/// supaya entri site_zoom yang rusak itu saja yang dilewati
+/// sanitized(), bukan seluruh file jatuh ke default. File yang
+/// tetap tidak bisa diparse jadi Settings default, tidak crash.
+pub fn parse_settings(text: &str) -> Settings {
+    if let Ok(s) = serde_json::from_str::<Settings>(text) {
+        return s.sanitized();
+    }
+    let cleaned = nullify_nonfinite_tokens(text);
+    serde_json::from_str::<Settings>(&cleaned)
+        .map(|s| s.sanitized())
+        .unwrap_or_default()
+}
+
+fn nullify_nonfinite_tokens(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    let mut in_string = false;
+    while i < bytes.len() {
+        let c = bytes[i] as char;
+        if in_string {
+            // Salin satu char UTF-8 utuh; escape menelan char berikut.
+            let ch_len = text[i..].chars().next().map(|ch| ch.len_utf8()).unwrap_or(1);
+            out.push_str(&text[i..i + ch_len]);
+            i += ch_len;
+            if c == '\\' && i < bytes.len() {
+                let esc_len = text[i..].chars().next().map(|ch| ch.len_utf8()).unwrap_or(1);
+                out.push_str(&text[i..i + esc_len]);
+                i += esc_len;
+            } else if c == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        if c == '"' {
+            in_string = true;
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        let rest = &text[i..];
+        let token_len = ["-Infinity", "Infinity", "NaN"]
+            .iter()
+            .find(|t| rest.starts_with(**t))
+            .map(|t| t.len());
+        if let Some(len) = token_len {
+            let before_ok = out
+                .chars()
+                .last()
+                .map(|p| !(p.is_ascii_alphanumeric() || p == '_'))
+                .unwrap_or(true);
+            let after_ok = rest[len..]
+                .chars()
+                .next()
+                .map(|n| !(n.is_ascii_alphanumeric() || n == '_'))
+                .unwrap_or(true);
+            if before_ok && after_ok {
+                out.push_str("null");
+                i += len;
+                continue;
+            }
+        }
+        let ch_len = text[i..].chars().next().map(|ch| ch.len_utf8()).unwrap_or(1);
+        out.push_str(&text[i..i + ch_len]);
+        i += ch_len;
+    }
+    out
+}
+
 /// Aksen tunggal Hampa: biru cyan antariksa di atas hitam kebiruan.
 /// Mode terang memakai biru lebih gelap supaya kontras teks tetap lolos.
 pub const ACCENT_DARK: &str = "#57c8ff";
@@ -428,6 +630,14 @@ pub struct Settings {
     pub search_engine: String,
     /// Folder ekstensi yang dimatikan per satu (panel Ekstensi).
     pub disabled_extensions: Vec<String>,
+    /// Zoom per situs profil ini: pasangan `[origin, zoom]`,
+    /// urutan paling lama tidak dipakai di depan, paling baru di
+    /// belakang. Zoom 100% tidak pernah disimpan (reset menghapus
+    /// entri). Value mentah supaya entri rusak bisa dilewati
+    /// satu-satu di sanitized(); baca/tulis lewat site_zoom_for /
+    /// set_site_zoom saja.
+    #[serde(default, deserialize_with = "de_site_zoom")]
+    pub site_zoom: Vec<serde_json::Value>,
 }
 
 impl Default for Settings {
@@ -445,8 +655,45 @@ impl Default for Settings {
             extensions: false,
             search_engine: "duckduckgo".into(),
             disabled_extensions: Vec::new(),
+            site_zoom: Vec::new(),
         }
     }
+}
+
+/// Satu entri site_zoom yang sah: pasangan `[origin, zoom]` dengan
+/// origin persis bentuk kanonis site_origin() dan zoom angka
+/// berhingga di rentang, bukan 100% (itu artinya tidak ada entri).
+fn site_zoom_entry(e: &serde_json::Value) -> Option<(String, f64)> {
+    let pair = e.as_array()?;
+    if pair.len() != 2 {
+        return None;
+    }
+    let origin = pair[0].as_str()?;
+    if site_origin(origin).as_deref() != Some(origin) {
+        return None;
+    }
+    let zoom = pair[1].as_f64()?;
+    if !zoom.is_finite() || !(ZOOM_MIN..=ZOOM_MAX).contains(&zoom) || (zoom - 1.0).abs() <= 1e-9 {
+        return None;
+    }
+    Some((origin.to_string(), zoom))
+}
+
+/// Bersihkan daftar site_zoom mentah: entri rusak dilewati satu-satu,
+/// entri sah lain tetap dipakai. Origin dobel: yang terakhir menang
+/// dan jadi paling baru dipakai. Batas 200, tertua dibuang.
+fn clean_site_zoom(raw: Vec<serde_json::Value>) -> Vec<serde_json::Value> {
+    let mut out: Vec<serde_json::Value> = Vec::new();
+    for e in &raw {
+        let Some((origin, zoom)) = site_zoom_entry(e) else { continue };
+        out.retain(|x| site_zoom_entry(x).map(|(o, _)| o != origin).unwrap_or(true));
+        out.push(serde_json::json!([origin, zoom]));
+    }
+    if out.len() > SITE_ZOOM_MAX_ENTRIES {
+        let drop = out.len() - SITE_ZOOM_MAX_ENTRIES;
+        out.drain(..drop);
+    }
+    out
 }
 
 impl Settings {
@@ -480,7 +727,60 @@ impl Settings {
         });
         self.disabled_extensions.sort();
         self.disabled_extensions.dedup();
+        self.site_zoom = clean_site_zoom(std::mem::take(&mut self.site_zoom));
         self
+    }
+
+    /// Zoom tersimpan buat origin URL ini, tanpa mengubah urutan
+    /// LRU (buat tab tidur/restore yang belum benar-benar dibuka).
+    /// None = tidak ada entri atau URL bukan http/https.
+    pub fn site_zoom_peek(&self, url: &str) -> Option<f64> {
+        let origin = site_origin(url)?;
+        self.site_zoom.iter().rev().find_map(|e| {
+            let (o, z) = site_zoom_entry(e)?;
+            (o == origin).then_some(z)
+        })
+    }
+
+    /// Zoom tersimpan buat origin URL ini sekaligus menandai
+    /// entri itu paling baru dipakai (pindah ke belakang), buat
+    /// navigasi/bangun tab yang benar-benar menampilkan situsnya.
+    /// Pemanggil menyimpan settings kalau hasilnya Some supaya
+    /// urutan LRU ikut tersimpan.
+    pub fn site_zoom_for(&mut self, url: &str) -> Option<f64> {
+        let origin = site_origin(url)?;
+        let pos = self
+            .site_zoom
+            .iter()
+            .rposition(|e| site_zoom_entry(e).map(|(o, _)| o == origin).unwrap_or(false))?;
+        let entry = self.site_zoom.remove(pos);
+        let zoom = site_zoom_entry(&entry).map(|(_, z)| z)?;
+        self.site_zoom.push(entry);
+        Some(zoom)
+    }
+
+    /// Simpan zoom buat origin URL ini. Zoom 100% (reset) menghapus
+    /// entri. URL bukan http/https, zoom bukan angka berhingga, atau
+    /// di luar rentang 0.3..=3.0 ditolak (false, tidak ada yang
+    /// berubah). Entri yang ditulis jadi paling baru dipakai;
+    /// melewati 200 entri, yang paling lama tidak dipakai dibuang.
+    pub fn set_site_zoom(&mut self, url: &str, zoom: f64) -> bool {
+        let Some(origin) = site_origin(url) else { return false };
+        if !zoom.is_finite() || !(ZOOM_MIN..=ZOOM_MAX).contains(&zoom) {
+            return false;
+        }
+        self.site_zoom = clean_site_zoom(std::mem::take(&mut self.site_zoom));
+        self.site_zoom
+            .retain(|e| site_zoom_entry(e).map(|(o, _)| o != origin).unwrap_or(true));
+        if (zoom - 1.0).abs() > 1e-9 {
+            self.site_zoom
+                .push(serde_json::json!([origin, zoom]));
+            if self.site_zoom.len() > SITE_ZOOM_MAX_ENTRIES {
+                let drop = self.site_zoom.len() - SITE_ZOOM_MAX_ENTRIES;
+                self.site_zoom.drain(..drop);
+            }
+        }
+        true
     }
 
     pub fn accent(&self) -> &'static str {
@@ -1311,6 +1611,144 @@ mod tests {
         assert_eq!(startup_url(a.into_iter()).as_deref(), Some("https://example.com/x"));
         let b = vec!["hampa.exe".to_string(), "file:///etc/passwd".to_string()];
         assert_eq!(startup_url(b.into_iter()), None);
+    }
+
+    #[test]
+    fn origin_zoom_persis() {
+        // skema+host huruf kecil, path/query/fragment bukan origin
+        assert_eq!(site_origin("HTTPS://Example.COM/a?b=1#c").as_deref(), Some("https://example.com"));
+        // subdomain beda entri, http lawan https beda entri
+        assert_ne!(site_origin("https://www.example.com/"), site_origin("https://example.com/"));
+        assert_ne!(site_origin("http://example.com/"), site_origin("https://example.com/"));
+        // port beda entri, port bawaan sama dengan tanpa port
+        assert_eq!(site_origin("https://example.com:8443/x").as_deref(), Some("https://example.com:8443"));
+        assert_eq!(site_origin("https://example.com:443/x").as_deref(), Some("https://example.com"));
+        assert_eq!(site_origin("http://example.com:080/x").as_deref(), Some("http://example.com"));
+        assert_eq!(site_origin("http://example.com:8080").as_deref(), Some("http://example.com:8080"));
+        // userinfo dibuang, termasuk yang mengandung titik dua
+        assert_eq!(site_origin("https://user:pass@example.com/x").as_deref(), Some("https://example.com"));
+        assert_eq!(site_origin("https://user@example.com:8443/").as_deref(), Some("https://example.com:8443"));
+        // IPv6 berkurung, huruf kecil, port terpisah
+        assert_eq!(site_origin("http://[2001:DB8::1]:8080/x").as_deref(), Some("http://[2001:db8::1]:8080"));
+        assert_eq!(site_origin("http://[::1]/").as_deref(), Some("http://[::1]"));
+        assert_eq!(site_origin("http://127.0.0.1:3000/").as_deref(), Some("http://127.0.0.1:3000"));
+        assert_eq!(site_origin("http://localhost:8080/").as_deref(), Some("http://localhost:8080"));
+        // bukan http/https tidak pernah jadi entri
+        for u in ["hampa://beranda", "about:blank", "data:text/html,x", "file:///c:/x.html", "javascript:1", "", "example.com", "https://", "https:///path"] {
+            assert_eq!(site_origin(u), None, "{u}");
+        }
+        // authority rusak ditolak
+        for u in ["https://example.com:0/", "https://example.com:99999/", "https://example.com:abc/", "http://::1/", "https://exa mple.com/", "https://999.1.1.1/"] {
+            assert_eq!(site_origin(u), None, "{u}");
+        }
+    }
+
+    #[test]
+    fn zoom_per_situs_set_get_reset() {
+        let mut s = Settings::default();
+        assert_eq!(s.site_zoom_for("https://example.com/"), None);
+        assert!(s.set_site_zoom("https://example.com/a", 1.5));
+        assert!(s.set_site_zoom("https://www.example.com/", 0.8));
+        assert!(s.set_site_zoom("http://example.com/", 2.0));
+        // path lain origin sama ikut, subdomain/skema lain tidak
+        assert_eq!(s.site_zoom_for("https://example.com/lain"), Some(1.5));
+        assert_eq!(s.site_zoom_peek("https://www.example.com/x"), Some(0.8));
+        assert_eq!(s.site_zoom_peek("http://example.com/"), Some(2.0));
+        // userinfo tidak membuat entri baru
+        assert_eq!(s.site_zoom_peek("https://u:p@example.com/"), Some(1.5));
+        // reset 100% menghapus entri origin itu saja
+        assert!(s.set_site_zoom("https://example.com/", 1.0));
+        assert_eq!(s.site_zoom_for("https://example.com/"), None);
+        assert_eq!(s.site_zoom_peek("https://www.example.com/"), Some(0.8));
+        // bukan http/https dan zoom rusak ditolak tanpa mengubah apa pun
+        let sebelum = s.site_zoom.clone();
+        assert!(!s.set_site_zoom("hampa://beranda", 1.5));
+        assert!(!s.set_site_zoom("file:///x", 1.5));
+        assert!(!s.set_site_zoom("https://a.com/", f64::NAN));
+        assert!(!s.set_site_zoom("https://a.com/", f64::INFINITY));
+        assert!(!s.set_site_zoom("https://a.com/", 0.2));
+        assert!(!s.set_site_zoom("https://a.com/", 3.1));
+        assert_eq!(s.site_zoom, sebelum);
+        // batas rentang diterima
+        assert!(s.set_site_zoom("https://a.com/", 0.3));
+        assert!(s.set_site_zoom("https://b.com/", 3.0));
+    }
+
+    #[test]
+    fn zoom_per_situs_batas_200_lru() {
+        let mut s = Settings::default();
+        for i in 0..200 {
+            assert!(s.set_site_zoom(&format!("https://s{i}.example.com/"), 1.5));
+        }
+        assert_eq!(s.site_zoom.len(), 200);
+        // s0 dipakai lagi -> jadi paling baru, s1 sekarang tertua
+        assert_eq!(s.site_zoom_for("https://s0.example.com/"), Some(1.5));
+        // peek tidak mengubah urutan
+        assert_eq!(s.site_zoom_peek("https://s1.example.com/"), Some(1.5));
+        // entri ke-201 membuang yang paling lama tidak dipakai (s1)
+        assert!(s.set_site_zoom("https://baru.example.com/", 2.0));
+        assert_eq!(s.site_zoom.len(), 200);
+        assert_eq!(s.site_zoom_peek("https://s1.example.com/"), None);
+        assert_eq!(s.site_zoom_peek("https://s0.example.com/"), Some(1.5));
+        assert_eq!(s.site_zoom_peek("https://baru.example.com/"), Some(2.0));
+        // menulis ulang origin lama juga menyegarkan urutannya
+        assert!(s.set_site_zoom("https://s2.example.com/", 1.2));
+        assert!(s.set_site_zoom("https://baru2.example.com/", 2.0));
+        assert_eq!(s.site_zoom_peek("https://s3.example.com/"), None);
+        assert_eq!(s.site_zoom_peek("https://s2.example.com/"), Some(1.2));
+    }
+
+    #[test]
+    fn zoom_per_situs_sanitized_nilai_rusak_campuran() {
+        // Entri rusak dilewati satu-satu, yang sah tetap dipakai,
+        // pengaturan lain tidak ikut gugur.
+        let json = r#"{"lang":"en","dns_custom":"https://NaN.example/dns","site_zoom":[
+            ["https://a.com",1.5],
+            ["https://b.com","besar"],
+            ["https://c.com",null],
+            ["https://d.com",1e400],
+            ["https://d2.com",NaN],
+            ["https://d3.com",Infinity],
+            ["https://e.com",0.1],
+            ["https://f.com",9.9],
+            ["https://g.com",1.0],
+            ["bukan-origin",1.5],
+            ["https://H.com",1.5],
+            ["https://i.com/path",1.5],
+            ["file:///x",1.5],
+            "rusak",
+            42,
+            ["https://j.com"],
+            ["https://k.com",1.5,"ekstra"],
+            [123,1.5],
+            ["https://a.com",2.0],
+            ["https://l.com:8443",0.8]
+        ]}"#;
+        // Lewat parse_settings seperti jalur baca settings.json
+        // asli: token NaN/Infinity literal tidak menggugurkan file.
+        let s = parse_settings(json);
+        assert_eq!(s.lang, "en");
+        assert_eq!(s.dns_custom, "https://NaN.example/dns");
+        // a.com dobel: yang terakhir menang
+        assert_eq!(s.site_zoom_peek("https://a.com/"), Some(2.0));
+        assert_eq!(s.site_zoom_peek("https://l.com:8443/"), Some(0.8));
+        assert_eq!(s.site_zoom.len(), 2);
+        // bentuk site_zoom bukan daftar: kosong, settings lain utuh
+        let s2: Settings = serde_json::from_str(r#"{"lang":"en","site_zoom":{"https://a.com":1.5}}"#).unwrap();
+        let s2 = s2.sanitized();
+        assert_eq!(s2.lang, "en");
+        assert!(s2.site_zoom.is_empty());
+        let s3: Settings = serde_json::from_str(r#"{"site_zoom":"rusak"}"#).unwrap();
+        assert!(s3.sanitized().site_zoom.is_empty());
+        // settings lama tanpa field: kosong
+        let lama: Settings = serde_json::from_str("{}").unwrap();
+        assert!(lama.sanitized().site_zoom.is_empty());
+        // hasil bersih bisa ditulis dan dibaca lagi apa adanya
+        let mut s4 = Settings::default();
+        assert!(s4.set_site_zoom("https://a.com/x", 1.5));
+        let teks = serde_json::to_string(&s4).unwrap();
+        let balik: Settings = serde_json::from_str(&teks).unwrap();
+        assert_eq!(balik.sanitized().site_zoom_peek("https://a.com/"), Some(1.5));
     }
 
     #[test]

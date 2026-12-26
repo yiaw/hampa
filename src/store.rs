@@ -1,5 +1,5 @@
 //! Penyimpanan JSON lokal: settings, bookmark, riwayat, sesi.
-use crate::logic::{export_bookmarks_html, parse_bookmark_import, Settings};
+use crate::logic::{export_bookmarks_html, parse_bookmark_import, parse_settings, Settings};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -66,9 +66,13 @@ fn write_json<T: Serialize>(path: &Path, value: &T) {
 
 impl Store {
     pub fn load(dir: PathBuf) -> Self {
-        let settings: Settings = read_json(&dir.join("settings.json"));
+        // parse_settings toleran per entri site_zoom rusak
+        // (termasuk token NaN/Infinity), bukan default se-file.
+        let settings = std::fs::read_to_string(dir.join("settings.json"))
+            .map(|t| parse_settings(&t))
+            .unwrap_or_default();
         Self {
-            settings: settings.sanitized(),
+            settings,
             bookmarks: read_json(&dir.join("bookmarks.json")),
             history: read_json(&dir.join("history.json")),
             session: read_json(&dir.join("session.json")),
