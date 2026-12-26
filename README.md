@@ -44,6 +44,12 @@ Bookmarks and history are stored locally as JSON; a corrupted data file falls ba
 
 ![Hampa home page](assets/tangkapan-beranda.png)
 
+- Subresource ad/tracker blocking: scripts, images, fetches, and frames from known ad and tracker domains are answered with an empty 403 by a WebView2 `WebResourceRequested` interceptor before they reach the network. Filters are registered per blocked domain only, so ordinary site requests never enter the handler. Toggle in Settings.
+- Separate profiles (Utama, Kerja, Pribadi, Belajar): bookmarks, history, session, settings, and the WebView2 folder are kept apart per profile. Switching applies on restart.
+- Page translation from the menu (auto-detect to the interface language). Note: translation sends the page address to Google Translate.
+- Optional unpacked extensions: off by default. When enabled in Settings and Hampa is restarted, extension folders containing `manifest.json` under `%APPDATA%\Hampa\extensions` are loaded. Warning: unpacked extensions are unsigned and can read and change every page; only load folders from sources you trust.
+- Panels scroll with the mouse wheel; home cards and shortcuts use rounded native drawing.
+
 ## Measured memory
 
 Measured on an i5-8265U laptop with 8 GB RAM on 26 December 2026, counting the private memory of the process tree (shell plus its own WebView2 processes), the same number the toolbar RAM meter shows. Session: home page plus Wikipedia, GitHub, and Mozilla tabs, each tab clicked awake in turn.

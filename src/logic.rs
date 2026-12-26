@@ -3,6 +3,27 @@ use serde::{Deserialize, Serialize};
 
 pub const HOME_URL: &str = "hampa://beranda";
 
+/// Profil data terpisah: bookmark, riwayat, sesi, pengaturan, dan
+/// folder WebView2 sendiri-sendiri. Ganti profil berlaku sesudah
+/// Hampa dibuka ulang.
+pub const PROFILES: &[&str] = &["Utama", "Kerja", "Pribadi", "Belajar"];
+
+pub fn profile_slug(name: &str) -> String {
+    name.to_ascii_lowercase()
+}
+
+/// URL terjemahan halaman lewat Google Translate (auto -> bahasa UI).
+pub fn translate_url(url: &str, lang: &str) -> Option<String> {
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return None;
+    }
+    let tl = if lang == "en" { "en" } else { "id" };
+    Some(format!(
+        "https://translate.google.com/translate?sl=auto&tl={tl}&u={}",
+        url_encode(url)
+    ))
+}
+
 /// Ubah input address bar jadi URL. Teks bebas jadi pencarian DuckDuckGo.
 pub fn normalize_input(input: &str) -> String {
     let s = input.trim();
@@ -121,6 +142,47 @@ pub const BLOCKED_DOMAINS: &[&str] = &[
     "segment.io",
     "fullstory.com",
     "clarity.ms",
+    "ads.yahoo.com",
+    "adservice.google.com",
+    "pagead2.googlesyndication.com",
+    "tpc.googlesyndication.com",
+    "static.doubleclick.net",
+    "ad.doubleclick.net",
+    "analytics.twitter.com",
+    "ads.twitter.com",
+    "bat.bing.com",
+    "snap.licdn.com",
+    "px.ads.linkedin.com",
+    "tr.snapchat.com",
+    "analytics.tiktok.com",
+    "ads.tiktok.com",
+    "mc.yandex.ru",
+    "an.yandex.ru",
+    "adsrvr.org",
+    "bidswitch.net",
+    "casalemedia.com",
+    "contextweb.com",
+    "lijit.com",
+    "pubmatic.com",
+    "rubiconproject.com",
+    "smartadserver.com",
+    "teads.tv",
+    "yieldmo.com",
+    "zedo.com",
+    "adform.net",
+    "adtech.de",
+    "advertising.com",
+    "bluekai.com",
+    "demdex.net",
+    "everesttech.net",
+    "exelator.com",
+    "krxd.net",
+    "mathtag.com",
+    "nexac.com",
+    "quantserve.com",
+    "rlcdn.com",
+    "tapad.com",
+    "turn.com",
 ];
 
 pub fn is_blocked_host(host: &str) -> bool {
@@ -132,6 +194,26 @@ pub fn is_blocked_host(host: &str) -> bool {
 
 pub fn is_blocked_url(url: &str) -> bool {
     host_of(url).map(|h| is_blocked_host(&h)).unwrap_or(false)
+}
+
+/// Subresource (script/gambar/fetch/iframe/dll) yang harus diblokir
+/// interceptor WebResourceRequested. Dokumen utama tidak di sini:
+/// navigasi main-frame ditangani navigation handler, jadi membuka
+/// situsnya langsung tidak ikut terpotong interceptor.
+pub fn should_block_subresource(url: &str, is_document: bool) -> bool {
+    !is_document && is_blocked_url(url)
+}
+
+/// Pola filter WebResourceRequested per domain terblokir.
+pub fn adblock_filters() -> Vec<String> {
+    let mut out = Vec::with_capacity(BLOCKED_DOMAINS.len() * 4);
+    for d in BLOCKED_DOMAINS {
+        for scheme in ["https", "http"] {
+            out.push(format!("{scheme}://{d}/*"));
+            out.push(format!("{scheme}://*.{d}/*"));
+        }
+    }
+    out
 }
 
 /// Aksen tunggal Hampa: biru cyan antariksa di atas hitam kebiruan.
@@ -150,6 +232,8 @@ pub struct Settings {
     pub dns_custom: String,
     pub adblock: bool,
     pub idle_sleep_minutes: u64,
+    pub profile: String,
+    pub extensions: bool,
 }
 
 impl Default for Settings {
@@ -163,6 +247,8 @@ impl Default for Settings {
             dns_custom: String::new(),
             adblock: true,
             idle_sleep_minutes: 10,
+            profile: "Utama".into(),
+            extensions: false,
         }
     }
 }
@@ -186,6 +272,9 @@ impl Settings {
         ];
         if !DNS.contains(&self.dns.as_str()) {
             self.dns = "system".into();
+        }
+        if !PROFILES.contains(&self.profile.as_str()) {
+            self.profile = "Utama".into();
         }
         self
     }
@@ -226,9 +315,10 @@ impl Settings {
                 " --dns-over-https-mode=secure --dns-over-https-templates={t}"
             );
         }
+        let ext = if self.extensions { "" } else { "--disable-extensions" };
         format!(
             "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,SpareRendererForSitePerProcess,BackForwardCache,Translate,MediaRouter,OptimizationHints \
-             --enable-features={enable} --process-per-site --renderer-process-limit=6 --disable-gpu --in-process-gpu --disable-software-rasterizer --disable-extensions --disable-component-update --disable-background-networking \
+             --enable-features={enable} --process-per-site --renderer-process-limit=6 --disable-gpu --in-process-gpu --disable-software-rasterizer {ext} --disable-component-update --disable-background-networking \
              --disk-cache-size=134217728 --media-cache-size=67108864{extra}"
         )
     }
@@ -494,6 +584,29 @@ mod tests {
         let mut got = descendant_pids(&procs, 10);
         got.sort_unstable();
         assert_eq!(got, vec![10, 11, 12]);
+    }
+
+    #[test]
+    fn adblock_subresource() {
+        assert!(should_block_subresource("https://ads.doubleclick.net/x.js", false));
+        assert!(should_block_subresource("https://www.google-analytics.com/collect", false));
+        assert!(!should_block_subresource("https://ads.doubleclick.net/", true));
+        assert!(!should_block_subresource("https://example.com/app.js", false));
+        let f = adblock_filters();
+        assert!(f.contains(&"https://*.doubleclick.net/*".to_string()));
+        assert_eq!(f.len(), BLOCKED_DOMAINS.len() * 4);
+    }
+
+    #[test]
+    fn profil_dan_terjemahan() {
+        assert_eq!(profile_slug("Kerja"), "kerja");
+        let s = Settings { profile: "ngawur".into(), ..Default::default() }.sanitized();
+        assert_eq!(s.profile, "Utama");
+        assert!(translate_url("https://example.com/a?b=1", "id").unwrap().contains("tl=id"));
+        assert!(translate_url("hampa://beranda", "id").is_none());
+        assert!(Settings::default().browser_args().contains("--disable-extensions"));
+        let s2 = Settings { extensions: true, ..Default::default() };
+        assert!(!s2.browser_args().contains("--disable-extensions"));
     }
 
     #[test]

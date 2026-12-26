@@ -94,6 +94,29 @@ mod app {
             .unwrap_or_else(|| PathBuf::from("."));
         base.join("Hampa")
     }
+    fn profile_name() -> String {
+        let name = std::fs::read_to_string(app_dir().join("profile.txt"))
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        if PROFILES.contains(&name.as_str()) { name } else { "Utama".into() }
+    }
+    fn profile_store_dir() -> PathBuf {
+        let name = profile_name();
+        if name == "Utama" {
+            app_dir()
+        } else {
+            app_dir().join("profiles").join(profile_slug(&name))
+        }
+    }
+    fn profile_local_dir() -> PathBuf {
+        let name = profile_name();
+        if name == "Utama" {
+            local_dir()
+        } else {
+            local_dir().join("profiles").join(profile_slug(&name))
+        }
+    }
     fn local_dir() -> PathBuf {
         let base = std::env::var_os("LOCALAPPDATA")
             .map(PathBuf::from)
@@ -191,6 +214,56 @@ window.ipc.postMessage(JSON.stringify({{src:'tab',id:{id},cmd:'shortcut',action:
         }
     }
 
+    /// Adblock subresource: interceptor WebResourceRequested
+    /// memblokir script/gambar/fetch/iframe dari domain iklan &
+    /// tracker dengan respons 403 kosong, sebelum jaringan.
+    /// Filter per domain terblokir saja, jadi permintaan situs
+    /// biasa tidak pernah masuk handler (RAM/CPU tetap hemat).
+    fn install_adblock(view: &WebView) {
+        use webview2_com::Microsoft::Web::WebView2::Win32::{
+            COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT,
+        };
+        use webview2_com::WebResourceRequestedEventHandler;
+        use windows_core::{HSTRING, PWSTR};
+        let wv = view.webview();
+        let env = view.environment();
+        unsafe {
+            for f in adblock_filters() {
+                let _ = wv.AddWebResourceRequestedFilter(
+                    &HSTRING::from(f.as_str()),
+                    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+                );
+            }
+            let mut token: i64 = 0;
+            let _ = wv.add_WebResourceRequested(
+                &WebResourceRequestedEventHandler::create(Box::new(move |_, args| {
+                    let Some(args) = args else { return Ok(()) };
+                    let mut ctx = COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL;
+                    let _ = args.ResourceContext(&mut ctx);
+                    let req = args.Request()?;
+                    let mut uri = PWSTR::null();
+                    req.Uri(&mut uri)?;
+                    let url = uri.to_string().unwrap_or_default();
+                    if should_block_subresource(
+                        &url,
+                        ctx == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT,
+                    ) {
+                        if let Ok(resp) = env.CreateWebResourceResponse(
+                            None,
+                            403,
+                            &HSTRING::from("Blocked"),
+                            &HSTRING::from("Content-Type: text/plain"),
+                        ) {
+                            let _ = args.SetResponse(&resp);
+                        }
+                    }
+                    Ok(())
+                })),
+                &mut token,
+            );
+        }
+    }
+
     struct App {
         store: Store,
         tabs: Vec<Tab>,
@@ -234,13 +307,29 @@ window.ipc.postMessage(JSON.stringify({{src:'tab',id:{id},cmd:'shortcut',action:
             let proxy5 = self.proxy.clone();
             let proxy6 = self.proxy.clone();
             let adblock = self.store.settings.adblock;
-            let args = self.store.settings.browser_args();
+            let mut args = self.store.settings.browser_args();
+            if self.store.settings.extensions {
+                let ext_root = app_dir().join("extensions");
+                let _ = std::fs::create_dir_all(&ext_root);
+                let mut dirs: Vec<String> = Vec::new();
+                if let Ok(rd) = std::fs::read_dir(&ext_root) {
+                    for e in rd.flatten() {
+                        let d = e.path();
+                        if d.join("manifest.json").exists() {
+                            dirs.push(d.to_string_lossy().into_owned());
+                        }
+                    }
+                }
+                if !dirs.is_empty() {
+                    args.push_str(&format!(" --load-extension={}", dirs.join(",")));
+                }
+            }
             let dl_dir = downloads_dir();
 
             let (mut ctx_owned, data_dir) = match kind {
                 Kind::Normal | Kind::Private => (None, None),
                 Kind::SekaliPakai => {
-                    let dir = local_dir().join(format!("sekali-pakai-{id}"));
+                    let dir = profile_local_dir().join(format!("sekali-pakai-{id}"));
                     let _ = std::fs::create_dir_all(&dir);
                     (Some(WebContext::new(Some(dir.clone()))), Some(dir))
                 }
@@ -249,7 +338,7 @@ window.ipc.postMessage(JSON.stringify({{src:'tab',id:{id},cmd:'shortcut',action:
             // pertama dibuka: tab normal + privat (incognito folder
             // sama) berbagi satu grup proses WebView2.
             if self.shared_ctx.is_none() && kind != Kind::SekaliPakai {
-                let dir = local_dir().join("WebView2");
+                let dir = profile_local_dir().join("WebView2");
                 let _ = std::fs::create_dir_all(&dir);
                 self.shared_ctx = Some(WebContext::new(Some(dir)));
             }
@@ -323,7 +412,12 @@ window.ipc.postMessage(JSON.stringify({{src:'tab',id:{id},cmd:'shortcut',action:
             });
             builder = builder.with_additional_browser_args(args).with_url(url);
             match builder.build_as_child(window) {
-                Ok(view) => (Some(view), ctx_owned, data_dir),
+                Ok(view) => {
+                    if adblock {
+                        install_adblock(&view);
+                    }
+                    (Some(view), ctx_owned, data_dir)
+                }
                 Err(e) => {
                     let log = local_dir().join("debug.log");
                     let _ = std::fs::write(
@@ -597,6 +691,8 @@ window.ipc.postMessage(JSON.stringify({{src:'tab',id:{id},cmd:'shortcut',action:
                             (if en { "Single-use tab timer (minutes)" } else { "Timer Tab Sekali Pakai (menit)" }.into(), s.sekali_pakai_minutes.to_string()),
                             (if en { "Encrypted DNS" } else { "DNS terenkripsi" }.into(), s.dns.clone()),
                             (if en { "Block ads/trackers" } else { "Blokir iklan/tracker" }.into(), on(s.adblock)),
+                            (if en { "Profile (applies on restart)" } else { "Profil (berlaku sesudah dibuka ulang)" }.into(), s.profile.clone()),
+                            (if en { "Extensions (unpacked, restart)" } else { "Ekstensi (folder unpacked, buka ulang)" }.into(), on(s.extensions)),
                         ],
                     )
                 }
@@ -639,6 +735,13 @@ window.ipc.postMessage(JSON.stringify({{src:'tab',id:{id},cmd:'shortcut',action:
                     s.dns = DNS[(i + 1) % DNS.len()].into();
                 }
                 6 => s.adblock = !s.adblock,
+                7 => {
+                    let i = PROFILES.iter().position(|p| *p == s.profile).unwrap_or(0);
+                    s.profile = PROFILES[(i + 1) % PROFILES.len()].into();
+                    let _ = std::fs::create_dir_all(app_dir());
+                    let _ = std::fs::write(app_dir().join("profile.txt"), &s.profile);
+                }
+                8 => s.extensions = !s.extensions,
                 _ => return,
             }
             self.store.settings = self.store.settings.clone().sanitized();
@@ -758,7 +861,7 @@ window.ipc.postMessage(JSON.stringify({{src:'tab',id:{id},cmd:'shortcut',action:
             let log = local_dir().join("debug.log");
             let _ = std::fs::write(&log, format!("panic: {info}\n"));
         }));
-        let store = Store::load(app_dir());
+        let store = Store::load(profile_store_dir());
         let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
         let proxy = event_loop.create_proxy();
         let window = match WindowBuilder::new()
@@ -1086,6 +1189,12 @@ window.ipc.postMessage(JSON.stringify({{src:'tab',id:{id},cmd:'shortcut',action:
             "history" => app.panel = Panel::History,
             "downloads" => app.panel = Panel::Downloads,
             "settings" => app.panel = Panel::Settings,
+            "translate" => {
+                let url = app.tabs.get(app.active).map(|t| t.url.clone()).unwrap_or_default();
+                if let Some(t) = translate_url(&url, &app.store.settings.lang) {
+                    app.navigate_active(window, &t, w, h);
+                }
+            }
             "find" => native::set_find_mode(),
             "sleepOthers" => app.sleep_others(),
             "print" => {

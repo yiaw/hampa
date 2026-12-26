@@ -104,6 +104,7 @@ struct Shared {
     font_big: HFONT,
     brush_field: HBRUSH,
     find_mode: bool,
+    panel_scroll: i32,
 }
 
 thread_local! {
@@ -258,6 +259,18 @@ unsafe fn fill(hdc: HDC, r: &RECT, color: COLORREF) {
     DeleteObject(brush as _);
 }
 
+unsafe fn round_card(hdc: HDC, r: &RECT, fill_color: COLORREF, line: COLORREF) {
+    let brush = CreateSolidBrush(fill_color);
+    let pen = CreatePen(PS_SOLID, 1, line);
+    let old_b = SelectObject(hdc, brush as _);
+    let old_p = SelectObject(hdc, pen as _);
+    RoundRect(hdc, r.left, r.top, r.right, r.bottom, 16, 16);
+    SelectObject(hdc, old_p);
+    SelectObject(hdc, old_b);
+    DeleteObject(pen as _);
+    DeleteObject(brush as _);
+}
+
 unsafe fn frame(hdc: HDC, r: &RECT, color: COLORREF) {
     let pen = CreatePen(PS_SOLID, 1, color);
     let old_pen = SelectObject(hdc, pen as _);
@@ -382,7 +395,7 @@ unsafe fn paint(hwnd: HWND, sh: &Shared) {
     text(mem, &rects[7], "⋮", p.fg, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
 
     if snap.panel != Panel::None {
-        paint_panel(mem, w, h, snap, &p);
+        paint_panel(mem, w, h, snap, &p, sh.panel_scroll);
     } else if snap.home_active {
         paint_home(mem, w, h, sh, &p);
     }
@@ -453,8 +466,7 @@ unsafe fn paint_home(hdc: HDC, w: i32, h: i32, sh: &Shared, p: &Palette) {
             right: x0 + (i as i32 + 1) * card_w - s(scale, 5),
             bottom: card_y + s(scale, 92),
         };
-        fill(hdc, &r, p.bg2);
-        frame(hdc, &r, p.line);
+        round_card(hdc, &r, p.bg2, p.line);
         let lr = RECT { left: r.left + s(scale, 14), top: r.top + s(scale, 10), right: r.right - s(scale, 8), bottom: r.top + s(scale, 32) };
         text(hdc, &lr, label, p.muted, DT_SINGLELINE | DT_VCENTER);
         SelectObject(hdc, sh.font_big as _);
@@ -481,8 +493,7 @@ unsafe fn paint_home(hdc: HDC, w: i32, h: i32, sh: &Shared, p: &Palette) {
 
     let rects = shortcut_rects(w, h, scale);
     for ((name, _, icon), r) in SHORTCUTS.iter().zip(rects.iter()) {
-        fill(hdc, r, p.bg2);
-        frame(hdc, r, p.line);
+        round_card(hdc, r, p.bg2, p.line);
         let ir = RECT { left: r.left + s(scale, 12), top: r.top + s(scale, 10), right: r.left + s(scale, 52), bottom: r.top + s(scale, 40) };
         text(hdc, &ir, icon, p.accent, DT_SINGLELINE | DT_VCENTER);
         let nr = RECT { left: r.left + s(scale, 12), top: r.top + s(scale, 38), right: r.right - s(scale, 8), bottom: r.bottom - s(scale, 4) };
@@ -490,7 +501,7 @@ unsafe fn paint_home(hdc: HDC, w: i32, h: i32, sh: &Shared, p: &Palette) {
     }
 }
 
-unsafe fn paint_panel(hdc: HDC, w: i32, h: i32, snap: &Snap, p: &Palette) {
+unsafe fn paint_panel(hdc: HDC, w: i32, h: i32, snap: &Snap, p: &Palette, scroll: i32) {
     let scale = snap.scale;
     let area = RECT { left: 0, top: CHROME_H, right: w, bottom: h };
     fill(hdc, &area, p.bg2);
@@ -523,7 +534,11 @@ unsafe fn paint_panel(hdc: HDC, w: i32, h: i32, snap: &Snap, p: &Palette) {
         text(hdc, &r, if snap.lang_en { "Empty" } else { "Kosong" }, p.muted, DT_SINGLELINE | DT_VCENTER);
     }
     let rects = panel_row_rects(w, h, snap.panel_rows.len(), scale, import_row);
-    for ((main, sub), r) in snap.panel_rows.iter().zip(rects.iter()) {
+    for ((main, sub), r0) in snap.panel_rows.iter().zip(rects.iter()) {
+        let r = &RECT { top: r0.top - scroll, bottom: r0.bottom - scroll, ..*r0 };
+        if r.bottom < CHROME_H + s(scale, 100) {
+            continue;
+        }
         if r.top >= h {
             break;
         }
@@ -564,6 +579,7 @@ unsafe fn show_menu(hwnd: HWND, x: i32, y: i32, lang_en: bool) {
             ("Zoom 100%", "zoomReset", 9),
             ("Print\tCtrl+P", "print", 10),
             ("Sleep other tabs", "sleepOthers", 11),
+            ("Translate page", "translate", 13),
             ("Settings", "settings", 12),
         ]
     } else {
@@ -579,6 +595,7 @@ unsafe fn show_menu(hwnd: HWND, x: i32, y: i32, lang_en: bool) {
             ("Zoom 100%", "zoomReset", 9),
             ("Cetak\tCtrl+P", "print", 10),
             ("Tidurkan tab lain", "sleepOthers", 11),
+            ("Terjemahkan halaman", "translate", 13),
             ("Pengaturan", "settings", 12),
         ]
     };
@@ -673,8 +690,10 @@ unsafe fn on_click(hwnd: HWND, x: i32, y: i32) {
                 return;
             }
         }
+        let scroll = SHARED.with(|cell| cell.borrow().as_ref().map(|sh| sh.panel_scroll).unwrap_or(0));
         let rects = panel_row_rects(w, h, snap.panel_rows.len(), scale, snap.panel == Panel::Bookmarks);
-        for (i, r) in rects.iter().enumerate() {
+        for (i, r0) in rects.iter().enumerate() {
+            let r = &RECT { top: r0.top - scroll, bottom: r0.bottom - scroll, ..*r0 };
             if in_rect(r, x, y) {
                 push_action(Action::PanelRow(i));
                 return;
@@ -737,6 +756,19 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             0
         }
         WM_ERASEBKGND => 1,
+        WM_MOUSEWHEEL => {
+            let delta = ((wparam >> 16) & 0xffff) as i16 as i32;
+            SHARED.with(|cell| {
+                if let Some(sh) = cell.borrow_mut().as_mut() {
+                    if sh.snap.panel != Panel::None {
+                        let max = (sh.snap.panel_rows.len() as i32 * 40).max(0);
+                        sh.panel_scroll = (sh.panel_scroll - delta / 3).clamp(0, max);
+                    }
+                }
+            });
+            InvalidateRect(hwnd, std::ptr::null(), 0);
+            0
+        }
         WM_LBUTTONDOWN => {
             let x = (lparam & 0xffff) as i16 as i32;
             let y = ((lparam >> 16) & 0xffff) as i16 as i32;
@@ -883,6 +915,7 @@ pub fn install(hwnd_isize: isize, scale: f64, wake: Box<dyn Fn()>) {
                 font_big,
                 brush_field: CreateSolidBrush(palette(true).field),
                 find_mode: false,
+                panel_scroll: 0,
             });
         });
         SetFocus(edit);
