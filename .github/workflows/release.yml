@@ -1,0 +1,26 @@
+name: Release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test
+      - run: cargo build --release
+      - name: Package
+        shell: pwsh
+        run: |
+          Copy-Item target/release/hampa.exe hampa.exe
+          Compress-Archive -Path hampa.exe, LICENSE, README.md -DestinationPath hampa-windows-x64.zip
+          (Get-FileHash hampa-windows-x64.zip -Algorithm SHA256).Hash | Out-File hampa-windows-x64.zip.sha256
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            hampa.exe
+            hampa-windows-x64.zip
+            hampa-windows-x64.zip.sha256
