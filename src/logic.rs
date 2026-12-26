@@ -1,0 +1,356 @@
+//! Logika murni Hampa: tanpa GUI, bisa dites di platform mana pun.
+use serde::{Deserialize, Serialize};
+
+pub const HOME_URL: &str = "hampa://beranda";
+
+/// Ubah input address bar jadi URL. Teks bebas jadi pencarian DuckDuckGo.
+pub fn normalize_input(input: &str) -> String {
+    let s = input.trim();
+    if s.is_empty() {
+        return HOME_URL.to_string();
+    }
+    if matches!(s, "hampa:home" | "hampa://home" | "hampa://beranda" | "beranda") {
+        return HOME_URL.to_string();
+    }
+    if s.starts_with("http://") || s.starts_with("https://") || s.starts_with("about:") {
+        return s.to_string();
+    }
+    let looks_like_host = !s.contains(char::is_whitespace)
+        && (s.contains('.') || s.starts_with("localhost"))
+        && !s.starts_with('.');
+    if looks_like_host {
+        let scheme = if s.starts_with("localhost") || s.starts_with("127.") {
+            "http"
+        } else {
+            "https"
+        };
+        return format!("{scheme}://{s}");
+    }
+    format!("https://duckduckgo.com/?q={}", url_encode(s))
+}
+
+/// Alamat yang boleh ditampilkan di address bar. Data URL internal
+/// (hasil load_html home) tidak pernah ditampilkan apa adanya.
+pub fn display_url(url: &str) -> String {
+    let u = url.trim();
+    if u.is_empty()
+        || matches!(u, "hampa:home" | "hampa://home" | "hampa://beranda" | "about:blank")
+        || u.starts_with("data:text/html")
+    {
+        return HOME_URL.to_string();
+    }
+    if u.starts_with("data:") {
+        return "data:\u{2026}".to_string();
+    }
+    u.to_string()
+}
+
+/// URL kanonis untuk disimpan di tab/sesi/riwayat: data URL home
+/// kembali jadi alamat beranda, sisanya apa adanya.
+pub fn canonical_url(url: &str) -> String {
+    if url.starts_with("data:text/html") || matches!(url, "hampa:home" | "hampa://home") {
+        HOME_URL.to_string()
+    } else {
+        url.to_string()
+    }
+}
+
+/// PID root + semua turunannya dari daftar (pid, parent_pid).
+/// Proses lain (mis. msedgewebview2 aplikasi lain) tidak ikut,
+/// siklus parent tidak membuat loop.
+pub fn descendant_pids(procs: &[(u32, u32)], root: u32) -> Vec<u32> {
+    let mut mine = vec![root];
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (pid, parent) in procs {
+            if *pid != root && mine.contains(parent) && !mine.contains(pid) {
+                mine.push(*pid);
+                changed = true;
+            }
+        }
+    }
+    mine
+}
+
+pub fn url_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            b' ' => out.push('+'),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+pub fn host_of(url: &str) -> Option<String> {
+    let rest = url.split("://").nth(1)?;
+    let host = rest.split(['/', '?', '#', ':']).next()?;
+    if host.is_empty() {
+        None
+    } else {
+        Some(host.to_ascii_lowercase())
+    }
+}
+
+/// Domain iklan/tracker pihak ketiga umum. Titik integrasi blocking:
+/// wry tidak mengekspos WebResourceRequested, jadi daftar ini dipakai
+/// untuk memblokir navigasi main-frame + disiapkan untuk interceptor.
+pub const BLOCKED_DOMAINS: &[&str] = &[
+    "doubleclick.net",
+    "googlesyndication.com",
+    "googleadservices.com",
+    "google-analytics.com",
+    "googletagmanager.com",
+    "facebook.net",
+    "connect.facebook.net",
+    "scorecardresearch.com",
+    "amazon-adsystem.com",
+    "adnxs.com",
+    "adsrvr.org",
+    "criteo.com",
+    "outbrain.com",
+    "taboola.com",
+    "moatads.com",
+    "hotjar.com",
+    "mixpanel.com",
+    "segment.io",
+    "fullstory.com",
+    "clarity.ms",
+];
+
+pub fn is_blocked_host(host: &str) -> bool {
+    let h = host.to_ascii_lowercase();
+    BLOCKED_DOMAINS
+        .iter()
+        .any(|d| h == *d || h.ends_with(&format!(".{d}")))
+}
+
+pub fn is_blocked_url(url: &str) -> bool {
+    host_of(url).map(|h| is_blocked_host(&h)).unwrap_or(false)
+}
+
+/// Aksen tunggal Hampa: biru cyan antariksa di atas hitam kebiruan.
+/// Mode terang memakai biru lebih gelap supaya kontras teks tetap lolos.
+pub const ACCENT_DARK: &str = "#57c8ff";
+pub const ACCENT_LIGHT: &str = "#0b6fa8";
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Settings {
+    pub dark: bool,
+    pub lang: String,
+    pub memory_limit_mb: u64,
+    pub sekali_pakai_minutes: u64,
+    pub dns: String,
+    pub dns_custom: String,
+    pub adblock: bool,
+    pub idle_sleep_minutes: u64,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            dark: true,
+            lang: "id".into(),
+            memory_limit_mb: 1536,
+            sekali_pakai_minutes: 15,
+            dns: "system".into(),
+            dns_custom: String::new(),
+            adblock: true,
+            idle_sleep_minutes: 10,
+        }
+    }
+}
+
+impl Settings {
+    pub fn sanitized(mut self) -> Self {
+        self.sekali_pakai_minutes = self.sekali_pakai_minutes.clamp(5, 60);
+        self.memory_limit_mb = self.memory_limit_mb.clamp(256, 16384);
+        if self.lang != "en" {
+            self.lang = "id".into();
+        }
+        const DNS: &[&str] = &[
+            "system",
+            "google",
+            "cloudflare",
+            "quad9",
+            "adguard",
+            "opendns",
+            "cleanbrowsing",
+            "custom",
+        ];
+        if !DNS.contains(&self.dns.as_str()) {
+            self.dns = "system".into();
+        }
+        self
+    }
+
+    pub fn accent(&self) -> &'static str {
+        if self.dark { ACCENT_DARK } else { ACCENT_LIGHT }
+    }
+
+    /// Template DoH untuk pilihan DNS, None untuk sistem.
+    pub fn doh_template(&self) -> Option<String> {
+        let t = match self.dns.as_str() {
+            "google" => "https://dns.google/dns-query",
+            "cloudflare" => "https://cloudflare-dns.com/dns-query",
+            "quad9" => "https://dns.quad9.net/dns-query",
+            "adguard" => "https://dns.adguard-dns.com/dns-query",
+            "opendns" => "https://doh.opendns.com/dns-query",
+            "cleanbrowsing" => "https://doh.cleanbrowsing.org/doh/family-filter/",
+            "custom" if self.dns_custom.starts_with("https://") => {
+                return Some(self.dns_custom.clone())
+            }
+            _ => return None,
+        };
+        Some(t.to_string())
+    }
+
+    /// Argumen browser tambahan WebView2 untuk DoH (best-effort Chromium flag).
+    pub fn browser_args(&self) -> String {
+        match self.doh_template() {
+            Some(t) => format!(
+                "--enable-features=DnsOverHttps --dns-over-https-mode=secure --dns-over-https-templates={t}"
+            ),
+            None => String::new(),
+        }
+    }
+}
+
+/// Tab Sekali Pakai kedaluwarsa?
+pub fn sekali_pakai_expired(created_unix: u64, now_unix: u64, minutes: u64) -> bool {
+    now_unix >= created_unix.saturating_add(minutes.clamp(5, 60) * 60)
+}
+
+pub fn sekali_pakai_remaining_secs(created_unix: u64, now_unix: u64, minutes: u64) -> u64 {
+    created_unix
+        .saturating_add(minutes.clamp(5, 60) * 60)
+        .saturating_sub(now_unix)
+}
+
+/// Kebijakan tidur: tab bukan aktif yang idle melewati batas, atau
+/// semua tab bukan aktif bila RAM melewati batas memori.
+pub fn should_sleep(
+    is_active: bool,
+    idle_secs: u64,
+    idle_limit_minutes: u64,
+    ram_mb: u64,
+    ram_limit_mb: u64,
+) -> bool {
+    if is_active {
+        return false;
+    }
+    if ram_limit_mb > 0 && ram_mb > ram_limit_mb {
+        return true;
+    }
+    idle_limit_minutes > 0 && idle_secs >= idle_limit_minutes * 60
+}
+
+/// Rasio RAM 0..=1 terhadap batas, buat lebar bar meter RAM.
+pub fn ram_ratio(ram_mb: u64, ram_limit_mb: u64) -> f64 {
+    if ram_limit_mb == 0 {
+        return 0.0;
+    }
+    (ram_mb as f64 / ram_limit_mb as f64).clamp(0.0, 1.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_url_dan_cari() {
+        assert_eq!(normalize_input("example.com"), "https://example.com");
+        assert_eq!(normalize_input("localhost:8080/x"), "http://localhost:8080/x");
+        assert_eq!(normalize_input("https://a.b/c"), "https://a.b/c");
+        assert_eq!(
+            normalize_input("rust webview2"),
+            "https://duckduckgo.com/?q=rust+webview2"
+        );
+        assert_eq!(normalize_input("  "), HOME_URL);
+        assert_eq!(normalize_input("hampa:home"), HOME_URL);
+        assert_eq!(normalize_input("hampa://home"), HOME_URL);
+        assert_eq!(normalize_input("hampa://beranda"), HOME_URL);
+        assert_eq!(HOME_URL, "hampa://beranda");
+    }
+
+    #[test]
+    fn display_url_tidak_pernah_data_internal() {
+        let data = "data:text/html;charset=utf-8;base64,PCFkb2N0eXBlIGh0bWw+";
+        assert_eq!(display_url(data), "hampa://beranda");
+        assert_eq!(display_url("hampa://home"), "hampa://beranda");
+        assert_eq!(display_url("about:blank"), "hampa://beranda");
+        assert_eq!(display_url("data:image/png;base64,AAAA"), "data:\u{2026}");
+        assert_eq!(display_url("https://example.com/x"), "https://example.com/x");
+        assert_eq!(canonical_url(data), HOME_URL);
+        assert_eq!(canonical_url("https://example.com"), "https://example.com");
+    }
+
+    #[test]
+    fn descendant_hanya_pohon_sendiri() {
+        // 10=root hampa, 11/12 turunan WebView2, 99 WebView2 aplikasi lain,
+        // 13 anak 99, 20<->21 siklus tidak nyambung root.
+        let procs = [(10, 1), (11, 10), (12, 11), (99, 1), (13, 99), (20, 21), (21, 20)];
+        let mut got = descendant_pids(&procs, 10);
+        got.sort_unstable();
+        assert_eq!(got, vec![10, 11, 12]);
+    }
+
+    #[test]
+    fn blocklist_domain() {
+        assert!(is_blocked_url("https://ads.doubleclick.net/x"));
+        assert!(is_blocked_url("https://www.google-analytics.com/a"));
+        assert!(!is_blocked_url("https://example.com/doubleclick.net"));
+        assert!(!is_blocked_url("https://notdoubleclick.net.evil.com/"));
+    }
+
+    #[test]
+    fn sekali_pakai_expiry() {
+        assert!(!sekali_pakai_expired(1000, 1000 + 299, 5));
+        assert!(sekali_pakai_expired(1000, 1000 + 300, 5));
+        assert_eq!(sekali_pakai_remaining_secs(1000, 1100, 5), 200);
+        // clamp 60 menit
+        assert!(!sekali_pakai_expired(0, 3599, 999));
+        assert!(sekali_pakai_expired(0, 3600, 999));
+    }
+
+    #[test]
+    fn sleep_policy() {
+        assert!(!should_sleep(true, 9999, 10, 9999, 100));
+        assert!(should_sleep(false, 600, 10, 100, 1536));
+        assert!(!should_sleep(false, 60, 10, 100, 1536));
+        assert!(should_sleep(false, 0, 10, 2000, 1536));
+    }
+
+    #[test]
+    fn settings_sanitized_dan_dns() {
+        let s = Settings {
+            sekali_pakai_minutes: 1,
+            dns: "ngawur".into(),
+            lang: "xx".into(),
+            ..Default::default()
+        }
+        .sanitized();
+        assert_eq!(s.sekali_pakai_minutes, 5);
+        assert_eq!(s.dns, "system");
+        assert_eq!(s.lang, "id");
+        let s2 = Settings {
+            dns: "cloudflare".into(),
+            ..Default::default()
+        };
+        assert!(s2.browser_args().contains("cloudflare-dns.com"));
+        assert_eq!(Settings::default().accent(), ACCENT_DARK);
+    }
+
+    #[test]
+    fn ram_ratio_bar() {
+        assert!((ram_ratio(768, 1536) - 0.5).abs() < 0.001);
+        assert_eq!(ram_ratio(99999, 1536), 1.0);
+        assert_eq!(ram_ratio(100, 0), 0.0);
+    }
+}
