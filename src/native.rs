@@ -54,6 +54,7 @@ pub struct TabSnap {
     pub sleeping: bool,
     pub left_secs: Option<u64>,
     pub pinned: bool,
+    pub muted: bool,
 }
 
 #[derive(Clone)]
@@ -345,6 +346,9 @@ unsafe fn paint(hwnd: HWND, sh: &Shared) {
             // di font tab, akhiran teks sama seperti Privat/tidur
             label.push_str(" · Pin");
         }
+        if tab.muted {
+            label.push_str(if snap.lang_en { " · muted" } else { " · bisu" });
+        }
         if tab.sleeping {
             label.push_str(if snap.lang_en { " · asleep" } else { " · tidur" });
         }
@@ -604,6 +608,7 @@ unsafe fn show_menu(hwnd: HWND, x: i32, y: i32, lang_en: bool) {
             ("Zoom in", "zoomIn", 7),
             ("Zoom out", "zoomOut", 8),
             ("Zoom 100%", "zoomReset", 9),
+            ("Mute tab\tCtrl+M", "mute", 17),
             ("Print\tCtrl+P", "print", 10),
             ("Sleep other tabs", "sleepOthers", 11),
             ("Translate page", "translate", 13),
@@ -623,6 +628,7 @@ unsafe fn show_menu(hwnd: HWND, x: i32, y: i32, lang_en: bool) {
             ("Zoom masuk", "zoomIn", 7),
             ("Zoom keluar", "zoomOut", 8),
             ("Zoom 100%", "zoomReset", 9),
+            ("Bisukan tab\tCtrl+M", "mute", 17),
             ("Cetak\tCtrl+P", "print", 10),
             ("Tidurkan tab lain", "sleepOthers", 11),
             ("Terjemahkan halaman", "translate", 13),
@@ -775,6 +781,7 @@ fn shortcut_for(vk: u32) -> Option<&'static str> {
         (0x4A, false) => Some("downloads"),
         (0x46, false) => Some("find"),
         (0x50, false) => Some("print"),
+        (0x4D, false) => Some("mute"),
         _ => None,
     }
 }

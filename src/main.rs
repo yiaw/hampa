@@ -63,6 +63,10 @@ mod app {
         zoom: f64,
         skip_history_once: bool,
         pinned: bool,
+        /// Niat bisu melekat ke tab, bukan halaman: navigasi,
+        /// tidur-bangun, dan media baru tetap bisu sampai
+        /// user membunyikan lagi (masukan Athena/Hel).
+        muted: bool,
         /// Halaman lagi bekerja (form kotor/media main): tab
         /// seperti ini tidak pernah ditidurkan berdasar waktu,
         /// cuma di-suspend, biar tidak ada yang berkurang.
@@ -79,6 +83,7 @@ mod app {
         url: String,
         zoom: f64,
         index: usize,
+        muted: bool,
     }
 
     #[derive(Clone)]
@@ -208,7 +213,7 @@ else if(e.ctrlKey&&k==='t')c='new';else if(e.ctrlKey&&k==='w')c='close';
 else if(e.ctrlKey&&k==='tab')c=e.shiftKey?'cyclePrev':'cycle';
 else if(e.ctrlKey&&k==='l')c='addr';else if(e.ctrlKey&&k==='d')c='bookmark';
 else if(e.ctrlKey&&k==='h')c='history';else if(e.ctrlKey&&k==='j')c='downloads';
-else if(e.ctrlKey&&k==='f')c='find';else if(e.ctrlKey&&k==='p')c='print';
+else if(e.ctrlKey&&k==='f')c='find';else if(e.ctrlKey&&k==='p')c='print';else if(e.ctrlKey&&k==='m')c='mute';
 else if(e.key==='F11')c='fullscreen';
 if(c){{e.preventDefault();e.stopPropagation();
 window.ipc.postMessage(JSON.stringify({{src:'tab',id:{id},cmd:'shortcut',action:c}}));}}}},true);
@@ -241,6 +246,20 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 } else {
                     let _ = wv3.Resume();
                 }
+            }
+        }
+    }
+
+    /// Bisukan tab tingkat browser (ICoreWebView2_8::SetIsMuted):
+    /// menutup media baru dan WebAudio, halaman tidak bisa
+    /// membatalkannya (masukan Fenrir). Script halaman tidak
+    /// dipakai buat ini karena media baru bisa lolos bunyi.
+    fn apply_mute(view: &WebView, muted: bool) {
+        use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_8;
+        use windows_core::Interface;
+        if let Ok(wv8) = view.webview().cast::<ICoreWebView2_8>() {
+            unsafe {
+                let _ = wv8.SetIsMuted(muted);
             }
         }
     }
@@ -588,6 +607,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 zoom: 1.0,
                 skip_history_once: false,
                 pinned: false,
+                muted: false,
                 busy: false,
                 scroll_y: 0.0,
                 restore_scroll: false,
@@ -611,8 +631,8 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
         /// tepat sesudah grup pin di kiri.
         fn duplicate_tab(&mut self, window: &tao::window::Window, w: f64, h: f64) {
             let Some(src) = self.tabs.get(self.active) else { return };
-            let (kind, url, title, zoom) =
-                (src.kind, src.url.clone(), src.title.clone(), src.zoom);
+            let (kind, url, title, zoom, muted) =
+                (src.kind, src.url.clone(), src.title.clone(), src.zoom, src.muted);
             let pinned: Vec<bool> = self.tabs.iter().map(|t| t.pinned).collect();
             let at = duplicate_insert_index(self.active, self.tabs.len(), &pinned);
             let id = self.next_id;
@@ -620,6 +640,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             let (view, ctx, data_dir) = self.make_view(window, id, kind, &url, w, h);
             if let Some(view) = &view {
                 let _ = view.zoom(zoom);
+                apply_mute(view, muted);
             }
             self.tabs.insert(at, Tab {
                 id,
@@ -634,6 +655,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 zoom,
                 skip_history_once: true,
                 pinned: false,
+                muted,
                 busy: false,
                 scroll_y: 0.0,
                 restore_scroll: false,
@@ -697,6 +719,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 }
                 if let Some(view) = &tab.view {
                     let _ = view.zoom(tab.zoom);
+                    apply_mute(view, tab.muted);
                 }
             }
             self.layout(w, h);
@@ -734,6 +757,21 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             self.save_session();
         }
 
+        /// Bisukan/bunyikan tab aktif (Ctrl+M). Beranda ditolak
+        /// tanpa membuat WebView2 baru; tab tidur cukup flag-nya
+        /// dibalik dan diterapkan saat bangun, tidak dibangunkan.
+        fn toggle_mute_active(&mut self) {
+            let Some(tab) = self.tabs.get_mut(self.active) else { return };
+            if tab.url == HOME_URL {
+                return;
+            }
+            tab.muted = !tab.muted;
+            if let Some(view) = &tab.view {
+                apply_mute(view, tab.muted);
+            }
+            self.save_session();
+        }
+
         /// Pulihkan tab tertutup terakhir (Ctrl+Shift+T) di
         /// posisi asalnya dengan judul dan zoom yang sama.
         /// Muat ulangnya tidak dicatat sebagai kunjungan baru.
@@ -747,6 +785,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 self.make_view(window, id, Kind::Normal, &closed.url, w, h);
             if let Some(view) = &view {
                 let _ = view.zoom(closed.zoom);
+                apply_mute(view, closed.muted);
             }
             self.tabs.insert(at, Tab {
                 id,
@@ -761,6 +800,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 zoom: closed.zoom,
                 skip_history_once: true,
                 pinned: false,
+                muted: closed.muted,
                 busy: false,
                 scroll_y: 0.0,
                 restore_scroll: false,
@@ -787,6 +827,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                     url: tab.url.clone(),
                     zoom: tab.zoom,
                     index,
+                    muted: tab.muted,
                 });
                 // Tumpukan dibatasi: yang tertua terbuang.
                 if self.closed.len() > MAX_CLOSED_TABS {
@@ -886,6 +927,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                         title: t.title.clone(),
                         url: canonical_url(&t.url),
                         pinned: t.pinned,
+                        muted: t.muted && t.url != HOME_URL,
                     })
                     .collect(),
                 active: self
@@ -1148,6 +1190,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                             None
                         },
                         pinned: t.pinned,
+                        muted: t.muted,
                     })
                     .collect(),
                 active: self.active,
@@ -1450,6 +1493,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                         tab.title = t.title.clone();
                     }
                     tab.pinned = t.pinned;
+                    tab.muted = t.muted && t.url != HOME_URL;
                 }
             }
             app.active = active_new;
@@ -1754,6 +1798,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             "newPriv" => app.new_tab(window, Kind::Private, HOME_URL, w, h, true),
             "duplicate" => app.duplicate_tab(window, w, h),
             "pin" => app.toggle_pin_active(w, h),
+            "mute" => app.toggle_mute_active(),
             "close" => {
                 let i = app.active;
                 app.close_tab(window, i, w, h);

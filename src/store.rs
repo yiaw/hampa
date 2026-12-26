@@ -29,6 +29,11 @@ pub struct SessionTab {
     /// Sesi lama belum punya field ini: anggap tidak ter-pin.
     #[serde(default)]
     pub pinned: bool,
+    /// Sesi lama belum punya field ini: anggap tidak bisu.
+    /// Hanya tab normal yang masuk sesi, jadi bisu tab privat
+    /// dan sekali pakai tidak pernah tersimpan.
+    #[serde(default)]
+    pub muted: bool,
 }
 
 #[derive(Debug, Default)]
@@ -292,8 +297,8 @@ mod tests {
         // sesi baru: pinned tersimpan dan terbaca balik
         let baru = Session {
             tabs: vec![
-                SessionTab { title: "A".into(), url: "https://a.com".into(), pinned: true },
-                SessionTab { title: "B".into(), url: "https://b.com".into(), pinned: false },
+                SessionTab { title: "A".into(), url: "https://a.com".into(), pinned: true, muted: true },
+                SessionTab { title: "B".into(), url: "https://b.com".into(), pinned: false, muted: false },
             ],
             active: 0,
         };
