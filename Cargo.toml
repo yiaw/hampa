@@ -1,6 +1,6 @@
 [package]
 name = "hampa"
-version = "0.1.0"
+version = "0.3.0"
 edition = "2021"
 description = "Hampa: a lightweight Windows browser in Rust with WebView2"
 license = "MIT"
@@ -19,12 +19,20 @@ serde_json = "1"
 
 [target.'cfg(windows)'.dependencies]
 tao = "0.38"
+webview2-com = "0.39"
+windows-core = "0.62"
 wry = { version = "0.58", default-features = false }
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
+    "Win32_Graphics_Gdi",
     "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_LibraryLoader",
     "Win32_System_ProcessStatus",
+    "Win32_System_SystemInformation",
     "Win32_System_Threading",
+    "Win32_UI_Controls_Dialogs",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
 ] }
 
 [profile.release]

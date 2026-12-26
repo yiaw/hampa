@@ -1,0 +1,953 @@
+//! UI native Win32 Hampa: toolbar, tab bar, kolom alamat (EDIT),
+//! beranda, dan panel digambar GDI langsung. WebView2 hanya untuk
+//! isi situs, jadi beranda tidak menyalakan grup proses mesin web.
+#![cfg(windows)]
+
+use std::cell::RefCell;
+use std::ffi::OsStr;
+use std::os::windows::ffi::OsStrExt;
+use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::SystemInformation::GetLocalTime;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetFocus, GetKeyState, SetFocus, VK_CONTROL, VK_SHIFT};
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+pub const CHROME_H: i32 = 88;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Panel {
+    None,
+    Bookmarks,
+    History,
+    Downloads,
+    Settings,
+}
+
+#[derive(Clone, Debug)]
+pub enum Action {
+    Activate(usize),
+    Close(usize),
+    NewTab,
+    Back,
+    Forward,
+    Reload,
+    Home,
+    Star,
+    SleepOthers,
+    Downloads,
+    Navigate(String),
+    PanelRow(usize),
+    PanelClose,
+    ImportBookmarks,
+    Shortcut(String),
+}
+
+#[derive(Clone, Default)]
+pub struct TabSnap {
+    pub title: String,
+    pub kind: String,
+    pub sleeping: bool,
+    pub left_secs: Option<u64>,
+}
+
+#[derive(Clone)]
+pub struct Snap {
+    pub tabs: Vec<TabSnap>,
+    pub active: usize,
+    pub url: String,
+    pub ram_mb: u64,
+    pub ram_limit_mb: u64,
+    pub dark: bool,
+    pub lang_en: bool,
+    pub bookmarked: bool,
+    pub home_active: bool,
+    pub sleeping_tabs: usize,
+    pub panel: Panel,
+    pub panel_title: String,
+    pub panel_rows: Vec<(String, String)>,
+    pub downloads_active: usize,
+    pub scale: f64,
+}
+
+impl Default for Snap {
+    fn default() -> Self {
+        Self {
+            tabs: Vec::new(),
+            active: 0,
+            url: String::new(),
+            ram_mb: 0,
+            ram_limit_mb: 1024,
+            dark: true,
+            lang_en: false,
+            bookmarked: false,
+            home_active: true,
+            sleeping_tabs: 0,
+            panel: Panel::None,
+            panel_title: String::new(),
+            panel_rows: Vec::new(),
+            downloads_active: 0,
+            scale: 1.0,
+        }
+    }
+}
+
+struct Shared {
+    snap: Snap,
+    actions: Vec<Action>,
+    wake: Option<Box<dyn Fn()>>,
+    edit: HWND,
+    old_proc: isize,
+    old_edit_proc: isize,
+    font: HFONT,
+    font_big: HFONT,
+    brush_field: HBRUSH,
+    find_mode: bool,
+}
+
+thread_local! {
+    static SHARED: RefCell<Option<Shared>> = const { RefCell::new(None) };
+}
+
+fn wide(s: &str) -> Vec<u16> {
+    OsStr::new(s).encode_wide().chain([0]).collect()
+}
+
+fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
+    (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
+}
+
+struct Palette {
+    bg: COLORREF,
+    bg2: COLORREF,
+    fg: COLORREF,
+    muted: COLORREF,
+    line: COLORREF,
+    field: COLORREF,
+    accent: COLORREF,
+}
+
+fn palette(dark: bool) -> Palette {
+    if dark {
+        Palette {
+            bg: rgb(4, 6, 15),
+            bg2: rgb(10, 17, 34),
+            fg: rgb(238, 244, 255),
+            muted: rgb(147, 167, 201),
+            line: rgb(28, 43, 74),
+            field: rgb(16, 26, 48),
+            accent: rgb(87, 200, 255),
+        }
+    } else {
+        Palette {
+            bg: rgb(223, 232, 242),
+            bg2: rgb(244, 247, 251),
+            fg: rgb(16, 26, 42),
+            muted: rgb(84, 103, 127),
+            line: rgb(195, 210, 228),
+            field: rgb(228, 236, 245),
+            accent: rgb(11, 111, 168),
+        }
+    }
+}
+
+fn s(scale: f64, v: i32) -> i32 {
+    (v as f64 * scale).round() as i32
+}
+
+/// Rect tombol toolbar: [back, fwd, reload, home, star, ram, dl, menu]
+fn toolbar_rects(w: i32, scale: f64) -> [RECT; 8] {
+    let y = s(scale, 46);
+    let h = s(scale, 36);
+    let bw = s(scale, 38);
+    let mut x = s(scale, 6);
+    let mut rects = [RECT { left: 0, top: 0, right: 0, bottom: 0 }; 8];
+    for i in 0..4 {
+        rects[i] = RECT { left: x, top: y, right: x + bw, bottom: y + h };
+        x += bw + s(scale, 2);
+    }
+    let menu_w = s(scale, 38);
+    let dl_w = s(scale, 44);
+    let ram_w = s(scale, 118);
+    let star_w = s(scale, 38);
+    let right = w - s(scale, 6);
+    rects[7] = RECT { left: right - menu_w, top: y, right, bottom: y + h };
+    rects[6] = RECT { left: rects[7].left - dl_w, top: y, right: rects[7].left, bottom: y + h };
+    rects[5] = RECT { left: rects[6].left - ram_w, top: y, right: rects[6].left, bottom: y + h };
+    rects[4] = RECT { left: rects[5].left - star_w, top: y, right: rects[5].left, bottom: y + h };
+    rects
+}
+
+fn edit_rect(w: i32, scale: f64) -> RECT {
+    let rects = toolbar_rects(w, scale);
+    RECT {
+        left: rects[3].right + s(scale, 8),
+        top: s(scale, 49),
+        right: rects[4].left - s(scale, 4),
+        bottom: s(scale, 79),
+    }
+}
+
+fn tab_rects(w: i32, n: usize, scale: f64) -> Vec<RECT> {
+    if n == 0 {
+        return Vec::new();
+    }
+    let avail = w - s(scale, 56);
+    let tw = (avail / n as i32).clamp(s(scale, 90), s(scale, 210));
+    (0..n)
+        .map(|i| RECT {
+            left: s(scale, 8) + i as i32 * (tw + s(scale, 4)),
+            top: s(scale, 6),
+            right: s(scale, 8) + i as i32 * (tw + s(scale, 4)) + tw,
+            bottom: s(scale, 40),
+        })
+        .collect()
+}
+
+const SHORTCUTS: &[(&str, &str, &str)] = &[
+    ("YouTube", "https://youtube.com", "Y"),
+    ("Google", "https://google.com", "G"),
+    ("GitHub", "https://github.com", "Gh"),
+    ("Wikipedia", "https://id.wikipedia.org", "W"),
+    ("DuckDuckGo", "https://duckduckgo.com", "D"),
+    ("Instagram", "https://instagram.com", "Ig"),
+];
+
+fn shortcut_rects(w: i32, h: i32, scale: f64) -> Vec<RECT> {
+    let cw = s(scale, 760).min(w - s(scale, 48));
+    let x0 = (w - cw) / 2;
+    let y0 = CHROME_H + s(scale, 330).min((h - CHROME_H) / 2);
+    let cols = 3;
+    let cell_w = cw / cols;
+    SHORTCUTS
+        .iter()
+        .enumerate()
+        .map(|(i, _)| {
+            let cx = x0 + (i as i32 % cols) * cell_w;
+            let cy = y0 + (i as i32 / cols) * s(scale, 76);
+            RECT {
+                left: cx + s(scale, 5),
+                top: cy,
+                right: cx + cell_w - s(scale, 5),
+                bottom: cy + s(scale, 66),
+            }
+        })
+        .collect()
+}
+
+fn panel_row_rects(w: i32, h: i32, n: usize, scale: f64, import_row: bool) -> Vec<RECT> {
+    let top = CHROME_H + s(scale, 64) + if import_row { s(scale, 44) } else { 0 };
+    (0..n)
+        .map(|i| RECT {
+            left: s(scale, 24),
+            top: top + i as i32 * s(scale, 40),
+            right: w - s(scale, 24),
+            bottom: (top + (i as i32 + 1) * s(scale, 40)).min(h),
+        })
+        .collect()
+}
+
+fn in_rect(r: &RECT, x: i32, y: i32) -> bool {
+    x >= r.left && x < r.right && y >= r.top && y < r.bottom
+}
+
+unsafe fn fill(hdc: HDC, r: &RECT, color: COLORREF) {
+    let brush = CreateSolidBrush(color);
+    FillRect(hdc, r, brush);
+    DeleteObject(brush as _);
+}
+
+unsafe fn frame(hdc: HDC, r: &RECT, color: COLORREF) {
+    let pen = CreatePen(PS_SOLID, 1, color);
+    let old_pen = SelectObject(hdc, pen as _);
+    let old_brush = SelectObject(hdc, GetStockObject(NULL_BRUSH) as _);
+    Rectangle(hdc, r.left, r.top, r.right, r.bottom);
+    SelectObject(hdc, old_brush);
+    SelectObject(hdc, old_pen);
+    DeleteObject(pen as _);
+}
+
+unsafe fn text(hdc: HDC, r: &RECT, txt: &str, color: COLORREF, flags: u32) {
+    SetTextColor(hdc, color);
+    SetBkMode(hdc, TRANSPARENT as i32);
+    let mut w = wide(txt);
+    let mut rr = *r;
+    DrawTextW(hdc, w.as_mut_ptr(), -1, &mut rr, flags);
+}
+
+fn clock_text(lang_en: bool) -> String {
+    unsafe {
+        let mut t: windows_sys::Win32::Foundation::SYSTEMTIME = std::mem::zeroed();
+        GetLocalTime(&mut t);
+        let days_id = ["Minggu", "Senin", "Selasa", "Rabu", "Kamis", "Jumat", "Sabtu"];
+        let days_en = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+        let months_id = ["Januari", "Februari", "Maret", "April", "Mei", "Juni", "Juli", "Agustus", "September", "Oktober", "November", "Desember"];
+        let months_en = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+        let (days, months) = if lang_en { (days_en, months_en) } else { (days_id, months_id) };
+        format!(
+            "{} {} {} · {:02}:{:02}",
+            days[(t.wDayOfWeek as usize) % 7],
+            t.wDay,
+            months[((t.wMonth.max(1) - 1) as usize) % 12],
+            t.wHour,
+            t.wMinute
+        )
+    }
+}
+
+unsafe fn paint(hwnd: HWND, sh: &Shared) {
+    let mut ps: PAINTSTRUCT = std::mem::zeroed();
+    let hdc = BeginPaint(hwnd, &mut ps);
+    let mut client: RECT = std::mem::zeroed();
+    GetClientRect(hwnd, &mut client);
+    let (w, h) = (client.right, client.bottom);
+    // double buffer
+    let mem = CreateCompatibleDC(hdc);
+    let bmp = CreateCompatibleBitmap(hdc, w.max(1), h.max(1));
+    let old_bmp = SelectObject(mem, bmp as _);
+    let snap = &sh.snap;
+    let p = palette(snap.dark);
+    let scale = snap.scale;
+    fill(mem, &client, p.bg);
+    SelectObject(mem, sh.font as _);
+
+    // tab bar
+    let tabs = tab_rects(w, snap.tabs.len(), scale);
+    for (i, (tab, r)) in snap.tabs.iter().zip(tabs.iter()).enumerate() {
+        fill(mem, r, p.bg2);
+        if i == snap.active {
+            let top = RECT { bottom: r.top + s(scale, 2), ..*r };
+            fill(mem, &top, p.accent);
+        }
+        let mut label = tab.title.clone();
+        if tab.sleeping {
+            label.push_str(if snap.lang_en { " · asleep" } else { " · tidur" });
+        }
+        if tab.kind == "private" {
+            label.push_str(if snap.lang_en { " · Private" } else { " · Privat" });
+        }
+        if let Some(left) = tab.left_secs {
+            label.push_str(&format!(" · {}:{:02}", left / 60, left % 60));
+        }
+        let color = if i == snap.active { p.fg } else { p.muted };
+        let tr = RECT { left: r.left + s(scale, 10), right: r.right - s(scale, 26), ..*r };
+        text(mem, &tr, &label, color, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+        let xr = RECT { left: r.right - s(scale, 26), ..*r };
+        text(mem, &xr, "×", p.muted, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
+    }
+    if let Some(last) = tabs.last() {
+        let nr = RECT {
+            left: last.right + s(scale, 4),
+            top: s(scale, 6),
+            right: last.right + s(scale, 42),
+            bottom: s(scale, 40),
+        };
+        text(mem, &nr, "+", p.fg, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
+    }
+
+    // toolbar
+    let bar = RECT { left: 0, top: s(scale, 40), right: w, bottom: s(scale, CHROME_H) };
+    fill(mem, &bar, p.bg2);
+    let rects = toolbar_rects(w, scale);
+    let glyphs = ["←", "→", "↻", "⌂"];
+    for (i, g) in glyphs.iter().enumerate() {
+        text(mem, &rects[i], g, p.fg, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
+    }
+    let er = edit_rect(w, scale);
+    let pill = RECT { left: er.left - s(scale, 6), top: s(scale, 46), right: er.right + s(scale, 2), bottom: s(scale, 82) };
+    fill(mem, &pill, p.field);
+    frame(mem, &pill, p.line);
+    text(
+        mem,
+        &rects[4],
+        if snap.bookmarked { "★" } else { "☆" },
+        if snap.bookmarked { p.accent } else { p.fg },
+        DT_SINGLELINE | DT_VCENTER | DT_CENTER,
+    );
+    frame(mem, &rects[5], p.line);
+    text(
+        mem,
+        &rects[5],
+        &format!("RAM {} MB", snap.ram_mb),
+        p.accent,
+        DT_SINGLELINE | DT_VCENTER | DT_CENTER,
+    );
+    let dl = if snap.downloads_active > 0 {
+        format!("↓ {}", snap.downloads_active)
+    } else {
+        "↓".to_string()
+    };
+    text(mem, &rects[6], &dl, p.fg, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
+    text(mem, &rects[7], "⋮", p.fg, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
+
+    if snap.panel != Panel::None {
+        paint_panel(mem, w, h, snap, &p);
+    } else if snap.home_active {
+        paint_home(mem, w, h, sh, &p);
+    }
+
+    BitBlt(hdc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
+    SelectObject(mem, old_bmp);
+    DeleteObject(bmp as _);
+    DeleteDC(mem);
+    EndPaint(hwnd, &ps);
+}
+
+unsafe fn paint_home(hdc: HDC, w: i32, h: i32, sh: &Shared, p: &Palette) {
+    let snap = &sh.snap;
+    let scale = snap.scale;
+    if snap.dark {
+        // bintang statis deterministik, tanpa animasi
+        let mut seed: u32 = 1234567;
+        for _ in 0..150 {
+            seed = seed.wrapping_mul(1103515245).wrapping_add(12345);
+            let x = (seed >> 8) as i32 % w.max(1);
+            seed = seed.wrapping_mul(1103515245).wrapping_add(12345);
+            let y = CHROME_H + ((seed >> 8) as i32 % (h - CHROME_H).max(1));
+            let r = RECT { left: x, top: y, right: x + 2, bottom: y + 2 };
+            fill(hdc, &r, rgb(120, 150, 190));
+        }
+    }
+    let cw = s(scale, 760).min(w - s(scale, 48));
+    let x0 = (w - cw) / 2;
+    let y0 = CHROME_H + s(scale, 56);
+    SelectObject(hdc, sh.font_big as _);
+    let title_r = RECT { left: x0, top: y0, right: x0 + s(scale, 300), bottom: y0 + s(scale, 44) };
+    text(hdc, &title_r, "Hampa", p.fg, DT_SINGLELINE | DT_VCENTER);
+    SelectObject(hdc, sh.font as _);
+    let clock_r = RECT { left: x0 + s(scale, 170), top: y0, right: x0 + cw, bottom: y0 + s(scale, 44) };
+    text(hdc, &clock_r, &clock_text(snap.lang_en), p.muted, DT_SINGLELINE | DT_VCENTER);
+    let hint = if snap.lang_en {
+        "Type a search or address in the bar above"
+    } else {
+        "Ketik pencarian atau alamat di kolom atas"
+    };
+    let hint_r = RECT { left: x0, top: y0 + s(scale, 52), right: x0 + cw, bottom: y0 + s(scale, 78) };
+    text(hdc, &hint_r, hint, p.muted, DT_SINGLELINE | DT_VCENTER);
+
+    // kartu status
+    let cards = [
+        (
+            "RAM",
+            format!("{} MB", snap.ram_mb),
+            format!("{} {} MB", if snap.lang_en { "of limit" } else { "dari batas" }, snap.ram_limit_mb),
+        ),
+        (
+            if snap.lang_en { "Open tabs" } else { "Tab terbuka" },
+            format!("{}", snap.tabs.len()),
+            if snap.lang_en { "including this tab" } else { "termasuk tab ini" }.to_string(),
+        ),
+        (
+            if snap.lang_en { "Sleeping tabs" } else { "Tab tidur" },
+            format!("{}", snap.sleeping_tabs),
+            if snap.lang_en { "renderer off, RAM free" } else { "renderer mati, RAM bebas" }.to_string(),
+        ),
+    ];
+    let card_y = y0 + s(scale, 96);
+    let card_w = cw / 3;
+    for (i, (label, value, sub)) in cards.iter().enumerate() {
+        let r = RECT {
+            left: x0 + i as i32 * card_w + s(scale, 5),
+            top: card_y,
+            right: x0 + (i as i32 + 1) * card_w - s(scale, 5),
+            bottom: card_y + s(scale, 92),
+        };
+        fill(hdc, &r, p.bg2);
+        frame(hdc, &r, p.line);
+        let lr = RECT { left: r.left + s(scale, 14), top: r.top + s(scale, 10), right: r.right - s(scale, 8), bottom: r.top + s(scale, 32) };
+        text(hdc, &lr, label, p.muted, DT_SINGLELINE | DT_VCENTER);
+        SelectObject(hdc, sh.font_big as _);
+        let vr = RECT { left: r.left + s(scale, 14), top: r.top + s(scale, 32), right: r.right - s(scale, 8), bottom: r.top + s(scale, 66) };
+        text(hdc, &vr, value, p.fg, DT_SINGLELINE | DT_VCENTER);
+        SelectObject(hdc, sh.font as _);
+        let sr = RECT { left: r.left + s(scale, 14), top: r.top + s(scale, 66), right: r.right - s(scale, 8), bottom: r.bottom - s(scale, 4) };
+        text(hdc, &sr, sub, p.muted, DT_SINGLELINE | DT_VCENTER);
+        if i == 0 {
+            let ratio = if snap.ram_limit_mb > 0 {
+                (snap.ram_mb as f64 / snap.ram_limit_mb as f64).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let bar = RECT {
+                left: r.left + s(scale, 14),
+                top: r.bottom - s(scale, 10),
+                right: r.left + s(scale, 14) + ((r.right - r.left - s(scale, 28)) as f64 * ratio) as i32,
+                bottom: r.bottom - s(scale, 5),
+            };
+            fill(hdc, &bar, p.accent);
+        }
+    }
+
+    let rects = shortcut_rects(w, h, scale);
+    for ((name, _, icon), r) in SHORTCUTS.iter().zip(rects.iter()) {
+        fill(hdc, r, p.bg2);
+        frame(hdc, r, p.line);
+        let ir = RECT { left: r.left + s(scale, 12), top: r.top + s(scale, 10), right: r.left + s(scale, 52), bottom: r.top + s(scale, 40) };
+        text(hdc, &ir, icon, p.accent, DT_SINGLELINE | DT_VCENTER);
+        let nr = RECT { left: r.left + s(scale, 12), top: r.top + s(scale, 38), right: r.right - s(scale, 8), bottom: r.bottom - s(scale, 4) };
+        text(hdc, &nr, name, p.fg, DT_SINGLELINE | DT_VCENTER);
+    }
+}
+
+unsafe fn paint_panel(hdc: HDC, w: i32, h: i32, snap: &Snap, p: &Palette) {
+    let scale = snap.scale;
+    let area = RECT { left: 0, top: CHROME_H, right: w, bottom: h };
+    fill(hdc, &area, p.bg2);
+    let title_r = RECT { left: s(scale, 24), top: CHROME_H + s(scale, 12), right: w - s(scale, 80), bottom: CHROME_H + s(scale, 48) };
+    text(hdc, &title_r, &snap.panel_title, p.fg, DT_SINGLELINE | DT_VCENTER);
+    let close_r = RECT { left: w - s(scale, 64), top: CHROME_H + s(scale, 12), right: w - s(scale, 24), bottom: CHROME_H + s(scale, 48) };
+    text(hdc, &close_r, "×", p.muted, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
+    let import_row = snap.panel == Panel::Bookmarks;
+    if import_row {
+        let r = RECT {
+            left: s(scale, 24),
+            top: CHROME_H + s(scale, 56),
+            right: w - s(scale, 24),
+            bottom: CHROME_H + s(scale, 96),
+        };
+        frame(hdc, &r, p.accent);
+        let label = if snap.lang_en {
+            "Import bookmarks from a Chrome/Firefox HTML file…"
+        } else {
+            "Impor bookmark dari file HTML Chrome/Firefox…"
+        };
+        let lr = RECT { left: r.left + s(scale, 12), ..r };
+        text(hdc, &lr, label, p.accent, DT_SINGLELINE | DT_VCENTER);
+    }
+    if snap.panel_rows.is_empty() {
+        let r = RECT { left: s(scale, 24), top: CHROME_H + s(scale, 70), right: w, bottom: CHROME_H + s(scale, 110) };
+        text(hdc, &r, if snap.lang_en { "Empty" } else { "Kosong" }, p.muted, DT_SINGLELINE | DT_VCENTER);
+    }
+    let rects = panel_row_rects(w, h, snap.panel_rows.len(), scale, import_row);
+    for ((main, sub), r) in snap.panel_rows.iter().zip(rects.iter()) {
+        if r.top >= h {
+            break;
+        }
+        let mr = RECT { left: r.left + s(scale, 8), top: r.top + s(scale, 2), right: r.right - s(scale, 8), bottom: r.top + s(scale, 22) };
+        text(hdc, &mr, main, p.fg, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+        if !sub.is_empty() {
+            let sr = RECT { left: r.left + s(scale, 8), top: r.top + s(scale, 21), right: r.right - s(scale, 8), bottom: r.bottom };
+            text(hdc, &sr, sub, p.muted, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+        }
+        let line = RECT { left: r.left, top: r.bottom - 1, right: r.right, bottom: r.bottom };
+        fill(hdc, &line, p.line);
+    }
+}
+
+fn push_action(action: Action) {
+    SHARED.with(|cell| {
+        if let Some(sh) = cell.borrow_mut().as_mut() {
+            sh.actions.push(action);
+            if let Some(wake) = &sh.wake {
+                wake();
+            }
+        }
+    });
+}
+
+unsafe fn show_menu(hwnd: HWND, x: i32, y: i32, lang_en: bool) {
+    let menu = CreatePopupMenu();
+    let items: &[(&str, &str, u32)] = if lang_en {
+        &[
+            ("New single-use tab\tCtrl+Shift+E", "newSekaliPakai", 1),
+            ("New private tab\tCtrl+Shift+N", "newPriv", 2),
+            ("Bookmarks\tCtrl+Shift+O", "bookmarks", 3),
+            ("History\tCtrl+H", "history", 4),
+            ("Downloads\tCtrl+J", "downloads", 5),
+            ("Find in page\tCtrl+F", "find", 6),
+            ("Zoom in", "zoomIn", 7),
+            ("Zoom out", "zoomOut", 8),
+            ("Zoom 100%", "zoomReset", 9),
+            ("Print\tCtrl+P", "print", 10),
+            ("Sleep other tabs", "sleepOthers", 11),
+            ("Settings", "settings", 12),
+        ]
+    } else {
+        &[
+            ("Tab Sekali Pakai baru\tCtrl+Shift+E", "newSekaliPakai", 1),
+            ("Tab privat baru\tCtrl+Shift+N", "newPriv", 2),
+            ("Bookmark\tCtrl+Shift+O", "bookmarks", 3),
+            ("Riwayat\tCtrl+H", "history", 4),
+            ("Unduhan\tCtrl+J", "downloads", 5),
+            ("Cari di halaman\tCtrl+F", "find", 6),
+            ("Zoom masuk", "zoomIn", 7),
+            ("Zoom keluar", "zoomOut", 8),
+            ("Zoom 100%", "zoomReset", 9),
+            ("Cetak\tCtrl+P", "print", 10),
+            ("Tidurkan tab lain", "sleepOthers", 11),
+            ("Pengaturan", "settings", 12),
+        ]
+    };
+    for (label, _, id) in items {
+        AppendMenuW(menu, MF_STRING, *id as usize, wide(label).as_ptr());
+    }
+    let mut pt = windows_sys::Win32::Foundation::POINT { x, y };
+    ClientToScreen(hwnd, &mut pt);
+    let cmd = TrackPopupMenu(
+        menu,
+        TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN,
+        pt.x,
+        pt.y,
+        0,
+        hwnd,
+        std::ptr::null(),
+    );
+    DestroyMenu(menu);
+    if cmd > 0 {
+        if let Some((_, action, _)) = items.iter().find(|(_, _, id)| *id == cmd as u32) {
+            push_action(Action::Shortcut(action.to_string()));
+        }
+    }
+}
+
+unsafe fn on_click(hwnd: HWND, x: i32, y: i32) {
+    let (snap, edit) = SHARED.with(|cell| {
+        let borrow = cell.borrow();
+        let sh = borrow.as_ref().expect("shared");
+        (sh.snap.clone(), sh.edit)
+    });
+    let scale = snap.scale;
+    let mut client: RECT = std::mem::zeroed();
+    GetClientRect(hwnd, &mut client);
+    let (w, h) = (client.right, client.bottom);
+
+    if y < s(scale, 40) {
+        let tabs = tab_rects(w, snap.tabs.len(), scale);
+        for (i, r) in tabs.iter().enumerate() {
+            if in_rect(r, x, y) {
+                if x >= r.right - s(scale, 26) {
+                    push_action(Action::Close(i));
+                } else {
+                    push_action(Action::Activate(i));
+                }
+                return;
+            }
+        }
+        if let Some(last) = tabs.last() {
+            let nr = RECT { left: last.right + s(scale, 4), top: s(scale, 6), right: last.right + s(scale, 42), bottom: s(scale, 40) };
+            if in_rect(&nr, x, y) {
+                push_action(Action::NewTab);
+            }
+        }
+        return;
+    }
+    if y < s(scale, CHROME_H) {
+        let rects = toolbar_rects(w, scale);
+        for (i, r) in rects.iter().enumerate() {
+            if in_rect(r, x, y) {
+                match i {
+                    0 => push_action(Action::Back),
+                    1 => push_action(Action::Forward),
+                    2 => push_action(Action::Reload),
+                    3 => push_action(Action::Home),
+                    4 => push_action(Action::Star),
+                    5 => push_action(Action::SleepOthers),
+                    6 => push_action(Action::Downloads),
+                    7 => show_menu(hwnd, r.left, r.bottom, snap.lang_en),
+                    _ => {}
+                }
+                return;
+            }
+        }
+        return;
+    }
+    if snap.panel != Panel::None {
+        let close_r = RECT { left: w - s(scale, 64), top: CHROME_H + s(scale, 12), right: w - s(scale, 24), bottom: CHROME_H + s(scale, 48) };
+        if in_rect(&close_r, x, y) {
+            push_action(Action::PanelClose);
+            return;
+        }
+        if snap.panel == Panel::Bookmarks {
+            let r = RECT { left: s(scale, 24), top: CHROME_H + s(scale, 56), right: w - s(scale, 24), bottom: CHROME_H + s(scale, 96) };
+            if in_rect(&r, x, y) {
+                push_action(Action::ImportBookmarks);
+                return;
+            }
+        }
+        let rects = panel_row_rects(w, h, snap.panel_rows.len(), scale, snap.panel == Panel::Bookmarks);
+        for (i, r) in rects.iter().enumerate() {
+            if in_rect(r, x, y) {
+                push_action(Action::PanelRow(i));
+                return;
+            }
+        }
+        return;
+    }
+    if snap.home_active {
+        let rects = shortcut_rects(w, h, scale);
+        for ((_, url, _), r) in SHORTCUTS.iter().zip(rects.iter()) {
+            if in_rect(r, x, y) {
+                push_action(Action::Navigate(url.to_string()));
+                return;
+            }
+        }
+        SetFocus(edit);
+    }
+}
+
+fn ctrl_down() -> bool {
+    unsafe { GetKeyState(VK_CONTROL as i32) < 0 }
+}
+fn shift_down() -> bool {
+    unsafe { GetKeyState(VK_SHIFT as i32) < 0 }
+}
+
+fn shortcut_for(vk: u32) -> Option<&'static str> {
+    let (ctrl, shift) = (ctrl_down(), shift_down());
+    if !ctrl {
+        return if vk == 0x7A { Some("fullscreen") } else { None }; // F11
+    }
+    match (vk, shift) {
+        (0x45, true) => Some("newSekaliPakai"),
+        (0x4E, true) => Some("newPriv"),
+        (0x54, true) => Some("reopen"),
+        (0x4F, true) => Some("bookmarks"),
+        (0x54, false) => Some("new"),
+        (0x57, false) => Some("close"),
+        (0x09, false) => Some("cycle"),
+        (0x09, true) => Some("cyclePrev"),
+        (0x4C, false) => Some("addr"),
+        (0x44, false) => Some("bookmark"),
+        (0x48, false) => Some("history"),
+        (0x4A, false) => Some("downloads"),
+        (0x46, false) => Some("find"),
+        (0x50, false) => Some("print"),
+        _ => None,
+    }
+}
+
+unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let old = SHARED.with(|cell| cell.borrow().as_ref().map(|sh| sh.old_proc).unwrap_or(0));
+    match msg {
+        WM_PAINT => {
+            SHARED.with(|cell| {
+                if let Some(sh) = cell.borrow().as_ref() {
+                    paint(hwnd, sh);
+                }
+            });
+            0
+        }
+        WM_ERASEBKGND => 1,
+        WM_LBUTTONDOWN => {
+            let x = (lparam & 0xffff) as i16 as i32;
+            let y = ((lparam >> 16) & 0xffff) as i16 as i32;
+            on_click(hwnd, x, y);
+            0
+        }
+        WM_KEYDOWN => {
+            if wparam as u32 == 0x1B {
+                push_action(Action::PanelClose);
+                return 0;
+            }
+            if let Some(action) = shortcut_for(wparam as u32) {
+                push_action(Action::Shortcut(action.to_string()));
+                return 0;
+            }
+            CallWindowProcW(std::mem::transmute(old), hwnd, msg, wparam, lparam)
+        }
+        WM_CTLCOLOREDIT => {
+            SHARED.with(|cell| {
+                if let Some(sh) = cell.borrow().as_ref() {
+                    let p = palette(sh.snap.dark);
+                    SetTextColor(wparam as HDC, p.fg);
+                    SetBkColor(wparam as HDC, p.field);
+                    return sh.brush_field as LRESULT;
+                }
+                0
+            })
+        }
+        WM_SIZE => {
+            layout_edit(hwnd);
+            InvalidateRect(hwnd, std::ptr::null(), 0);
+            CallWindowProcW(std::mem::transmute(old), hwnd, msg, wparam, lparam)
+        }
+        _ => CallWindowProcW(std::mem::transmute(old), hwnd, msg, wparam, lparam),
+    }
+}
+
+unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let old = SHARED.with(|cell| cell.borrow().as_ref().map(|sh| sh.old_edit_proc).unwrap_or(0));
+    if msg == WM_KEYDOWN {
+        match wparam as u32 {
+            0x0D => {
+                // Enter: navigasi / cari
+                let mut buf = [0u16; 4096];
+                let n = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+                let text = String::from_utf16_lossy(&buf[..n.max(0) as usize]);
+                let find = SHARED.with(|cell| {
+                    cell.borrow_mut().as_mut().map(|sh| {
+                        let f = sh.find_mode;
+                        sh.find_mode = false;
+                        f
+                    }).unwrap_or(false)
+                });
+                if find {
+                    push_action(Action::Shortcut(format!("findq:{text}")));
+                } else {
+                    push_action(Action::Navigate(text));
+                }
+                return 0;
+            }
+            0x1B => {
+                push_action(Action::PanelClose);
+                return 0;
+            }
+            _ => {
+                if ctrl_down() {
+                    match wparam as u32 {
+                        0x41 => {
+                            // Ctrl+A
+                            SendMessageW(hwnd, 0x00B1, 0, -1);
+                            return 0;
+                        }
+                        _ => {
+                            if let Some(action) = shortcut_for(wparam as u32) {
+                                if action != "addr" {
+                                    push_action(Action::Shortcut(action.to_string()));
+                                    return 0;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    CallWindowProcW(std::mem::transmute(old), hwnd, msg, wparam, lparam)
+}
+
+unsafe fn layout_edit(hwnd: HWND) {
+    // Ambil nilai dulu, lepas borrow: MoveWindow memicu pesan
+    // reentrant ke edit_proc/wnd_proc yang ikut meminjam SHARED.
+    let got = SHARED.with(|cell| {
+        cell.borrow().as_ref().map(|sh| (sh.edit, sh.snap.scale))
+    });
+    if let Some((edit, scale)) = got {
+        let mut client: RECT = std::mem::zeroed();
+        GetClientRect(hwnd, &mut client);
+        let r = edit_rect(client.right, scale);
+        MoveWindow(edit, r.left, r.top, (r.right - r.left).max(40), r.bottom - r.top, 1);
+    }
+}
+
+/// Pasang UI native ke jendela tao. wake dipanggil tiap aksi masuk.
+pub fn install(hwnd_isize: isize, scale: f64, wake: Box<dyn Fn()>) {
+    unsafe {
+        let hwnd = hwnd_isize as HWND;
+        let font = CreateFontW(
+            -s(scale, 14), 0, 0, 0, 400, 0, 0, 0, 0, 0, 0, 5, 0,
+            wide("Segoe UI").as_ptr(),
+        );
+        let font_big = CreateFontW(
+            -s(scale, 26), 0, 0, 0, 600, 0, 0, 0, 0, 0, 0, 5, 0,
+            wide("Segoe UI").as_ptr(),
+        );
+        let mut client: RECT = std::mem::zeroed();
+        GetClientRect(hwnd, &mut client);
+        let r = edit_rect(client.right, scale);
+        let edit = CreateWindowExW(
+            0,
+            wide("EDIT").as_ptr(),
+            wide("").as_ptr(),
+            WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL as u32,
+            r.left,
+            r.top,
+            (r.right - r.left).max(40),
+            r.bottom - r.top,
+            hwnd,
+            0 as _,
+            GetModuleHandleW(std::ptr::null()),
+            std::ptr::null(),
+        );
+        SendMessageW(edit, WM_SETFONT, font as WPARAM, 1);
+        let old_edit_proc = SetWindowLongPtrW(edit, GWLP_WNDPROC, edit_proc as *const () as isize);
+        let old_proc = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, wnd_proc as *const () as isize);
+        SHARED.with(|cell| {
+            *cell.borrow_mut() = Some(Shared {
+                snap: Snap { scale, ..Default::default() },
+                actions: Vec::new(),
+                wake: Some(wake),
+                edit,
+                old_proc,
+                old_edit_proc,
+                font,
+                font_big,
+                brush_field: CreateSolidBrush(palette(true).field),
+                find_mode: false,
+            });
+        });
+        SetFocus(edit);
+    }
+}
+
+pub fn take_actions() -> Vec<Action> {
+    SHARED.with(|cell| {
+        cell.borrow_mut()
+            .as_mut()
+            .map(|sh| std::mem::take(&mut sh.actions))
+            .unwrap_or_default()
+    })
+}
+
+/// Perbarui snapshot + gambar ulang. Teks alamat tidak ditimpa
+/// selama pengguna sedang mengetik di kolom alamat.
+pub fn sync(hwnd_isize: isize, snap: Snap) {
+    unsafe {
+        let hwnd = hwnd_isize as HWND;
+        // Borrow dilepas sebelum panggilan Win32 apa pun:
+        // SetWindowText memicu edit_proc secara reentrant.
+        let got = SHARED.with(|cell| {
+            let mut borrow = cell.borrow_mut();
+            borrow.as_mut().map(|sh| {
+                let dark_changed = sh.snap.dark != snap.dark;
+                sh.snap = snap;
+                if dark_changed {
+                    DeleteObject(sh.brush_field as _);
+                    sh.brush_field = CreateSolidBrush(palette(sh.snap.dark).field);
+                }
+                (sh.edit, sh.snap.url.clone())
+            })
+        });
+        if let Some((edit, url)) = got {
+            if GetFocus() != edit {
+                let mut buf = [0u16; 4096];
+                let n = GetWindowTextW(edit, buf.as_mut_ptr(), buf.len() as i32);
+                let cur = String::from_utf16_lossy(&buf[..n.max(0) as usize]);
+                if cur != url {
+                    SetWindowTextW(edit, wide(&url).as_ptr());
+                }
+            }
+        }
+        layout_edit(hwnd);
+        InvalidateRect(hwnd, std::ptr::null(), 0);
+    }
+}
+
+pub fn focus_addr(select: bool) {
+    unsafe {
+        let edit = SHARED.with(|cell| cell.borrow().as_ref().map(|sh| sh.edit));
+        if let Some(edit) = edit {
+            SetFocus(edit);
+            if select {
+                SendMessageW(edit, 0x00B1, 0, -1);
+            }
+        }
+    }
+}
+
+pub fn set_find_mode() {
+    let edit = SHARED.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        borrow.as_mut().map(|sh| {
+            sh.find_mode = true;
+            sh.edit
+        })
+    });
+    if let Some(edit) = edit {
+        unsafe {
+            SetWindowTextW(edit, wide("").as_ptr());
+            SetFocus(edit);
+        }
+    }
+}
+

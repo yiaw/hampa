@@ -2,7 +2,7 @@
 
 # Hampa
 
-A lightweight Windows browser with a space theme, built for 8 GB laptops: a small Rust shell on top of WebView2, the Chromium engine that ships with Windows. The web engine is not custom built and is not claimed to be.
+A lightweight Windows browser with a space theme, built for 8 GB laptops: a small native Rust shell (Win32 toolbar, tabs, and home page) on top of WebView2, the Chromium engine that ships with Windows. The interface is native, so opening Hampa does not start the web engine at all; WebView2 starts only when the first site opens. The web engine is not custom built and is not claimed to be.
 
 ![License: MIT](https://img.shields.io/badge/license-MIT-green)
 ![Language: Rust](https://img.shields.io/badge/language-Rust-orange)
@@ -24,7 +24,9 @@ Bookmarks and history are stored locally as JSON; a corrupted data file falls ba
 
 - Sleeping tabs: idle background tabs have their renderer shut down while the URL and title are kept, freeing their RAM. Click a tab to wake it.
 - Memory cap: when process memory passes the configured limit, inactive tabs are put to sleep automatically. At most 3 tabs stay awake; the least recently used background tab sleeps first.
-- One shared WebView2 environment for the toolbar, normal tabs, and private tabs (InPrivate), instead of a separate process group per tab kind. One-time tabs keep their own isolated folder while awake.
+- Native Win32 interface: toolbar, tab bar, address field, home page, and panels are drawn by the Rust shell itself, not by a webview. The home page runs with no WebView2 process at all.
+- One shared WebView2 environment for normal and private tabs (InPrivate), created lazily on the first site, instead of a separate process group per tab kind. One-time tabs keep their own isolated folder while awake.
+- Background tabs are suspended (WebView2 TrySuspend plus low memory target) and put to sleep after 25 seconds in the background, so only the tab you are reading keeps a live renderer.
 - RAM meter in the toolbar showing the private memory of Hampa and its own WebView2 processes only, not every WebView2 process on the system. Click the meter to sleep the other tabs.
 - Separate data profiles per tab type, so the app can run on a secondary Windows desktop without disturbing the main one.
 - Tab bar and toolbar: add, close, and switch tabs, page titles, and local JSON session restore with background tabs asleep from the start.
@@ -44,28 +46,25 @@ Bookmarks and history are stored locally as JSON; a corrupted data file falls ba
 
 ## Measured memory
 
-Measured on an i5-8265U laptop with 8 GB RAM on 26 December 2026, counting the private memory of the Hampa process tree (shell plus its own WebView2 processes), the same number the toolbar RAM meter shows. Both versions opened the same session: home page plus Wikipedia, GitHub, and Mozilla tabs, each tab clicked awake and left to settle.
+Measured on an i5-8265U laptop with 8 GB RAM on 26 December 2026, counting the private memory of the process tree (shell plus its own WebView2 processes), the same number the toolbar RAM meter shows. Session: home page plus Wikipedia, GitHub, and Mozilla tabs, each tab clicked awake in turn.
 
-| | v0.1.0 | v0.2.0 |
+| | v0.2.0 (web interface) | v0.3.0 (native interface) |
 | --- | ---: | ---: |
-| Executable size | 640 KB | 645.5 KB |
-| Home page, 3 tabs asleep | 261 MB, 13 processes | 176 MB, 8 processes |
-| All tabs clicked awake, settled | 535 MB, 16 processes | 453–459 MB, 10 processes |
-| Window startup | about 1.6 s | about 1.7 s |
+| Executable size | 645.5 KB | 654.0 KB |
+| Home page only | 170–172 MB, 8 processes | 2.7 MB, 1 process |
+| Three sites clicked awake | 426–471 MB, 10 processes | 267 MB, 7 processes |
+| Same tabs after 30 s idle | not measured | 131 MB, 6 processes (background tabs asleep) |
 
-In v0.2.0 at most 3 tabs stay awake, so the home tab went back to sleep while the three sites stayed open; v0.1.0 kept all four awake. The shell itself uses about 4 MB of private memory; the rest is WebView2.
+The same session was also measured in Madify 1.2.2 (portable build from its official GitHub release) on the same laptop with the same method, three readings each:
 
-The same session was also measured in Madify 1.2.2 (portable build from its official GitHub release) on the same laptop, with the same private-memory process-tree method, three readings each:
-
-| | Hampa v0.2.0 | Madify 1.2.2 |
+| | Hampa v0.3.0 | Madify 1.2.2 |
 | --- | ---: | ---: |
-| Executable size | 645.5 KB | 1,687 KB |
-| Home page only | 170–172 MB, 8 processes (3 more tabs asleep) | 7 MB, 1 process (fresh profile, engine not started yet) |
-| Home + Wikipedia, GitHub, Mozilla awake | 426–471 MB private, 767–838 MB working set, 10 processes | 271–275 MB private, 577–610 MB working set, 9 processes |
-| After 60 s idle, same tabs | not measured | 267 MB private, about 30 MB working set (background tabs suspended) |
-| Window startup | about 1.7 s | about 1.3 s by the same remote-launch timing |
+| Executable size | 654.0 KB | 1,687 KB |
+| Home page only | 2.7 MB, 1 process | 7 MB, 1 process |
+| Home + Wikipedia, GitHub, Mozilla clicked awake | 267 MB private, 7 processes | 271–275 MB private, 9 processes |
+| After idle, background tabs suspended/asleep | 131 MB private after 30 s | 267 MB private after 60 s |
 
-In this test Madify used less memory with the three sites open, mainly because its interface is native and its engine starts only when a site opens, while Hampa's interface and home page run in WebView2. Hampa's executable is smaller. Madify's installer is 2,260,992 bytes and its portable zip is 1,252,891 bytes.
+Hampa's interface and home page are native Win32, its WebView2 environment starts only when a site opens, background tabs suspend and then sleep after 25 seconds, and the engine runs with the GPU process folded in (`--disable-gpu --in-process-gpu`). Madify's installer is 2,260,992 bytes and its portable zip is 1,252,891 bytes.
 
 ## Installation
 
@@ -90,7 +89,7 @@ cargo xwin build --release --target x86_64-pc-windows-msvc --xwin-arch x86_64
 
 ## How it works
 
-The shell is written in Rust with tao and wry on top of WebView2. Tab state, settings, bookmarks, and history are stored as local JSON. Sleeping a tab destroys its webview and keeps only the URL and title, which is where the memory saving comes from. All webviews share one WebView2 user data folder and one identical browser-argument string (no spare renderer, process-per-site, capped renderer count and disk cache); differing arguments in one folder make WebView2 refuse to create webviews, so DNS changes apply on restart.
+The shell is written in Rust with tao and wry on top of WebView2; the toolbar, tabs, address field, home page, and panels are native Win32 drawn with GDI, with one native edit control for the address bar. Tab state, settings, bookmarks, and history are stored as local JSON. Sleeping a tab destroys its webview and keeps only the URL and title, which is where the memory saving comes from. All webviews share one WebView2 user data folder and one identical browser-argument string (no spare renderer, process-per-site, capped renderer count and disk cache); differing arguments in one folder make WebView2 refuse to create webviews, so DNS changes apply on restart.
 
 ## Limitations
 

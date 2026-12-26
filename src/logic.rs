@@ -228,7 +228,7 @@ impl Settings {
         }
         format!(
             "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,SpareRendererForSitePerProcess,BackForwardCache,Translate,MediaRouter,OptimizationHints \
-             --enable-features={enable} --process-per-site --renderer-process-limit=6 \
+             --enable-features={enable} --process-per-site --renderer-process-limit=6 --disable-gpu --in-process-gpu --disable-software-rasterizer --disable-extensions --disable-component-update --disable-background-networking \
              --disk-cache-size=134217728 --media-cache-size=67108864{extra}"
         )
     }

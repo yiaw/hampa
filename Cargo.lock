@@ -811,11 +811,13 @@ dependencies = [
 
 [[package]]
 name = "hampa"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "serde",
  "serde_json",
  "tao",
+ "webview2-com",
+ "windows-core",
  "windows-sys 0.61.2",
  "wry",
 ]

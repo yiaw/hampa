@@ -1,5 +1,10 @@
-//! Hampa: browser Windows ringan, shell Rust + WebView2 (tao + wry).
+//! Hampa: browser Windows ringan, shell Rust native (Win32) +
+//! WebView2 hanya untuk isi situs. Beranda dan toolbar native,
+//! jadi membuka Hampa tidak menyalakan grup proses mesin web.
 #![cfg_attr(windows, windows_subsystem = "windows")]
+
+#[cfg(windows)]
+mod native;
 
 #[cfg(not(windows))]
 fn main() {
@@ -13,20 +18,21 @@ fn main() {
 
 #[cfg(windows)]
 mod app {
+    use crate::native::{self, Action, Panel, Snap, TabSnap, CHROME_H};
     use hampa::logic::*;
     use hampa::store::*;
-    use serde_json::{json, Value};
+    use serde_json::Value;
     use std::path::PathBuf;
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
     use tao::dpi::{LogicalPosition, LogicalSize};
     use tao::event::{Event, WindowEvent};
     use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
+    use tao::platform::windows::WindowExtWindows;
     use tao::window::WindowBuilder;
-    use wry::{PageLoadEvent, Rect, WebContext, WebView, WebViewBuilder, WebViewBuilderExtWindows};
-
-    const CHROME_HTML: &str = include_str!("../ui/chrome.html");
-    const HOME_HTML: &str = include_str!("../ui/home.html");
-    const CHROME_H: f64 = 88.0;
+    use wry::{
+        MemoryUsageLevel, PageLoadEvent, Rect, WebContext, WebView, WebViewBuilder,
+        WebViewBuilderExtWindows, WebViewExtWindows,
+    };
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Kind {
@@ -65,6 +71,7 @@ mod app {
     }
 
     enum UserEvent {
+        Wake,
         Ipc(String),
         Nav(u64, String),
         Title(u64, String),
@@ -101,11 +108,6 @@ mod app {
     }
 
     /// RAM privat proses sendiri + turunan WebView2-nya saja, MB.
-    /// PrivateUsage (commit privat per proses), bukan WorkingSet:
-    /// WorkingSet menghitung halaman shared (DLL WebView2/Chromium)
-    /// berulang di tiap proses turunan sehingga angka membengkak
-    /// jauh di atas pemakaian nyata. Proses msedgewebview2 milik
-    /// aplikasi lain tidak masuk karena bukan turunan proses ini.
     fn ram_mb() -> u64 {
         use windows_sys::Win32::Foundation::CloseHandle;
         use windows_sys::Win32::System::Diagnostics::ToolHelp::*;
@@ -159,7 +161,7 @@ mod app {
         format!(
             r#"(function(){{if(window.__hampaKeys)return;window.__hampaKeys=1;
 document.addEventListener('keydown',function(e){{var k=(e.key||'').toLowerCase();var c=null;
-if(e.ctrlKey&&e.shiftKey&&k==='e')c='newSekaliPakai';else if(e.ctrlKey&&e.shiftKey&&k==='n')c='newPrivate';
+if(e.ctrlKey&&e.shiftKey&&k==='e')c='newSekaliPakai';else if(e.ctrlKey&&e.shiftKey&&k==='n')c='newPriv';
 else if(e.ctrlKey&&e.shiftKey&&k==='t')c='reopen';else if(e.ctrlKey&&e.shiftKey&&k==='o')c='bookmarks';
 else if(e.ctrlKey&&k==='t')c='new';else if(e.ctrlKey&&k==='w')c='close';
 else if(e.ctrlKey&&k==='tab')c=e.shiftKey?'cyclePrev':'cycle';
@@ -172,25 +174,43 @@ window.ipc.postMessage(JSON.stringify({{src:'tab',id:{id},cmd:'shortcut',action:
         )
     }
 
+    fn suspend_view(view: &WebView, suspend: bool) {
+        use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_3;
+        use webview2_com::TrySuspendCompletedHandler;
+        use windows_core::Interface;
+        if let Ok(wv3) = view.webview().cast::<ICoreWebView2_3>() {
+            unsafe {
+                if suspend {
+                    let _ = wv3.TrySuspend(&TrySuspendCompletedHandler::create(Box::new(
+                        |_hr, _ok| Ok(()),
+                    )));
+                } else {
+                    let _ = wv3.Resume();
+                }
+            }
+        }
+    }
+
     struct App {
         store: Store,
         tabs: Vec<Tab>,
         active: usize,
         next_id: u64,
-        chrome_h: f64,
-        overlay: bool,
+        panel: Panel,
         ram: u64,
         downloads: Vec<Download>,
         closed: Vec<(String, String)>,
         proxy: EventLoopProxy<UserEvent>,
         shared_ctx: Option<WebContext>,
+        hwnd: isize,
+        scale: f64,
     }
 
     impl App {
         fn content_rect(&self, w: f64, h: f64) -> Rect {
             Rect {
-                position: LogicalPosition::new(0.0, self.chrome_h).into(),
-                size: LogicalSize::new(w, (h - self.chrome_h).max(50.0)).into(),
+                position: LogicalPosition::new(0.0, CHROME_H as f64).into(),
+                size: LogicalSize::new(w, (h - CHROME_H as f64).max(50.0)).into(),
             }
         }
 
@@ -203,6 +223,10 @@ window.ipc.postMessage(JSON.stringify({{src:'tab',id:{id},cmd:'shortcut',action:
             w: f64,
             h: f64,
         ) -> (Option<WebView>, Option<WebContext>, Option<PathBuf>) {
+            // Beranda native: tidak pernah membuat WebView2.
+            if url == HOME_URL {
+                return (None, None, None);
+            }
             let proxy = self.proxy.clone();
             let proxy2 = self.proxy.clone();
             let proxy3 = self.proxy.clone();
@@ -214,20 +238,17 @@ window.ipc.postMessage(JSON.stringify({{src:'tab',id:{id},cmd:'shortcut',action:
             let dl_dir = downloads_dir();
 
             let (mut ctx_owned, data_dir) = match kind {
-                Kind::Normal => (None, None),
-                Kind::Private => (None, None),
+                Kind::Normal | Kind::Private => (None, None),
                 Kind::SekaliPakai => {
                     let dir = local_dir().join(format!("sekali-pakai-{id}"));
                     let _ = std::fs::create_dir_all(&dir);
                     (Some(WebContext::new(Some(dir.clone()))), Some(dir))
                 }
             };
-            // Satu environment bersama: chrome UI, tab normal, dan tab
-            // privat (incognito di folder yang sama) berbagi satu grup
-            // proses WebView2. Sekali Pakai tetap folder sendiri per tab
-            // karena wry tidak mengekspos nama profil; grup prosesnya
-            // hanya hidup selama tab itu bangun.
-            if self.shared_ctx.is_none() {
+            // Satu environment bersama, dibuat malas saat situs
+            // pertama dibuka: tab normal + privat (incognito folder
+            // sama) berbagi satu grup proses WebView2.
+            if self.shared_ctx.is_none() && kind != Kind::SekaliPakai {
                 let dir = local_dir().join("WebView2");
                 let _ = std::fs::create_dir_all(&dir);
                 self.shared_ctx = Some(WebContext::new(Some(dir)));
@@ -292,7 +313,6 @@ window.ipc.postMessage(JSON.stringify({{src:'tab',id:{id},cmd:'shortcut',action:
                     ));
                     true
                 });
-            // handler selesai unduhan butuh proxy sendiri
             let proxy7 = self.proxy.clone();
             builder = builder.with_download_completed_handler(move |url, path, ok| {
                 let _ = proxy7.send_event(UserEvent::DownloadDone(
@@ -301,23 +321,20 @@ window.ipc.postMessage(JSON.stringify({{src:'tab',id:{id},cmd:'shortcut',action:
                     ok,
                 ));
             });
-            builder = builder.with_additional_browser_args(args);
-            if url == HOME_URL {
-                builder = builder.with_html(HOME_HTML);
-            } else {
-                builder = builder.with_url(url);
-            }
+            builder = builder.with_additional_browser_args(args).with_url(url);
             match builder.build_as_child(window) {
                 Ok(view) => (Some(view), ctx_owned, data_dir),
                 Err(e) => {
-                    eprintln!("gagal buat webview tab {id}: {e}");
+                    let log = local_dir().join("debug.log");
+                    let _ = std::fs::write(
+                        &log,
+                        format!("gagal buat webview tab {id} url {url}: {e}\n"),
+                    );
                     (None, ctx_owned, data_dir)
                 }
             }
         }
-    }
 
-    impl App {
         fn new_tab(
             &mut self,
             window: &tao::window::Window,
@@ -332,7 +349,6 @@ window.ipc.postMessage(JSON.stringify({{src:'tab',id:{id},cmd:'shortcut',action:
             let (view, ctx, data_dir) = if activate || self.tabs.is_empty() {
                 self.make_view(window, id, kind, url, w, h)
             } else {
-                // tab latar: tidur sejak lahir, bangun saat diklik
                 (None, None, None)
             };
             let title = if url == HOME_URL {
@@ -354,31 +370,50 @@ window.ipc.postMessage(JSON.stringify({{src:'tab',id:{id},cmd:'shortcut',action:
             });
             if activate || self.tabs.len() == 1 {
                 self.active = self.tabs.len() - 1;
-                self.layout(window, w, h);
+                self.panel = Panel::None;
+                self.layout(w, h);
+                if url == HOME_URL {
+                    native::focus_addr(false);
+                }
             }
             self.save_session();
         }
 
-        fn layout(&mut self, window: &tao::window::Window, w: f64, h: f64) {
+        fn layout(&mut self, w: f64, h: f64) {
             let rect = self.content_rect(w, h);
             for (i, tab) in self.tabs.iter().enumerate() {
                 if let Some(view) = &tab.view {
-                    let _ = view.set_visible(i == self.active);
-                    if i == self.active {
+                    let show = i == self.active && self.panel == Panel::None;
+                    let _ = view.set_visible(show);
+                    // Tab latar: target memori Low WebView2, state
+                    // tetap hidup tapi renderer melepas cache-nya.
+                    let _ = view.set_memory_usage_level(if i == self.active {
+                        MemoryUsageLevel::Normal
+                    } else {
+                        MemoryUsageLevel::Low
+                    });
+                    // Tab latar di-suspend beneran (TrySuspend):
+                    // renderer dibekukan, state halaman tetap,
+                    // RAM-nya dilepas. Tab aktif dibangunkan.
+                    suspend_view(view, i != self.active);
+                    if show {
                         let _ = view.set_bounds(rect);
                     }
                 }
             }
-            let _ = window;
         }
 
         fn activate(&mut self, window: &tao::window::Window, index: usize, w: f64, h: f64) {
             if index >= self.tabs.len() {
                 return;
             }
+            if self.active < self.tabs.len() && self.active != index {
+                self.tabs[self.active].last_active = Instant::now();
+            }
             self.active = index;
+            self.panel = Panel::None;
             self.tabs[index].last_active = Instant::now();
-            if self.tabs[index].view.is_none() {
+            if self.tabs[index].view.is_none() && self.tabs[index].url != HOME_URL {
                 let (id, kind, url) = {
                     let t = &self.tabs[index];
                     (t.id, t.kind, t.url.clone())
@@ -396,8 +431,10 @@ window.ipc.postMessage(JSON.stringify({{src:'tab',id:{id},cmd:'shortcut',action:
                     let _ = view.zoom(tab.zoom);
                 }
             }
-            self.layout(window, w, h);
-            if let Some(view) = &self.tabs[index].view {
+            self.layout(w, h);
+            if self.tabs[index].url == HOME_URL {
+                native::focus_addr(false);
+            } else if let Some(view) = &self.tabs[index].view {
                 let _ = view.focus();
             }
             self.save_session();
@@ -455,7 +492,7 @@ window.ipc.postMessage(JSON.stringify({{src:'tab',id:{id},cmd:'shortcut',action:
                         }
                     }
                 }
-                tab.view = None; // drop: renderer WebView2 mati, RAM bebas
+                tab.view = None;
             }
         }
 
@@ -468,6 +505,17 @@ window.ipc.postMessage(JSON.stringify({{src:'tab',id:{id},cmd:'shortcut',action:
         fn navigate_active(&mut self, window: &tao::window::Window, input: &str, w: f64, h: f64) {
             let url = normalize_input(input);
             let index = self.active;
+            self.panel = Panel::None;
+            if url == HOME_URL {
+                // Pulang ke beranda native: renderer dimatikan.
+                self.tabs[index].view = None;
+                self.tabs[index].url = HOME_URL.into();
+                self.tabs[index].title = "Tab baru".into();
+                self.layout(w, h);
+                native::focus_addr(false);
+                self.save_session();
+                return;
+            }
             if self.tabs[index].view.is_none() {
                 self.tabs[index].url = url;
                 self.activate(window, index, w, h);
@@ -475,13 +523,10 @@ window.ipc.postMessage(JSON.stringify({{src:'tab',id:{id},cmd:'shortcut',action:
             }
             self.tabs[index].url = url.clone();
             if let Some(view) = &self.tabs[index].view {
-                if url == HOME_URL {
-                    let _ = view.load_html(HOME_HTML);
-                    self.tabs[index].title = "Tab baru".into();
-                } else {
-                    let _ = view.load_url(&url);
-                }
+                let _ = view.load_url(&url);
+                let _ = view.focus();
             }
+            self.layout(w, h);
             self.save_session();
         }
 
@@ -501,91 +546,188 @@ window.ipc.postMessage(JSON.stringify({{src:'tab',id:{id},cmd:'shortcut',action:
             self.store.save_session();
         }
 
-        fn state_json(&self) -> Value {
-            let now = now_unix();
-            let tabs: Vec<Value> = self
-                .tabs
-                .iter()
-                .map(|t| {
-                    json!({
-                        "id": t.id,
-                        "title": t.title,
-                        "url": display_url(&t.url),
-                        "kind": t.kind.as_str(),
-                        "sleeping": t.view.is_none(),
-                        "sekaliPakaiLeft": if t.kind == Kind::SekaliPakai {
-                            Some(sekali_pakai_remaining_secs(t.created, now, self.store.settings.sekali_pakai_minutes))
-                        } else { None },
-                    })
-                })
-                .collect();
-            let active_tab = self.tabs.get(self.active);
-            json!({
-                "tabs": tabs,
-                "active": self.active,
-                "url": active_tab.map(|t| display_url(&t.url)).unwrap_or_default(),
-                "title": active_tab.map(|t| t.title.clone()).unwrap_or_default(),
-                "ramMb": self.ram,
-                "accent": self.store.settings.accent(),
-                "settings": self.store.settings,
-                "bookmarks": self.store.bookmarks,
-                "history": self.store.history,
-                "bookmarked": active_tab.map(|t| self.store.is_bookmarked(&t.url)).unwrap_or(false),
-                "zoom": active_tab.map(|t| t.zoom).unwrap_or(1.0),
-                "downloads": self.downloads.iter().map(|d| json!({
-                    "name": d.name, "path": d.path, "state": d.state
-                })).collect::<Vec<_>>(),
-            })
-        }
-
-        fn push_state(&self, chrome: &WebView) {
-            let js = format!(
-                "window.__hampaState && window.__hampaState({})",
-                self.state_json()
-            );
-            let _ = chrome.evaluate_script(&js);
-            // beranda aktif: perbarui angka dashboard kerja
+        fn toggle_bookmark_active(&mut self) {
             if let Some(tab) = self.tabs.get(self.active) {
-                if tab.url == HOME_URL {
-                    if let Some(view) = &tab.view {
-                        let data = json!({
-                            "ramMb": self.ram,
-                            "ramLimitMb": self.store.settings.memory_limit_mb,
-                            "ramRatio": ram_ratio(self.ram, self.store.settings.memory_limit_mb),
-                            "totalTabs": self.tabs.len(),
-                            "sleepingTabs": self.tabs.iter().filter(|t| t.view.is_none()).count(),
-                            "dark": self.store.settings.dark,
-                            "lang": self.store.settings.lang,
-                        });
-                        let _ = view.evaluate_script(&format!(
-                            "window.__hampaHome && window.__hampaHome({data})"
-                        ));
-                    }
+                let (title, url) = (tab.title.clone(), tab.url.clone());
+                if url != HOME_URL {
+                    self.store.toggle_bookmark(&title, &url);
+                    self.store.save_bookmarks();
                 }
             }
         }
 
-        fn apply_setting(&mut self, key: &str, value: &Value) {
-            let s = &mut self.store.settings;
-            match key {
-                "dark" => s.dark = value.as_bool().unwrap_or(true),
-                "lang" => s.lang = value.as_str().unwrap_or("id").into(),
-                "memory_limit_mb" => s.memory_limit_mb = value.as_u64().unwrap_or(1536),
-                "sekali_pakai_minutes" => s.sekali_pakai_minutes = value.as_u64().unwrap_or(15),
-                "dns" => s.dns = value.as_str().unwrap_or("system").into(),
-                "dns_custom" => s.dns_custom = value.as_str().unwrap_or("").into(),
-                "adblock" => s.adblock = value.as_bool().unwrap_or(true),
-                "idle_sleep_minutes" => {
-                    s.idle_sleep_minutes = value.as_u64().unwrap_or(10)
+        fn panel_rows(&self) -> (String, Vec<(String, String)>) {
+            let en = self.store.settings.lang == "en";
+            match self.panel {
+                Panel::Bookmarks => (
+                    if en { "Bookmarks" } else { "Bookmark" }.into(),
+                    self.store
+                        .bookmarks
+                        .iter()
+                        .map(|b| (b.title.clone(), b.url.clone()))
+                        .collect(),
+                ),
+                Panel::History => (
+                    if en { "History" } else { "Riwayat" }.into(),
+                    self.store
+                        .history
+                        .iter()
+                        .rev()
+                        .map(|x| (x.title.clone(), x.url.clone()))
+                        .collect(),
+                ),
+                Panel::Downloads => (
+                    if en { "Downloads" } else { "Unduhan" }.into(),
+                    self.downloads
+                        .iter()
+                        .rev()
+                        .map(|d| (d.name.clone(), format!("{} · {}", d.state, d.path)))
+                        .collect(),
+                ),
+                Panel::Settings => {
+                    let s = &self.store.settings;
+                    let on = |b: bool| if b { "ON" } else { "OFF" }.to_string();
+                    (
+                        if en { "Settings (click to change)" } else { "Pengaturan (klik untuk ubah)" }.into(),
+                        vec![
+                            (if en { "Dark mode" } else { "Mode gelap" }.into(), on(s.dark)),
+                            (if en { "Language" } else { "Bahasa" }.into(), s.lang.clone()),
+                            (if en { "Memory limit (MB)" } else { "Batas memori (MB)" }.into(), s.memory_limit_mb.to_string()),
+                            (if en { "Sleep idle tabs (minutes)" } else { "Tidurkan tab idle (menit)" }.into(), s.idle_sleep_minutes.to_string()),
+                            (if en { "Single-use tab timer (minutes)" } else { "Timer Tab Sekali Pakai (menit)" }.into(), s.sekali_pakai_minutes.to_string()),
+                            (if en { "Encrypted DNS" } else { "DNS terenkripsi" }.into(), s.dns.clone()),
+                            (if en { "Block ads/trackers" } else { "Blokir iklan/tracker" }.into(), on(s.adblock)),
+                        ],
+                    )
                 }
+                Panel::None => (String::new(), Vec::new()),
+            }
+        }
+
+        fn cycle_setting(&mut self, row: usize) {
+            let s = &mut self.store.settings;
+            match row {
+                0 => s.dark = !s.dark,
+                1 => s.lang = if s.lang == "en" { "id".into() } else { "en".into() },
+                2 => {
+                    s.memory_limit_mb = match s.memory_limit_mb {
+                        0..=512 => 1024,
+                        513..=1024 => 1536,
+                        1025..=1536 => 2048,
+                        _ => 512,
+                    }
+                }
+                3 => {
+                    s.idle_sleep_minutes = match s.idle_sleep_minutes {
+                        0 => 5,
+                        5 => 10,
+                        10 => 30,
+                        _ => 0,
+                    }
+                }
+                4 => {
+                    s.sekali_pakai_minutes = match s.sekali_pakai_minutes {
+                        0..=5 => 15,
+                        6..=15 => 30,
+                        16..=30 => 60,
+                        _ => 5,
+                    }
+                }
+                5 => {
+                    const DNS: &[&str] = &["system", "google", "cloudflare", "quad9", "adguard", "opendns", "cleanbrowsing"];
+                    let i = DNS.iter().position(|d| *d == s.dns).unwrap_or(0);
+                    s.dns = DNS[(i + 1) % DNS.len()].into();
+                }
+                6 => s.adblock = !s.adblock,
                 _ => return,
             }
             self.store.settings = self.store.settings.clone().sanitized();
             self.store.save_settings();
         }
+
+        fn sync(&self) {
+            let now = now_unix();
+            let active_tab = self.tabs.get(self.active);
+            let (panel_title, panel_rows) = self.panel_rows();
+            let snap = Snap {
+                tabs: self
+                    .tabs
+                    .iter()
+                    .map(|t| TabSnap {
+                        title: t.title.clone(),
+                        kind: t.kind.as_str().to_string(),
+                        sleeping: t.view.is_none() && t.url != HOME_URL,
+                        left_secs: if t.kind == Kind::SekaliPakai {
+                            Some(sekali_pakai_remaining_secs(
+                                t.created,
+                                now,
+                                self.store.settings.sekali_pakai_minutes,
+                            ))
+                        } else {
+                            None
+                        },
+                    })
+                    .collect(),
+                active: self.active,
+                url: active_tab.map(|t| display_url(&t.url)).unwrap_or_default(),
+                ram_mb: self.ram,
+                ram_limit_mb: self.store.settings.memory_limit_mb,
+                dark: self.store.settings.dark,
+                lang_en: self.store.settings.lang == "en",
+                bookmarked: active_tab.map(|t| self.store.is_bookmarked(&t.url)).unwrap_or(false),
+                home_active: active_tab.map(|t| t.url == HOME_URL).unwrap_or(true),
+                sleeping_tabs: self
+                    .tabs
+                    .iter()
+                    .filter(|t| t.view.is_none() && t.url != HOME_URL)
+                    .count(),
+                panel: self.panel,
+                panel_title,
+                panel_rows,
+                downloads_active: self.downloads.iter().filter(|d| d.state == "jalan").count(),
+                scale: self.scale,
+            };
+            native::sync(self.hwnd, snap);
+        }
+
+        fn import_bookmarks_dialog(&mut self) {
+            use std::os::windows::ffi::OsStrExt;
+            use windows_sys::Win32::UI::Controls::Dialogs::{
+                GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+            };
+            let mut file = [0u16; 1024];
+            let filter: Vec<u16> = "HTML\0*.html;*.htm\0\0".encode_utf16().collect();
+            let title: Vec<u16> = std::ffi::OsStr::new("Impor bookmark")
+                .encode_wide()
+                .chain([0])
+                .collect();
+            unsafe {
+                let mut ofn: OPENFILENAMEW = std::mem::zeroed();
+                ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+                ofn.hwndOwner = self.hwnd as _;
+                ofn.lpstrFilter = filter.as_ptr();
+                ofn.lpstrFile = file.as_mut_ptr();
+                ofn.nMaxFile = file.len() as u32;
+                ofn.lpstrTitle = title.as_ptr();
+                ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+                if GetOpenFileNameW(&mut ofn) != 0 {
+                    let end = file.iter().position(|c| *c == 0).unwrap_or(file.len());
+                    let path = String::from_utf16_lossy(&file[..end]);
+                    if let Ok(html) = std::fs::read_to_string(&path) {
+                        if html.len() <= 4_000_000 {
+                            self.store.import_bookmarks(&html);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     pub fn run() {
+        std::panic::set_hook(Box::new(|info| {
+            let log = local_dir().join("debug.log");
+            let _ = std::fs::write(&log, format!("panic: {info}\n"));
+        }));
         let store = Store::load(app_dir());
         let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
         let proxy = event_loop.create_proxy();
@@ -602,59 +744,49 @@ window.ipc.postMessage(JSON.stringify({{src:'tab',id:{id},cmd:'shortcut',action:
         };
         let size = window.inner_size();
         let scale = window.scale_factor();
-        let (mut win_w, mut win_h) = (
-            size.width as f64 / scale,
-            size.height as f64 / scale,
-        );
+        let (mut win_w, mut win_h) = (size.width as f64 / scale, size.height as f64 / scale);
+        let hwnd = window.hwnd();
 
-        let chrome_proxy = proxy.clone();
-        let mut shared_ctx = {
-            let dir = local_dir().join("WebView2");
-            let _ = std::fs::create_dir_all(&dir);
-            WebContext::new(Some(dir))
-        };
-        let chrome = match WebViewBuilder::new_with_web_context(&mut shared_ctx)
-            .with_additional_browser_args(store.settings.browser_args())
-            .with_transparent(true)
-            .with_bounds(Rect {
-                position: LogicalPosition::new(0.0, 0.0).into(),
-                size: LogicalSize::new(win_w, CHROME_H).into(),
-            })
-            .with_html(CHROME_HTML)
-            .with_ipc_handler(move |req| {
-                let _ = chrome_proxy.send_event(UserEvent::Ipc(req.body().clone()));
-            })
-            .build_as_child(&window)
-        {
-            Ok(v) => v,
-            Err(e) => {
-                eprintln!("gagal buat chrome webview (WebView2 ada?): {e}");
-                return;
-            }
-        };
+        // UI native dipasang sebelum tab apa pun: tidak ada WebView2
+        // yang dibuat sampai situs pertama dibuka.
+        let wake_proxy = proxy.clone();
+        native::install(
+            hwnd,
+            scale,
+            Box::new(move || {
+                let _ = wake_proxy.send_event(UserEvent::Wake);
+            }),
+        );
 
         let mut app = App {
             store,
             tabs: Vec::new(),
             active: 0,
             next_id: 1,
-            chrome_h: CHROME_H,
-            overlay: false,
+            panel: Panel::None,
             ram: 0,
             downloads: Vec::new(),
             closed: Vec::new(),
             proxy: proxy.clone(),
-            shared_ctx: Some(shared_ctx),
+            shared_ctx: None,
+            hwnd,
+            scale,
         };
 
-        // session restore: tab normal kemarin, sisanya tidur
         let restored = app.store.session.tabs.clone();
         if restored.is_empty() {
             app.new_tab(&window, Kind::Normal, HOME_URL, win_w, win_h, true);
         } else {
             let active_want = app.store.session.active.min(restored.len() - 1);
             for (i, t) in restored.iter().take(20).enumerate() {
-                app.new_tab(&window, Kind::Normal, &canonical_url(&t.url), win_w, win_h, i == active_want);
+                app.new_tab(
+                    &window,
+                    Kind::Normal,
+                    &canonical_url(&t.url),
+                    win_w,
+                    win_h,
+                    i == active_want,
+                );
                 if let Some(tab) = app.tabs.last_mut() {
                     if !t.title.is_empty() {
                         tab.title = t.title.clone();
@@ -664,7 +796,7 @@ window.ipc.postMessage(JSON.stringify({{src:'tab',id:{id},cmd:'shortcut',action:
             app.activate(&window, active_want, win_w, win_h);
         }
         app.ram = ram_mb();
-        app.push_state(&chrome);
+        app.sync();
 
         let mut last_tick = Instant::now();
         event_loop.run(move |event, _, control_flow| {
@@ -684,22 +816,18 @@ window.ipc.postMessage(JSON.stringify({{src:'tab',id:{id},cmd:'shortcut',action:
                     let scale = window.scale_factor();
                     win_w = size.width as f64 / scale;
                     win_h = size.height as f64 / scale;
-                    let chrome_bounds_h = if app.overlay { win_h } else { app.chrome_h };
-                    let _ = chrome.set_bounds(Rect {
-                        position: LogicalPosition::new(0.0, 0.0).into(),
-                        size: LogicalSize::new(win_w, chrome_bounds_h).into(),
-                    });
-                    app.layout(&window, win_w, win_h);
+                    app.layout(win_w, win_h);
+                    app.sync();
                 }
                 Event::UserEvent(ev) => {
-                    handle_event(&mut app, &window, &chrome, ev, win_w, win_h);
-                    app.push_state(&chrome);
+                    handle_event(&mut app, &window, ev, win_w, win_h);
+                    app.layout(win_w, win_h);
+                    app.sync();
                 }
                 Event::MainEventsCleared => {
                     if last_tick.elapsed() >= Duration::from_secs(1) {
                         last_tick = Instant::now();
                         app.ram = ram_mb();
-                        // tab sekali pakai kedaluwarsa
                         let now = now_unix();
                         let expired: Vec<usize> = app
                             .tabs
@@ -718,32 +846,38 @@ window.ipc.postMessage(JSON.stringify({{src:'tab',id:{id},cmd:'shortcut',action:
                         for i in expired.into_iter().rev() {
                             app.close_tab(&window, i, win_w, win_h);
                         }
-                        // tidur otomatis: idle / RAM lewat batas
                         let limit = app.store.settings.memory_limit_mb;
                         let idle_limit = app.store.settings.idle_sleep_minutes;
                         for i in 0..app.tabs.len() {
                             let idle = app.tabs[i].last_active.elapsed().as_secs();
                             if app.tabs[i].view.is_some()
-                                && should_sleep(
-                                    i == app.active,
-                                    idle,
-                                    idle_limit,
-                                    app.ram,
-                                    limit,
-                                )
+                                && should_sleep(i == app.active, idle, idle_limit, app.ram, limit)
                             {
                                 app.sleep_tab(i);
                             }
                         }
-                        // batas tab bangun: maks 3 WebView hidup
-                        let awake: Vec<(usize, u64)> = app.tabs.iter().enumerate()
+                        // Tab latar >25 detik: renderer dimatikan
+                        // (tab tidur), bangun lagi saat diklik.
+                        for i in 0..app.tabs.len() {
+                            if i != app.active
+                                && app.tabs[i].view.is_some()
+                                && app.tabs[i].last_active.elapsed() >= Duration::from_secs(25)
+                            {
+                                app.sleep_tab(i);
+                            }
+                        }
+                        let awake: Vec<(usize, u64)> = app
+                            .tabs
+                            .iter()
+                            .enumerate()
                             .filter(|(_, t)| t.view.is_some())
                             .map(|(i, t)| (i, t.last_active.elapsed().as_secs()))
                             .collect();
                         for i in tabs_to_sleep(&awake, app.active, 3) {
                             app.sleep_tab(i);
                         }
-                        app.push_state(&chrome);
+                        app.layout(win_w, win_h);
+                        app.sync();
                     }
                 }
                 _ => {}
@@ -751,22 +885,16 @@ window.ipc.postMessage(JSON.stringify({{src:'tab',id:{id},cmd:'shortcut',action:
         });
     }
 
-    fn handle_event(
-        app: &mut App,
-        window: &tao::window::Window,
-        chrome: &WebView,
-        ev: UserEvent,
-        w: f64,
-        h: f64,
-    ) {
+    fn handle_event(app: &mut App, window: &tao::window::Window, ev: UserEvent, w: f64, h: f64) {
         match ev {
+            UserEvent::Wake => {
+                for action in native::take_actions() {
+                    handle_action(app, window, action, w, h);
+                }
+            }
             UserEvent::Nav(id, url) => {
                 if let Some(tab) = app.tabs.iter_mut().find(|t| t.id == id) {
-                    if url.starts_with("about:") {
-                        // abaikan
-                    } else if tab.url == HOME_URL && url.starts_with("data:") {
-                        // load_html beranda: tetap hampa://beranda
-                    } else {
+                    if !url.starts_with("about:") && !url.starts_with("data:") {
                         tab.url = canonical_url(&url);
                     }
                 }
@@ -807,12 +935,7 @@ window.ipc.postMessage(JSON.stringify({{src:'tab',id:{id},cmd:'shortcut',action:
                 });
             }
             UserEvent::DownloadDone(_url, path, ok) => {
-                if let Some(d) = app
-                    .downloads
-                    .iter_mut()
-                    .rev()
-                    .find(|d| d.state == "jalan")
-                {
+                if let Some(d) = app.downloads.iter_mut().rev().find(|d| d.state == "jalan") {
                     d.state = if ok { "selesai".into() } else { "gagal".into() };
                     if let Some(p) = path {
                         d.path = p;
@@ -820,164 +943,119 @@ window.ipc.postMessage(JSON.stringify({{src:'tab',id:{id},cmd:'shortcut',action:
                 }
             }
             UserEvent::Ipc(body) => {
-                let Ok(v) = serde_json::from_str::<Value>(&body) else {
-                    return;
-                };
-                handle_ipc(app, window, chrome, &v, w, h);
+                if let Ok(v) = serde_json::from_str::<Value>(&body) {
+                    if v.get("cmd").and_then(|c| c.as_str()) == Some("shortcut") {
+                        let action = v.get("action").and_then(|x| x.as_str()).unwrap_or("");
+                        shortcut_action(app, window, action, w, h);
+                    }
+                }
             }
         }
     }
 
-    fn handle_ipc(
-        app: &mut App,
-        window: &tao::window::Window,
-        chrome: &WebView,
-        v: &Value,
-        w: f64,
-        h: f64,
-    ) {
-        let cmd = v.get("cmd").and_then(|c| c.as_str()).unwrap_or("");
-        match cmd {
-            "ready" | "homeReady" => {}
-            "panel" => {
-                app.overlay = v.get("overlay").and_then(|x| x.as_bool()).unwrap_or(false);
-                if app.overlay {
-                    // Modal di atas konten: chrome webview sepenuh
-                    // jendela (transparan), konten tidak digeser.
-                    app.chrome_h = CHROME_H;
-                    let _ = chrome.set_bounds(Rect {
-                        position: LogicalPosition::new(0.0, 0.0).into(),
-                        size: LogicalSize::new(w, h).into(),
-                    });
+    fn handle_action(app: &mut App, window: &tao::window::Window, action: Action, w: f64, h: f64) {
+        match action {
+            Action::Activate(i) => app.activate(window, i, w, h),
+            Action::Close(i) => app.close_tab(window, i, w, h),
+            Action::NewTab => app.new_tab(window, Kind::Normal, HOME_URL, w, h, true),
+            Action::Back => {
+                if let Some(view) = app.tabs.get(app.active).and_then(|t| t.view.as_ref()) {
+                    let _ = view.go_back();
+                }
+            }
+            Action::Forward => {
+                if let Some(view) = app.tabs.get(app.active).and_then(|t| t.view.as_ref()) {
+                    let _ = view.go_forward();
+                }
+            }
+            Action::Reload => {
+                if let Some(view) = app.tabs.get(app.active).and_then(|t| t.view.as_ref()) {
+                    let _ = view.reload();
+                }
+            }
+            Action::Home => app.navigate_active(window, HOME_URL, w, h),
+            Action::Star => app.toggle_bookmark_active(),
+            Action::SleepOthers => app.sleep_others(),
+            Action::Downloads => {
+                app.panel = if app.panel == Panel::Downloads {
+                    Panel::None
                 } else {
-                    app.chrome_h = v
-                        .get("height")
-                        .and_then(|x| x.as_f64())
-                        .unwrap_or(CHROME_H)
-                        .clamp(CHROME_H, h - 120.0);
-                    let _ = chrome.set_bounds(Rect {
-                        position: LogicalPosition::new(0.0, 0.0).into(),
-                        size: LogicalSize::new(w, app.chrome_h).into(),
-                    });
-                }
-                app.layout(window, w, h);
-            }
-            "new" => {
-                let kind = match v.get("kind").and_then(|k| k.as_str()) {
-                    Some("sekali-pakai") => Kind::SekaliPakai,
-                    Some("private") => Kind::Private,
-                    _ => Kind::Normal,
+                    Panel::Downloads
                 };
-                app.new_tab(window, kind, HOME_URL, w, h, true);
             }
-            "activate" => {
-                if let Some(i) = v.get("index").and_then(|x| x.as_u64()) {
-                    app.activate(window, i as usize, w, h);
+            Action::Navigate(url) => app.navigate_active(window, &url, w, h),
+            Action::PanelRow(i) => match app.panel {
+                Panel::Bookmarks => {
+                    if let Some(b) = app.store.bookmarks.get(i).cloned() {
+                        app.navigate_active(window, &b.url, w, h);
+                    }
+                }
+                Panel::History => {
+                    let url = app
+                        .store
+                        .history
+                        .iter()
+                        .rev()
+                        .nth(i)
+                        .map(|x| x.url.clone());
+                    if let Some(url) = url {
+                        app.navigate_active(window, &url, w, h);
+                    }
+                }
+                Panel::Settings => app.cycle_setting(i),
+                _ => {}
+            },
+            Action::PanelClose => {
+                app.panel = Panel::None;
+                if app.tabs.get(app.active).map(|t| t.url == HOME_URL).unwrap_or(false) {
+                    native::focus_addr(false);
                 }
             }
+            Action::ImportBookmarks => app.import_bookmarks_dialog(),
+            Action::Shortcut(action) => shortcut_action(app, window, &action, w, h),
+        }
+    }
+
+    fn shortcut_action(app: &mut App, window: &tao::window::Window, action: &str, w: f64, h: f64) {
+        if let Some(q) = action.strip_prefix("findq:") {
+            if let Some(view) = app.tabs.get(app.active).and_then(|t| t.view.as_ref()) {
+                let js = format!(
+                    "window.find({})",
+                    serde_json::to_string(q).unwrap_or_else(|_| "\"\"".into())
+                );
+                let _ = view.evaluate_script(&js);
+                let _ = view.focus();
+            }
+            return;
+        }
+        match action {
+            "new" => app.new_tab(window, Kind::Normal, HOME_URL, w, h, true),
+            "newSekaliPakai" => app.new_tab(window, Kind::SekaliPakai, HOME_URL, w, h, true),
+            "newPriv" => app.new_tab(window, Kind::Private, HOME_URL, w, h, true),
             "close" => {
-                if let Some(i) = v.get("index").and_then(|x| x.as_u64()) {
-                    app.close_tab(window, i as usize, w, h);
-                }
-            }
-            "closeActive" => {
                 let i = app.active;
                 app.close_tab(window, i, w, h);
             }
-            "cycle" => {
-                let dir = v.get("dir").and_then(|x| x.as_i64()).unwrap_or(1);
+            "cycle" | "cyclePrev" => {
+                let dir: i64 = if action == "cycle" { 1 } else { -1 };
                 let n = app.tabs.len() as i64;
                 if n > 0 {
                     let next = (app.active as i64 + dir).rem_euclid(n) as usize;
                     app.activate(window, next, w, h);
                 }
             }
-            "navigate" => {
-                if let Some(url) = v.get("url").and_then(|x| x.as_str()) {
-                    app.navigate_active(window, url, w, h);
+            "reopen" => {
+                if let Some((_title, url)) = app.closed.pop() {
+                    app.new_tab(window, Kind::Normal, &url, w, h, true);
                 }
             }
-            "back" => {
-                if let Some(view) = app.tabs.get(app.active).and_then(|t| t.view.as_ref()) {
-                    let _ = view.go_back();
-                }
-            }
-            "forward" => {
-                if let Some(view) = app.tabs.get(app.active).and_then(|t| t.view.as_ref()) {
-                    let _ = view.go_forward();
-                }
-            }
-            "reload" => {
-                if let Some(tab) = app.tabs.get(app.active) {
-                    if tab.url == HOME_URL {
-                        if let Some(view) = &tab.view {
-                            let _ = view.load_html(HOME_HTML);
-                        }
-                    } else if let Some(view) = &tab.view {
-                        let _ = view.reload();
-                    }
-                }
-            }
-            "bookmark" => {
-                if let Some(tab) = app.tabs.get(app.active) {
-                    let (title, url) = (tab.title.clone(), tab.url.clone());
-                    if url != HOME_URL {
-                        app.store.toggle_bookmark(&title, &url);
-                        app.store.save_bookmarks();
-                    }
-                }
-            }
-            "importBookmarks" => {
-                if let Some(html) = v.get("html").and_then(|x| x.as_str()) {
-                    // File ekspor raksasa ditolak sebagian: parser
-                    // sendiri sudah membatasi jumlah bookmark.
-                    if html.len() <= 4_000_000 {
-                        app.store.import_bookmarks(html);
-                    }
-                }
-            }
-            "sleepOthers" => app.sleep_others(),
-            "find" => {
-                let q = v.get("q").and_then(|x| x.as_str()).unwrap_or("");
-                if let Some(view) = app.tabs.get(app.active).and_then(|t| t.view.as_ref()) {
-                    let js = format!(
-                        "window.find({})",
-                        serde_json::to_string(q).unwrap_or_else(|_| "\"\"".into())
-                    );
-                    let _ = view.evaluate_script(&js);
-                }
-            }
-            "setting" => {
-                if let (Some(key), Some(value)) = (
-                    v.get("key").and_then(|x| x.as_str()),
-                    v.get("value"),
-                ) {
-                    app.apply_setting(key, value);
-                }
-            }
-            "menu" => {
-                let action = v.get("action").and_then(|x| x.as_str()).unwrap_or("");
-                menu_action(app, window, chrome, action, w, h);
-            }
-            "shortcut" => {
-                let action = v.get("action").and_then(|x| x.as_str()).unwrap_or("");
-                shortcut_action(app, window, chrome, action, w, h);
-            }
-            _ => {}
-        }
-    }
-
-    fn menu_action(
-        app: &mut App,
-        window: &tao::window::Window,
-        chrome: &WebView,
-        action: &str,
-        w: f64,
-        h: f64,
-    ) {
-        match action {
-            "newSekaliPakai" => app.new_tab(window, Kind::SekaliPakai, HOME_URL, w, h, true),
-            "newPriv" => app.new_tab(window, Kind::Private, HOME_URL, w, h, true),
+            "addr" => native::focus_addr(true),
+            "bookmark" => app.toggle_bookmark_active(),
+            "bookmarks" => app.panel = Panel::Bookmarks,
+            "history" => app.panel = Panel::History,
+            "downloads" => app.panel = Panel::Downloads,
+            "settings" => app.panel = Panel::Settings,
+            "find" => native::set_find_mode(),
             "sleepOthers" => app.sleep_others(),
             "print" => {
                 if let Some(view) = app.tabs.get(app.active).and_then(|t| t.view.as_ref()) {
@@ -997,75 +1075,6 @@ window.ipc.postMessage(JSON.stringify({{src:'tab',id:{id},cmd:'shortcut',action:
                     }
                 }
             }
-            _ => {
-                let _ = chrome;
-            }
-        }
-    }
-
-    fn shortcut_action(
-        app: &mut App,
-        window: &tao::window::Window,
-        chrome: &WebView,
-        action: &str,
-        w: f64,
-        h: f64,
-    ) {
-        match action {
-            "new" => app.new_tab(window, Kind::Normal, HOME_URL, w, h, true),
-            "newSekaliPakai" => app.new_tab(window, Kind::SekaliPakai, HOME_URL, w, h, true),
-            "newPrivate" => app.new_tab(window, Kind::Private, HOME_URL, w, h, true),
-            "close" => {
-                let i = app.active;
-                app.close_tab(window, i, w, h);
-            }
-            "cycle" | "cyclePrev" => {
-                let dir: i64 = if action == "cycle" { 1 } else { -1 };
-                let n = app.tabs.len() as i64;
-                if n > 0 {
-                    let next = (app.active as i64 + dir).rem_euclid(n) as usize;
-                    app.activate(window, next, w, h);
-                }
-            }
-            "reopen" => {
-                if let Some((_title, url)) = app.closed.pop() {
-                    app.new_tab(window, Kind::Normal, &url, w, h, true);
-                }
-            }
-            "addr" => {
-                let _ = chrome.focus();
-                let _ = chrome.evaluate_script(
-                    "window.__hampaFocusAddr && window.__hampaFocusAddr()",
-                );
-            }
-            "bookmark" => {
-                if let Some(tab) = app.tabs.get(app.active) {
-                    let (title, url) = (tab.title.clone(), tab.url.clone());
-                    if url != HOME_URL {
-                        app.store.toggle_bookmark(&title, &url);
-                        app.store.save_bookmarks();
-                    }
-                }
-            }
-            "history" => {
-                let _ = chrome.evaluate_script(
-                    "window.__hampaOpenPanel && window.__hampaOpenPanel('history',520)",
-                );
-            }
-            "bookmarks" => {
-                let _ = chrome.evaluate_script(
-                    "window.__hampaOpenPanel && window.__hampaOpenPanel('bookmarks',520)",
-                );
-            }
-            "downloads" => {
-                let _ = chrome.evaluate_script(
-                    "window.__hampaOpenPanel && window.__hampaOpenPanel('downloads',420)",
-                );
-            }
-            "find" => {
-                let _ = chrome.evaluate_script("window.__hampaFind && window.__hampaFind()");
-            }
-            "print" => menu_action(app, window, chrome, "print", w, h),
             "fullscreen" => {
                 let fs = window.fullscreen().is_some();
                 window.set_fullscreen(if fs {
