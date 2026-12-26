@@ -1025,6 +1025,22 @@ pub const MAX_CLOSED_TABS: usize = 25;
 /// Tab yang boleh masuk tumpukan pulih: hanya tab normal bukan
 /// beranda. Privat/sekali pakai ditolak supaya URL-nya tidak
 /// tertinggal di mana pun sesudah ditutup.
+/// Indeks tab tujuan Ctrl+angka (putusan Athena 27 Des 04.01):
+/// penomoran urutan tampil apa adanya, pin/beranda/privat/sekali
+/// pakai semua terhitung. Ctrl+9 selalu tab terakhir berapa pun
+/// jumlahnya; Ctrl+1..8 di luar jumlah tab diam (None), tidak
+/// melompat ke tab terakhir sebagai pengganti.
+pub fn tab_index_for_digit(digit: u32, tab_count: usize) -> Option<usize> {
+    if tab_count == 0 || !(1..=9).contains(&digit) {
+        return None;
+    }
+    if digit == 9 {
+        return Some(tab_count - 1);
+    }
+    let index = (digit - 1) as usize;
+    (index < tab_count).then_some(index)
+}
+
 pub fn can_reopen_tab(kind: &str, url: &str) -> bool {
     kind == "normal" && url != HOME_URL
 }
@@ -1755,5 +1771,18 @@ mod tests {
     fn ekstensi_dimatikan_dibersihkan() {
         let s = Settings { disabled_extensions: vec!["b".into(), "a".into(), "a".into(), "../jahat".into(), "".into()], ..Default::default() }.sanitized();
         assert_eq!(s.disabled_extensions, vec!["a".to_string(), "b".to_string()]);
+    }
+
+    #[test]
+    fn lompat_tab_ctrl_angka() {
+        assert_eq!(tab_index_for_digit(1, 5), Some(0));
+        assert_eq!(tab_index_for_digit(5, 5), Some(4));
+        assert_eq!(tab_index_for_digit(8, 5), None);
+        assert_eq!(tab_index_for_digit(9, 5), Some(4));
+        assert_eq!(tab_index_for_digit(9, 1), Some(0));
+        assert_eq!(tab_index_for_digit(9, 20), Some(19));
+        assert_eq!(tab_index_for_digit(1, 0), None);
+        assert_eq!(tab_index_for_digit(0, 5), None);
+        assert_eq!(tab_index_for_digit(10, 20), None);
     }
 }

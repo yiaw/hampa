@@ -214,6 +214,7 @@ else if(e.ctrlKey&&k==='tab')c=e.shiftKey?'cyclePrev':'cycle';
 else if(e.ctrlKey&&k==='l')c='addr';else if(e.ctrlKey&&k==='d')c='bookmark';
 else if(e.ctrlKey&&k==='h')c='history';else if(e.ctrlKey&&k==='j')c='downloads';
 else if(e.ctrlKey&&k==='f')c='find';else if(e.ctrlKey&&k==='p')c='print';else if(e.ctrlKey&&k==='m')c='mute';
+else if(e.ctrlKey&&!e.shiftKey&&!e.altKey&&!e.metaKey&&k>='1'&&k<='9')c='jump'+k;
 else if(e.key==='F11')c='fullscreen';
 if(c){{e.preventDefault();e.stopPropagation();
 window.ipc.postMessage(JSON.stringify({{src:'tab',id:{id},cmd:'shortcut',action:c}}));}}}},true);
@@ -1875,6 +1876,20 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 if n > 0 {
                     let next = (app.active as i64 + dir).rem_euclid(n) as usize;
                     app.activate(window, next, w, h);
+                }
+            }
+            "jump1" | "jump2" | "jump3" | "jump4" | "jump5" | "jump6" | "jump7" | "jump8"
+            | "jump9" => {
+                // Lompat ke tab yang sudah ada saja: nol proses
+                // baru, tab tidur tujuan bangun seperti diklik,
+                // beranda tidak membuat WebView2 (Athena/Fenrir).
+                let digit = action.as_bytes()[4] - b'0';
+                if let Some(index) =
+                    tab_index_for_digit(digit as u32, app.tabs.len())
+                {
+                    if index != app.active {
+                        app.activate(window, index, w, h);
+                    }
                 }
             }
             "reopen" => app.reopen_closed_tab(window, w, h),

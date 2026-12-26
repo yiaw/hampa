@@ -782,6 +782,27 @@ fn shortcut_for(vk: u32) -> Option<&'static str> {
         (0x46, false) => Some("find"),
         (0x50, false) => Some("print"),
         (0x4D, false) => Some("mute"),
+        // Ctrl+1..9 lompat tab (VK '1'..'9'), tanpa Shift supaya
+        // Ctrl+Shift+angka layout keyboard tidak ikut lompat.
+        (0x31, false) => Some("jump1"),
+        (0x32, false) => Some("jump2"),
+        (0x33, false) => Some("jump3"),
+        (0x34, false) => Some("jump4"),
+        (0x35, false) => Some("jump5"),
+        (0x36, false) => Some("jump6"),
+        (0x37, false) => Some("jump7"),
+        (0x38, false) => Some("jump8"),
+        (0x39, false) => Some("jump9"),
+        // Numpad Ctrl+Num1..9 sama dengan baris atas (Freya).
+        (0x61, false) => Some("jump1"),
+        (0x62, false) => Some("jump2"),
+        (0x63, false) => Some("jump3"),
+        (0x64, false) => Some("jump4"),
+        (0x65, false) => Some("jump5"),
+        (0x66, false) => Some("jump6"),
+        (0x67, false) => Some("jump7"),
+        (0x68, false) => Some("jump8"),
+        (0x69, false) => Some("jump9"),
         _ => None,
     }
 }
