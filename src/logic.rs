@@ -366,9 +366,56 @@ pub fn tabs_to_sleep(awake: &[(usize, u64)], active: usize, max_awake: usize) ->
 }
 
 /// Posisi sisip duplikat tab: tepat di kanan tab asal, tidak
-/// pernah melewati ujung daftar.
-pub fn duplicate_insert_index(active: usize, tab_count: usize) -> usize {
-    (active + 1).min(tab_count)
+/// pernah melewati ujung daftar. Duplikat tab ter-pin tidak ikut
+/// ter-pin, jadi ia mendarat tepat sesudah grup pin di kiri
+/// supaya grup pin tetap utuh di ujung kiri.
+pub fn duplicate_insert_index(active: usize, tab_count: usize, pinned: &[bool]) -> usize {
+    if pinned.get(active) == Some(&true) {
+        pinned_count(pinned).min(tab_count)
+    } else {
+        (active + 1).min(tab_count)
+    }
+}
+
+/// Jumlah tab ter-pin dalam daftar.
+pub fn pinned_count(pinned: &[bool]) -> usize {
+    pinned.iter().filter(|p| **p).count()
+}
+
+/// Tab yang boleh di-pin: hanya tab normal yang bukan beranda.
+/// Tab privat, sekali pakai, dan beranda ditolak.
+pub fn can_pin_tab(kind: &str, url: &str) -> bool {
+    kind == "normal" && url != HOME_URL
+}
+
+/// Indeks tujuan pin: tab asal dikeluarkan dulu dari daftar,
+/// lalu disisipkan di indeks ini, yaitu di ujung grup pin kiri.
+/// Tab yang sudah ter-pin tidak berpindah.
+pub fn pin_insert_index(pinned: &[bool], active: usize) -> usize {
+    if pinned.get(active) == Some(&true) {
+        return active;
+    }
+    pinned_count(pinned).min(pinned.len().saturating_sub(1))
+}
+
+/// Indeks tujuan lepas pin: tab asal dikeluarkan dulu, lalu
+/// disisipkan tepat sesudah grup pin yang tersisa. Tab yang
+/// tidak ter-pin tidak berpindah.
+pub fn unpin_insert_index(pinned: &[bool], active: usize) -> usize {
+    if pinned.get(active) != Some(&true) {
+        return active;
+    }
+    pinned_count(pinned).saturating_sub(1)
+}
+
+/// Urutan indeks hasil partisi stabil: tab ter-pin dulu, lalu
+/// sisanya, urutan relatif di dalam tiap grup dipertahankan.
+/// Dipakai saat memulihkan sesi supaya grup pin kembali di kiri
+/// walau sesi lama urutannya campur.
+pub fn pinned_partition_order(pinned: &[bool]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..pinned.len()).filter(|i| pinned[*i]).collect();
+    order.extend((0..pinned.len()).filter(|i| !pinned[*i]));
+    order
 }
 
 pub fn ram_ratio(ram_mb: u64, ram_limit_mb: u64) -> f64 {
@@ -666,10 +713,101 @@ mod tests {
 
     #[test]
     fn duplikat_tab_di_kanan_asal() {
-        assert_eq!(duplicate_insert_index(0, 1), 1);
-        assert_eq!(duplicate_insert_index(1, 4), 2);
-        assert_eq!(duplicate_insert_index(3, 4), 4);
-        assert_eq!(duplicate_insert_index(9, 4), 4);
+        assert_eq!(duplicate_insert_index(0, 1, &[false]), 1);
+        assert_eq!(duplicate_insert_index(1, 4, &[false; 4]), 2);
+        assert_eq!(duplicate_insert_index(3, 4, &[false; 4]), 4);
+        assert_eq!(duplicate_insert_index(9, 4, &[false; 4]), 4);
+    }
+
+    #[test]
+    fn duplikat_tab_terpin_mendarat_sesudah_grup_pin() {
+        // grup pin [0,1], tab biasa di 2: duplikat tab pin mana
+        // pun (tidak ikut ter-pin) masuk di indeks 2, bukan di
+        // tengah grup pin.
+        let pinned = [true, true, false];
+        assert_eq!(duplicate_insert_index(0, 3, &pinned), 2);
+        assert_eq!(duplicate_insert_index(1, 3, &pinned), 2);
+        // duplikat tab biasa tetap tepat di kanan asalnya
+        assert_eq!(duplicate_insert_index(2, 3, &pinned), 3);
+        // semua ter-pin: duplikat masuk di ujung
+        assert_eq!(duplicate_insert_index(0, 2, &[true, true]), 2);
+    }
+
+    #[test]
+    fn pin_masuk_ujung_grup_kiri() {
+        // pindah tab seperti di main: keluarkan, sisipkan di tujuan
+        let pindah = |nama: &[&'static str], asal: usize, tujuan: usize| -> Vec<&'static str> {
+            let mut v: Vec<&str> = nama.to_vec();
+            let tab = v.remove(asal);
+            v.insert(tujuan, tab);
+            v
+        };
+        // satu pin di kiri, pin tab terakhir: masuk ujung grup pin
+        let pinned = [true, false, false, false];
+        assert_eq!(pin_insert_index(&pinned, 3), 1);
+        assert_eq!(
+            pindah(&["pin", "a", "b", "c"], 3, pin_insert_index(&pinned, 3)),
+            ["pin", "c", "a", "b"]
+        );
+        // belum ada pin: tab yang di-pin jadi paling kiri
+        let pinned = [false, false, false];
+        assert_eq!(pin_insert_index(&pinned, 1), 0);
+        assert_eq!(
+            pindah(&["a", "b", "c"], 1, pin_insert_index(&pinned, 1)),
+            ["b", "a", "c"]
+        );
+        // pin tab biasa pertama sesudah grup pin: urutan tidak berubah
+        let pinned = [true, true, false, false];
+        assert_eq!(pin_insert_index(&pinned, 2), 2);
+        // sudah ter-pin: tidak berpindah
+        assert_eq!(pin_insert_index(&pinned, 0), 0);
+        assert_eq!(pin_insert_index(&pinned, 1), 1);
+    }
+
+    #[test]
+    fn lepas_pin_mendarat_sesudah_grup_pin() {
+        let pindah = |nama: &[&'static str], asal: usize, tujuan: usize| -> Vec<&'static str> {
+            let mut v: Vec<&str> = nama.to_vec();
+            let tab = v.remove(asal);
+            v.insert(tujuan, tab);
+            v
+        };
+        // lepas pin pertama dari dua: mendarat sesudah pin tersisa
+        let pinned = [true, true, false];
+        assert_eq!(unpin_insert_index(&pinned, 0), 1);
+        assert_eq!(
+            pindah(&["p1", "p2", "a"], 0, unpin_insert_index(&pinned, 0)),
+            ["p2", "p1", "a"]
+        );
+        // lepas pin terakhir grup: posisi tidak berubah
+        assert_eq!(unpin_insert_index(&pinned, 1), 1);
+        // satu-satunya pin: tetap paling kiri, sekarang tab biasa
+        assert_eq!(unpin_insert_index(&[true, false], 0), 0);
+        // tidak ter-pin: tidak berpindah
+        assert_eq!(unpin_insert_index(&pinned, 2), 2);
+    }
+
+    #[test]
+    fn hanya_tab_normal_bukan_beranda_yang_bisa_pin() {
+        assert!(can_pin_tab("normal", "https://example.com"));
+        assert!(!can_pin_tab("normal", HOME_URL));
+        assert!(!can_pin_tab("private", "https://example.com"));
+        assert!(!can_pin_tab("sekali-pakai", "https://example.com"));
+    }
+
+    #[test]
+    fn partisi_pin_stabil_dan_aktif_tetap_sama() {
+        // sesi campur: pin dulu, urutan relatif tiap grup utuh
+        let pinned = [false, true, false, true, false];
+        let order = pinned_partition_order(&pinned);
+        assert_eq!(order, [1, 3, 0, 2, 4]);
+        // tab aktif lama (indeks 3) ketemu lagi di posisi barunya
+        assert_eq!(order.iter().position(|i| *i == 3), Some(1));
+        assert_eq!(order.iter().position(|i| *i == 0), Some(2));
+        // sudah rapi / kosong / semua pin: urutan apa adanya
+        assert_eq!(pinned_partition_order(&[true, true, false]), [0, 1, 2]);
+        assert_eq!(pinned_partition_order(&[]), Vec::<usize>::new());
+        assert_eq!(pinned_partition_order(&[true, true]), [0, 1]);
     }
 
     #[test]

@@ -26,6 +26,9 @@ pub struct Session {
 pub struct SessionTab {
     pub title: String,
     pub url: String,
+    /// Sesi lama belum punya field ini: anggap tidak ter-pin.
+    #[serde(default)]
+    pub pinned: bool,
 }
 
 #[derive(Debug, Default)]
@@ -234,6 +237,30 @@ mod tests {
         assert!(!muat.clear_site_data_pending());
         assert!(!muat.take_clear_site_data_pending());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sesi_lama_tanpa_field_pin_tetap_dimuat() {
+        // session.json versi sebelum tab pin: tanpa "pinned"
+        let lama: Session = serde_json::from_str(
+            r#"{"tabs":[{"title":"A","url":"https://a.com"},{"title":"B","url":"https://b.com"}],"active":1}"#,
+        )
+        .unwrap();
+        assert_eq!(lama.tabs.len(), 2);
+        assert!(!lama.tabs[0].pinned);
+        assert!(!lama.tabs[1].pinned);
+        assert_eq!(lama.active, 1);
+        // sesi baru: pinned tersimpan dan terbaca balik
+        let baru = Session {
+            tabs: vec![
+                SessionTab { title: "A".into(), url: "https://a.com".into(), pinned: true },
+                SessionTab { title: "B".into(), url: "https://b.com".into(), pinned: false },
+            ],
+            active: 0,
+        };
+        let json = serde_json::to_string(&baru).unwrap();
+        assert!(json.contains(r#""pinned":true"#));
+        assert_eq!(serde_json::from_str::<Session>(&json).unwrap(), baru);
     }
 
     #[test]

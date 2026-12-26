@@ -62,6 +62,7 @@ mod app {
         last_active: Instant,
         zoom: f64,
         skip_history_once: bool,
+        pinned: bool,
     }
 
     #[derive(Clone)]
@@ -186,7 +187,7 @@ mod app {
             r#"(function(){{if(window.__hampaKeys)return;window.__hampaKeys=1;
 document.addEventListener('keydown',function(e){{var k=(e.key||'').toLowerCase();var c=null;
 if(e.ctrlKey&&e.shiftKey&&k==='e')c='newSekaliPakai';else if(e.ctrlKey&&e.shiftKey&&k==='n')c='newPriv';
-else if(e.ctrlKey&&e.shiftKey&&k==='t')c='reopen';else if(e.ctrlKey&&e.shiftKey&&k==='k')c='duplicate';else if(e.ctrlKey&&e.shiftKey&&k==='o')c='bookmarks';
+else if(e.ctrlKey&&e.shiftKey&&k==='t')c='reopen';else if(e.ctrlKey&&e.shiftKey&&k==='k')c='duplicate';else if(e.ctrlKey&&e.shiftKey&&k==='o')c='bookmarks';else if(e.ctrlKey&&e.shiftKey&&k==='p')c='pin';
 else if(e.ctrlKey&&k==='t')c='new';else if(e.ctrlKey&&k==='w')c='close';
 else if(e.ctrlKey&&k==='tab')c=e.shiftKey?'cyclePrev':'cycle';
 else if(e.ctrlKey&&k==='l')c='addr';else if(e.ctrlKey&&k==='d')c='bookmark';
@@ -478,6 +479,7 @@ window.ipc.postMessage(JSON.stringify({{src:'tab',id:{id},cmd:'shortcut',action:
                 last_active: Instant::now(),
                 zoom: 1.0,
                 skip_history_once: false,
+                pinned: false,
             });
             if activate || self.tabs.len() == 1 {
                 self.active = self.tabs.len() - 1;
@@ -494,11 +496,14 @@ window.ipc.postMessage(JSON.stringify({{src:'tab',id:{id},cmd:'shortcut',action:
         /// dan zoom sama. Tab privat tetap privat, sekali pakai
         /// dapat folder barunya sendiri lewat make_view. Muat
         /// halaman duplikat tidak dicatat sebagai kunjungan baru.
+        /// Duplikat tab ter-pin tidak ikut ter-pin dan mendarat
+        /// tepat sesudah grup pin di kiri.
         fn duplicate_tab(&mut self, window: &tao::window::Window, w: f64, h: f64) {
             let Some(src) = self.tabs.get(self.active) else { return };
             let (kind, url, title, zoom) =
                 (src.kind, src.url.clone(), src.title.clone(), src.zoom);
-            let at = duplicate_insert_index(self.active, self.tabs.len());
+            let pinned: Vec<bool> = self.tabs.iter().map(|t| t.pinned).collect();
+            let at = duplicate_insert_index(self.active, self.tabs.len(), &pinned);
             let id = self.next_id;
             self.next_id += 1;
             let (view, ctx, data_dir) = self.make_view(window, id, kind, &url, w, h);
@@ -517,6 +522,7 @@ window.ipc.postMessage(JSON.stringify({{src:'tab',id:{id},cmd:'shortcut',action:
                 last_active: Instant::now(),
                 zoom,
                 skip_history_once: true,
+                pinned: false,
             });
             self.active = at;
             self.panel = Panel::None;
@@ -588,8 +594,39 @@ window.ipc.postMessage(JSON.stringify({{src:'tab',id:{id},cmd:'shortcut',action:
             self.save_session();
         }
 
+        /// Pin/lepas pin tab aktif (Ctrl+Shift+P). Hanya tab
+        /// normal bukan beranda yang bisa di-pin; tab privat,
+        /// sekali pakai, dan beranda ditolak diam-diam. Tab
+        /// ter-pin membentuk grup di kiri: pin masuk ujung grup,
+        /// lepas pin mendarat tepat sesudah grup. Lepas pin
+        /// selalu boleh, juga kalau tab ter-pin sudah pindah
+        /// ke beranda.
+        fn toggle_pin_active(&mut self, w: f64, h: f64) {
+            let Some(tab) = self.tabs.get(self.active) else { return };
+            if !tab.pinned && !can_pin_tab(tab.kind.as_str(), &tab.url) {
+                return;
+            }
+            let pinned: Vec<bool> = self.tabs.iter().map(|t| t.pinned).collect();
+            let at = if pinned[self.active] {
+                unpin_insert_index(&pinned, self.active)
+            } else {
+                pin_insert_index(&pinned, self.active)
+            };
+            let mut tab = self.tabs.remove(self.active);
+            tab.pinned = !tab.pinned;
+            self.tabs.insert(at, tab);
+            self.active = at;
+            self.layout(w, h);
+            self.save_session();
+        }
+
         fn close_tab(&mut self, window: &tao::window::Window, index: usize, w: f64, h: f64) {
             if index >= self.tabs.len() {
+                return;
+            }
+            // Tab ter-pin tidak bisa ditutup (Ctrl+W maupun klik
+            // × sama-sama lewat sini) sampai pin-nya dilepas.
+            if self.tabs[index].pinned {
                 return;
             }
             let tab = self.tabs.remove(index);
@@ -687,6 +724,7 @@ window.ipc.postMessage(JSON.stringify({{src:'tab',id:{id},cmd:'shortcut',action:
                     .map(|t| SessionTab {
                         title: t.title.clone(),
                         url: canonical_url(&t.url),
+                        pinned: t.pinned,
                     })
                     .collect(),
                 active: self
@@ -887,6 +925,7 @@ window.ipc.postMessage(JSON.stringify({{src:'tab',id:{id},cmd:'shortcut',action:
                         } else {
                             None
                         },
+                        pinned: t.pinned,
                     })
                     .collect(),
                 active: self.active,
@@ -1026,27 +1065,39 @@ window.ipc.postMessage(JSON.stringify({{src:'tab',id:{id},cmd:'shortcut',action:
             scale,
         };
 
-        let restored = app.store.session.tabs.clone();
+        let restored: Vec<SessionTab> =
+            app.store.session.tabs.iter().take(20).cloned().collect();
         if restored.is_empty() {
             app.new_tab(&window, Kind::Normal, HOME_URL, win_w, win_h, true);
         } else {
             let active_want = app.store.session.active.min(restored.len() - 1);
-            for (i, t) in restored.iter().take(20).enumerate() {
+            // Tab ter-pin kembali jadi grup di kiri (partisi
+            // stabil), tab aktif yang sama tetap aktif sesudah
+            // urutannya berubah.
+            let pinned: Vec<bool> = restored.iter().map(|t| t.pinned).collect();
+            let order = pinned_partition_order(&pinned);
+            let active_new = order
+                .iter()
+                .position(|i| *i == active_want)
+                .unwrap_or(active_want);
+            for (pos, orig) in order.iter().enumerate() {
+                let t = &restored[*orig];
                 app.new_tab(
                     &window,
                     Kind::Normal,
                     &canonical_url(&t.url),
                     win_w,
                     win_h,
-                    i == active_want,
+                    pos == active_new,
                 );
                 if let Some(tab) = app.tabs.last_mut() {
                     if !t.title.is_empty() {
                         tab.title = t.title.clone();
                     }
+                    tab.pinned = t.pinned;
                 }
             }
-            app.activate(&window, active_want, win_w, win_h);
+            app.activate(&window, active_new, win_w, win_h);
         }
         app.ram = ram_mb();
         app.sync();
@@ -1292,6 +1343,7 @@ window.ipc.postMessage(JSON.stringify({{src:'tab',id:{id},cmd:'shortcut',action:
             "newSekaliPakai" => app.new_tab(window, Kind::SekaliPakai, HOME_URL, w, h, true),
             "newPriv" => app.new_tab(window, Kind::Private, HOME_URL, w, h, true),
             "duplicate" => app.duplicate_tab(window, w, h),
+            "pin" => app.toggle_pin_active(w, h),
             "close" => {
                 let i = app.active;
                 app.close_tab(window, i, w, h);

@@ -50,6 +50,7 @@ pub struct TabSnap {
     pub kind: String,
     pub sleeping: bool,
     pub left_secs: Option<u64>,
+    pub pinned: bool,
 }
 
 #[derive(Clone)]
@@ -336,6 +337,11 @@ unsafe fn paint(hwnd: HWND, sh: &Shared) {
             fill(mem, &top, p.accent);
         }
         let mut label = tab.title.clone();
+        if tab.pinned {
+            // teks, bukan emoji pin: glyph emoji belum tentu ada
+            // di font tab, akhiran teks sama seperti Privat/tidur
+            label.push_str(" · Pin");
+        }
         if tab.sleeping {
             label.push_str(if snap.lang_en { " · asleep" } else { " · tidur" });
         }
@@ -346,10 +352,17 @@ unsafe fn paint(hwnd: HWND, sh: &Shared) {
             label.push_str(&format!(" · {}:{:02}", left / 60, left % 60));
         }
         let color = if i == snap.active { p.fg } else { p.muted };
-        let tr = RECT { left: r.left + s(scale, 10), right: r.right - s(scale, 26), ..*r };
+        // tab ter-pin tidak bisa ditutup: tidak ada tombol ×
+        let tr = RECT {
+            left: r.left + s(scale, 10),
+            right: r.right - if tab.pinned { s(scale, 10) } else { s(scale, 26) },
+            ..*r
+        };
         text(mem, &tr, &label, color, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-        let xr = RECT { left: r.right - s(scale, 26), ..*r };
-        text(mem, &xr, "×", p.muted, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
+        if !tab.pinned {
+            let xr = RECT { left: r.right - s(scale, 26), ..*r };
+            text(mem, &xr, "×", p.muted, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
+        }
     }
     if let Some(last) = tabs.last() {
         let nr = RECT {
@@ -641,7 +654,7 @@ unsafe fn on_click(hwnd: HWND, x: i32, y: i32) {
         let tabs = tab_rects(w, snap.tabs.len(), scale);
         for (i, r) in tabs.iter().enumerate() {
             if in_rect(r, x, y) {
-                if x >= r.right - s(scale, 26) {
+                if x >= r.right - s(scale, 26) && !snap.tabs[i].pinned {
                     push_action(Action::Close(i));
                 } else {
                     push_action(Action::Activate(i));
@@ -736,6 +749,7 @@ fn shortcut_for(vk: u32) -> Option<&'static str> {
         (0x54, true) => Some("reopen"),
         (0x4F, true) => Some("bookmarks"),
         (0x4B, true) => Some("duplicate"),
+        (0x50, true) => Some("pin"),
         (0x54, false) => Some("new"),
         (0x57, false) => Some("close"),
         (0x09, false) => Some("cycle"),
