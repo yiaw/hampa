@@ -203,7 +203,7 @@ mod app {
             r#"(function(){{if(window.__hampaKeys)return;window.__hampaKeys=1;
 document.addEventListener('keydown',function(e){{var k=(e.key||'').toLowerCase();var c=null;
 if(e.ctrlKey&&e.shiftKey&&k==='e')c='newSekaliPakai';else if(e.ctrlKey&&e.shiftKey&&k==='n')c='newPriv';
-else if(e.ctrlKey&&e.shiftKey&&k==='t')c='reopen';else if(e.ctrlKey&&e.shiftKey&&k==='k')c='duplicate';else if(e.ctrlKey&&e.shiftKey&&k==='o')c='bookmarks';else if(e.ctrlKey&&e.shiftKey&&k==='p')c='pin';
+else if(e.ctrlKey&&e.shiftKey&&k==='t')c='reopen';else if(e.ctrlKey&&e.shiftKey&&k==='k')c='duplicate';else if(e.ctrlKey&&e.shiftKey&&k==='o')c='bookmarks';else if(e.ctrlKey&&e.shiftKey&&k==='d')c='bookmarkAll';else if(e.ctrlKey&&e.shiftKey&&k==='p')c='pin';
 else if(e.ctrlKey&&k==='t')c='new';else if(e.ctrlKey&&k==='w')c='close';
 else if(e.ctrlKey&&k==='tab')c=e.shiftKey?'cyclePrev':'cycle';
 else if(e.ctrlKey&&k==='l')c='addr';else if(e.ctrlKey&&k==='d')c='bookmark';
@@ -897,6 +897,22 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                     .saturating_sub(1),
             };
             self.store.save_session();
+        }
+
+        /// Bookmark semua tab normal sekaligus (Ctrl+Shift+D):
+        /// tab privat, sekali pakai, dan beranda tidak ikut
+        /// (masukan Athena, jangan sampai tab privat tercatat
+        /// tanpa sadar); tab tidur tidak dibangunkan, cukup
+        /// URL+judul yang sudah disimpan shell.
+        fn bookmark_all_tabs(&mut self) {
+            let tabs: Vec<(String, String)> = self
+                .tabs
+                .iter()
+                .filter(|t| t.kind == Kind::Normal && t.url != HOME_URL)
+                .map(|t| (t.title.clone(), t.url.clone()))
+                .collect();
+            self.store.bookmark_tabs(&tabs);
+            self.panel = Panel::Bookmarks;
         }
 
         fn toggle_bookmark_active(&mut self) {
@@ -1753,6 +1769,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             "reopen" => app.reopen_closed_tab(window, w, h),
             "addr" => native::focus_addr(true),
             "bookmark" => app.toggle_bookmark_active(),
+            "bookmarkAll" => app.bookmark_all_tabs(),
             "bookmarks" => app.panel = Panel::Bookmarks,
             "history" => app.panel = Panel::History,
             "downloads" => app.panel = Panel::Downloads,

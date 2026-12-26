@@ -122,6 +122,45 @@ impl Store {
         }
     }
 
+    /// Bookmark semua tab normal sekaligus (urutan tab kiri ke
+    /// kanan, masukan Athena): URL yang sudah ada dilewati dengan
+    /// kunci dedupe yang sama seperti impor (huruf kecil, garis
+    /// miring ekor dibuang), judul kosong jadi URL, batas total
+    /// 1.000 bookmark sama seperti batas impor. Mengembalikan
+    /// (ditambah, dilewati) supaya hasilnya dilaporkan jujur.
+    /// Pemanggil menyaring tab privat/sekali pakai/beranda;
+    /// tab tidur cukup URL+judulnya, tidak dibangunkan.
+    pub fn bookmark_tabs(&mut self, tabs: &[(String, String)]) -> (usize, usize) {
+        let key = |u: &str| u.trim().to_ascii_lowercase().trim_end_matches('/').to_string();
+        let (mut added, mut skipped) = (0, 0);
+        for (title, url) in tabs {
+            if self.bookmarks.len() >= 1000
+                || !(url.starts_with("https://") || url.starts_with("http://"))
+                || self.bookmarks.iter().any(|b| key(&b.url) == key(url))
+            {
+                skipped += 1;
+                continue;
+            }
+            self.bookmarks.push(Bookmark {
+                // Judul kosong pakai host+path (masukan Hoenir),
+                // bukan URL penuh berskema.
+                title: if title.is_empty() {
+                    url.trim_start_matches("https://")
+                        .trim_start_matches("http://")
+                        .to_string()
+                } else {
+                    title.clone()
+                },
+                url: url.clone(),
+            });
+            added += 1;
+        }
+        if added > 0 && !self.dir.as_os_str().is_empty() {
+            self.save_bookmarks();
+        }
+        (added, skipped)
+    }
+
     /// Impor bookmark dari file ekspor HTML browser lain.
     /// Yang sudah ada (URL sama, beda garis miring ekor pun)
     /// dilewati. Mengembalikan jumlah yang benar-benar masuk.
@@ -270,6 +309,32 @@ mod tests {
         assert!(s.is_bookmarked("https://a.com"));
         assert!(!s.toggle_bookmark("A", "https://a.com"));
         assert!(!s.is_bookmarked("https://a.com"));
+    }
+
+    #[test]
+    fn bookmark_semua_tab_dedupe_urutan_dan_batas() {
+        let mut s = Store::default();
+        s.toggle_bookmark("Lama", "https://example.com");
+        let tabs = vec![
+            ("Satu".to_string(), "https://satu.example".to_string()),
+            ("Sama".to_string(), "https://example.com/".to_string()),
+            ("".to_string(), "https://dua.example".to_string()),
+            ("Dobel".to_string(), "https://SATU.example/".to_string()),
+            ("Aneh".to_string(), "javascript:alert(1)".to_string()),
+            ("Beranda".to_string(), "hampa://beranda".to_string()),
+        ];
+        assert_eq!(s.bookmark_tabs(&tabs), (2, 4));
+        assert_eq!(s.bookmarks.len(), 3);
+        assert_eq!(s.bookmarks[1].title, "Satu");
+        assert_eq!(s.bookmarks[2].title, "dua.example");
+        // batas total 1.000: sisanya dilewati, bukan dipotong diam-diam
+        let banyak: Vec<(String, String)> = (0..1200)
+            .map(|i| (format!("T{i}"), format!("https://t{i}.example")))
+            .collect();
+        let (added, skipped) = s.bookmark_tabs(&banyak);
+        assert_eq!(s.bookmarks.len(), 1000);
+        assert_eq!(added + skipped, 1200);
+        assert!(skipped > 0);
     }
 
     #[test]
