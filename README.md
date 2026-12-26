@@ -1,74 +1,68 @@
-<p align="center"><img src="assets/logo.svg" width="120" alt="Logo Hampa"></p>
+<p align="center"><img src="assets/logo.svg" width="96" alt="Hampa logo"></p>
 
 # Hampa
 
-Browser Windows ringan bertema luar angkasa, dibuat buat laptop RAM 8 GB:
-shell Rust kecil + WebView2 (Chromium bawaan Windows) lewat tao/wry.
-Mesin web bukan buatan sendiri dan tidak diklaim begitu.
+A lightweight Windows browser with a space theme, built for 8 GB laptops: a small Rust shell on top of WebView2, the Chromium engine that ships with Windows. The web engine is not custom built and is not claimed to be.
 
-Identitas visualnya antariksa: latar hitam kebiruan pekat, bintang statis
-sekali gambar (tanpa animasi berjalan), garis orbit tipis, aksen biru cyan.
-Mode terang tetap ada dengan aksen biru yang sama.
+![License: MIT](https://img.shields.io/badge/license-MIT-green)
+![Language: Rust](https://img.shields.io/badge/language-Rust-orange)
+![Platform: Windows](https://img.shields.io/badge/platform-Windows-blue)
 
-## Kenapa ringan
+The visual identity is deep space: a near-black blue background, static stars drawn once (no running animation), thin orbit lines, and a cyan accent. A light mode with the same blue accent is included.
 
-- Tab tidur: tab latar yang idle renderer-nya dimatikan, URL dan judulnya
-  disimpan, RAM-nya bebas. Klik tab-nya buat membangunkan.
-- Batas memori: kalau RAM proses melewati batas yang diatur, tab bukan
-  aktif ditidurkan otomatis.
-- Meter RAM di toolbar menunjukkan RAM privat Hampa + WebView2-nya saja
-  (PrivateUsage proses sendiri dan turunannya, bukan semua proses
-  msedgewebview2 di sistem). Klik meter-nya buat menidurkan tab lain.
-- Profil data terpisah per jenis tab, dan aplikasi bisa jalan di desktop
-  2-3 tanpa mengganggu desktop utama.
+## Features
 
-## Fitur
+- Sleeping tabs: idle background tabs have their renderer shut down while the URL and title are kept, freeing their RAM. Click a tab to wake it.
+- Memory cap: when process memory passes the configured limit, inactive tabs are put to sleep automatically.
+- RAM meter in the toolbar showing the private memory of Hampa and its own WebView2 processes only, not every WebView2 process on the system. Click the meter to sleep the other tabs.
+- Separate data profiles per tab type, so the app can run on a secondary Windows desktop without disturbing the main one.
+- Tab bar and toolbar: add, close, and switch tabs, page titles, and local JSON session restore with background tabs asleep from the start.
+- Work dashboard home page: clock, RAM usage and its cap, open and sleeping tab counts, search, and site shortcuts drawn as small orbiting planets. Internal address: `hampa://beranda`.
+- Disposable tabs (Ctrl+Shift+E): no history, a separate data folder deleted when the tab closes, and an auto-close timer of 5 to 60 minutes with a countdown on the tab.
+- Private WebView2 incognito tabs (Ctrl+Shift+N) with no history.
+- Shortcuts: Ctrl+T/W/Shift+T, Ctrl+Tab, Ctrl+L, Ctrl+D, Ctrl+Shift+O, Ctrl+H, Ctrl+J, Ctrl+F, Ctrl+P, F11.
+- Bookmarks, history, find in page, zoom, and print.
+- Dark and light themes, three-dot menu, Indonesian and English UI.
+- Ad and tracker blocking for main-frame navigation to listed domains.
+- Encrypted DNS choices (System, Google, Cloudflare, Quad9, AdGuard, OpenDNS, CleanBrowsing, or custom), applied as WebView2 browser arguments.
+- Downloads to the Downloads folder with a pill indicator and a download list.
+- Local data only, in `%APPDATA%\Hampa` (settings, bookmarks, history, session JSON) and `%LOCALAPPDATA%\Hampa` (WebView2 data). No telemetry, no account.
 
-- Tab bar + toolbar, tab tambah/tutup/pindah, judul dari halaman,
-  session restore JSON lokal (tab latar tidur sejak lahir).
-- Beranda dashboard kerja: jam, RAM + batasnya, jumlah tab terbuka dan
-  tab tidur, pencarian, shortcut situs berbentuk planet kecil berorbit.
-  Alamat internalnya `hampa://beranda`.
-- Tab Sekali Pakai (Ctrl+Shift+E): tanpa riwayat, folder data terpisah
-  yang dihapus saat tab ditutup, timer auto-tutup 5-60 menit dengan
-  hitung mundur di tab.
-- Tab privat incognito WebView2 (Ctrl+Shift+N), tanpa riwayat.
-- Shortcut: Ctrl+T/W/Shift+T, Ctrl+Tab, Ctrl+L, Ctrl+D, Ctrl+Shift+O,
-  Ctrl+H, Ctrl+J, Ctrl+F, Ctrl+P, F11.
-- Bookmark, riwayat, find in page, zoom, print.
-- Gelap/terang, menu titik tiga, bahasa UI Indonesia/Inggris.
-- Ad/tracker blocking: navigasi main-frame ke domain daftar diblokir.
-  Batas jujur: wry tidak mengekspos WebResourceRequested, jadi request
-  subresource (script/gambar iklan di dalam halaman) belum terblokir;
-  daftar domain + titik integrasi ada di `src/logic.rs`.
-- DNS terenkripsi pilihan Sistem/Google/Cloudflare/Quad9/AdGuard/OpenDNS/
-  CleanBrowsing/custom, diterapkan sebagai argumen browser WebView2
-  (flag Chromium DoH, best-effort, berlaku untuk webview baru; ganti DNS
-  sebaiknya restart aplikasi).
-- Download ke folder Downloads dengan pill + daftar unduhan.
-  Batas jujur: wry hanya menyediakan event mulai/selesai, jadi progres %,
-  kecepatan, pause/resume belum ada.
-- Data lokal saja di `%APPDATA%\Hampa`
-  (settings/bookmark/riwayat/sesi JSON) dan `%LOCALAPPDATA%\Hampa`
-  (data WebView2). Tanpa telemetri/akun.
+![Hampa home page](assets/tangkapan-beranda.png)
 
-## Tangkapan layar
+## Installation
 
-![Beranda Hampa](assets/tangkapan-beranda.png)
+Requirements: Windows 10 or 11 with the WebView2 Runtime (included with Windows 11). Hampa is currently a portable executable prototype, with no installer yet.
 
-## Build
+## Usage
+
+Build and run from source:
 
 ```sh
 cargo test
-cargo xwin build --release --target x86_64-pc-windows-msvc --xwin-arch x86_64
-# hasil: target/x86_64-pc-windows-msvc/release/hampa.exe
+cargo build --release
+# result: target/release/hampa.exe
 ```
 
-Di Windows native cukup `cargo build --release`. Syarat jalan: Windows 10/11
-dengan WebView2 Runtime (bawaan Windows 11).
+Cross-compile from Linux:
 
-## Belum beres
+```sh
+cargo xwin build --release --target x86_64-pc-windows-msvc --xwin-arch x86_64
+# result: target/x86_64-pc-windows-msvc/release/hampa.exe
+```
 
-- Blocking subresource, progres/pause unduhan (batas API wry, di atas).
-- Installer tanpa admin + code signing menyusul; prototipe portable exe.
-- Spanyol/Mandarin menyusul.
+## How it works
+
+The shell is written in Rust with tao and wry on top of WebView2. Tab state, settings, bookmarks, and history are stored as local JSON. Sleeping a tab destroys its webview and keeps only the URL and title, which is where the memory saving comes from.
+
+## Limitations
+
+- Subresource blocking is not available yet: wry does not expose WebResourceRequested, so scripts and images inside a page are not blocked. The domain list and integration point live in `src/logic.rs`.
+- Downloads have no progress percentage, speed, or pause and resume, because wry only exposes start and finish events.
+- DNS settings are best-effort Chromium DoH flags and apply to new webviews. Restart the app after changing DNS.
+- No installer and no code signing yet.
+- Spanish and Mandarin UI translations are planned, not included.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
