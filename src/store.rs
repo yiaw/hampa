@@ -1,5 +1,5 @@
 //! Penyimpanan JSON lokal: settings, bookmark, riwayat, sesi.
-use crate::logic::Settings;
+use crate::logic::{parse_bookmark_import, Settings};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -119,6 +119,25 @@ impl Store {
         }
     }
 
+    /// Impor bookmark dari file ekspor HTML browser lain.
+    /// Yang sudah ada (URL sama, beda garis miring ekor pun)
+    /// dilewati. Mengembalikan jumlah yang benar-benar masuk.
+    pub fn import_bookmarks(&mut self, html: &str) -> usize {
+        let key = |u: &str| u.trim().to_ascii_lowercase().trim_end_matches('/').to_string();
+        let mut added = 0;
+        for (title, url) in parse_bookmark_import(html) {
+            if self.bookmarks.iter().any(|b| key(&b.url) == key(&url)) {
+                continue;
+            }
+            self.bookmarks.push(Bookmark { title, url });
+            added += 1;
+        }
+        if added > 0 {
+            self.save_bookmarks();
+        }
+        added
+    }
+
     pub fn is_bookmarked(&self, url: &str) -> bool {
         self.bookmarks.iter().any(|b| b.url == url)
     }
@@ -155,6 +174,20 @@ mod tests {
         std::fs::write(dir.join("settings.json"), "{rusak").unwrap();
         let s = Store::load(dir.clone());
         assert_eq!(s.settings.lang, "id");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn impor_bookmark_tidak_menduplikat_yang_lama() {
+        let dir = std::env::temp_dir().join(format!("hampa-impor-{}", std::process::id()));
+        let mut s = Store { dir: dir.clone(), ..Default::default() };
+        s.toggle_bookmark("Lama", "https://example.com");
+        let added = s.import_bookmarks(
+            r#"<A HREF="https://example.com/">Sama</A><A HREF="https://baru.example">Baru</A>"#,
+        );
+        assert_eq!(added, 1);
+        assert_eq!(s.bookmarks.len(), 2);
+        assert_eq!(s.bookmarks[1].title, "Baru");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

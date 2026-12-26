@@ -63,8 +63,8 @@ select,input[type=number],input[type=text]{background:var(--field);color:var(--f
 const send=o=>window.ipc.postMessage(JSON.stringify(Object.assign({src:'chrome'},o)));
 let S=null, panelKind=null;
 const $=id=>document.getElementById(id);
-const L={id:{newtab:'Tab baru',sekaliPakai:'Sekali pakai',priv:'Privat',sleep:'tidur',bookmarks:'Bookmark',history:'Riwayat',downloads:'Unduhan',settings:'Pengaturan',print:'Cetak',find:'Cari di halaman',zoom:'Zoom',sleepOthers:'Tidurkan tab lain',newSekaliPakai:'Tab Sekali Pakai baru',newPriv:'Jendela privat baru',empty:'Kosong',dark:'Mode gelap',lang:'Bahasa',mem:'Batas memori (MB)',sekaliPakaiMin:'Timer Tab Sekali Pakai (menit)',dns:'DNS terenkripsi',adblock:'Blokir iklan/tracker',idle:'Tidurkan tab idle (menit)'},
-en:{newtab:'New tab',sekaliPakai:'Single use',priv:'Private',sleep:'asleep',bookmarks:'Bookmarks',history:'History',downloads:'Downloads',settings:'Settings',print:'Print',find:'Find in page',zoom:'Zoom',sleepOthers:'Sleep other tabs',newSekaliPakai:'New single-use tab',newPriv:'New private window',empty:'Empty',dark:'Dark mode',lang:'Language',mem:'Memory limit (MB)',sekaliPakaiMin:'Single-use tab timer (minutes)',dns:'Encrypted DNS',adblock:'Block ads/trackers',idle:'Sleep idle tabs (minutes)'}};
+const L={id:{newtab:'Tab baru',sekaliPakai:'Sekali pakai',priv:'Privat',sleep:'tidur',bookmarks:'Bookmark',history:'Riwayat',downloads:'Unduhan',settings:'Pengaturan',print:'Cetak',find:'Cari di halaman',zoom:'Zoom',sleepOthers:'Tidurkan tab lain',newSekaliPakai:'Tab Sekali Pakai baru',newPriv:'Jendela privat baru',empty:'Kosong',dark:'Mode gelap',lang:'Bahasa',mem:'Batas memori (MB)',sekaliPakaiMin:'Timer Tab Sekali Pakai (menit)',dns:'DNS terenkripsi',adblock:'Blokir iklan/tracker',idle:'Tidurkan tab idle (menit)',importBm:'Impor bookmark dari file HTML Chrome/Firefox'},
+en:{newtab:'New tab',sekaliPakai:'Single use',priv:'Private',sleep:'asleep',bookmarks:'Bookmarks',history:'History',downloads:'Downloads',settings:'Settings',print:'Print',find:'Find in page',zoom:'Zoom',sleepOthers:'Sleep other tabs',newSekaliPakai:'New single-use tab',newPriv:'New private window',empty:'Empty',dark:'Dark mode',lang:'Language',mem:'Memory limit (MB)',sekaliPakaiMin:'Single-use tab timer (minutes)',dns:'Encrypted DNS',adblock:'Block ads/trackers',idle:'Sleep idle tabs (minutes)',importBm:'Import bookmarks from a Chrome/Firefox HTML file'}};
 const t=k=>(L[S?.settings.lang]||L.id)[k]||k;
 function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
 function fmtLeft(sec){if(sec==null)return'';const m=Math.floor(sec/60),s=sec%60;return m+':'+String(s).padStart(2,'0')}
@@ -107,8 +107,9 @@ function renderPanel(kind){const p=$('panel');if(!S)return;
   <button class="menuitem" data-a="settings">${t('settings')}</button>`;
   p.querySelectorAll('[data-a]').forEach(b=>b.onclick=()=>menuAction(b.dataset.a));}
  else if(kind==='bookmarks'||kind==='history'){const items=kind==='bookmarks'?S.bookmarks:[...S.history].reverse();
-  p.innerHTML=`<h3>${t(kind)}</h3><div class="list">`+(items.length?items.map(x=>`<a data-u="${esc(x.url)}">${esc(x.title)}<span class="u">${esc(x.url)}</span></a>`).join(''):`<div class="row">${t('empty')}</div>`)+'</div>';
-  p.querySelectorAll('[data-u]').forEach(a=>a.onclick=()=>{send({cmd:'navigate',url:a.dataset.u});closePanel()});}
+  p.innerHTML=`<h3>${t(kind)}</h3>`+(kind==='bookmarks'?`<div class="row"><label>${t('importBm')}</label><input type="file" id="bmfile" accept=".html,.htm,text/html"></div>`:'')+`<div class="list">`+(items.length?items.map(x=>`<a data-u="${esc(x.url)}">${esc(x.title)}<span class="u">${esc(x.url)}</span></a>`).join(''):`<div class="row">${t('empty')}</div>`)+'</div>';
+  p.querySelectorAll('[data-u]').forEach(a=>a.onclick=()=>{send({cmd:'navigate',url:a.dataset.u});closePanel()});
+  const bf=$('bmfile');if(bf)bf.onchange=()=>{const f=bf.files[0];if(!f||f.size>4000000)return;f.text().then(html=>send({cmd:'importBookmarks',html}))};}
  else if(kind==='downloads'){p.innerHTML=`<h3>${t('downloads')}</h3><div class="list">`+
   (S.downloads.length?[...S.downloads].reverse().map(d=>`<div class="row"><label>${esc(d.name)}<div class="sub">${esc(d.state)} · ${esc(d.path)}</div></label></div>`).join(''):`<div class="row">${t('empty')}</div>`)+'</div>';}
  else if(kind==='settings'){const st=S.settings;p.innerHTML=`<h3>${t('settings')}</h3>

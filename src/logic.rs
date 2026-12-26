@@ -282,6 +282,140 @@ pub fn ram_ratio(ram_mb: u64, ram_limit_mb: u64) -> f64 {
     (ram_mb as f64 / ram_limit_mb as f64).clamp(0.0, 1.0)
 }
 
+
+/// Batas bookmark yang diterima dari satu file impor.
+pub const MAX_BOOKMARK_IMPORT: usize = 1000;
+
+fn decode_entities(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(i) = rest.find('&') {
+        out.push_str(&rest[..i]);
+        let tail = &rest[i..];
+        let Some(end) = tail.find(';').filter(|e| *e <= 10) else {
+            out.push('&');
+            rest = &tail[1..];
+            continue;
+        };
+        let ent = &tail[1..end];
+        let decoded = match ent {
+            "amp" => Some('&'),
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "quot" => Some('"'),
+            "apos" => Some('\''),
+            _ => ent
+                .strip_prefix('#')
+                .and_then(|n| {
+                    if let Some(hex) = n.strip_prefix(['x', 'X']) {
+                        u32::from_str_radix(hex, 16).ok()
+                    } else {
+                        n.parse::<u32>().ok()
+                    }
+                })
+                .and_then(char::from_u32),
+        };
+        match decoded {
+            Some(c) => {
+                out.push(c);
+                rest = &tail[end + 1..];
+            }
+            None => {
+                out.push('&');
+                rest = &tail[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn strip_tags(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut in_tag = false;
+    for c in s.chars() {
+        match c {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(c),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Kunci dedupe URL impor: skema+host huruf kecil, garis miring
+/// ekor di path akar dibuang, jadi example.com dan example.com/
+/// dianggap satu bookmark.
+fn import_key(url: &str) -> String {
+    let u = url.trim();
+    let lower = u.to_ascii_lowercase();
+    let trimmed = lower.trim_end_matches('/');
+    trimmed.to_string()
+}
+
+/// Parse file ekspor bookmark Netscape (Chrome/Firefox/Edge):
+/// ambil pasangan (judul, url) dari tag <A HREF=...>. Folder
+/// diratakan karena bookmark Hampa cuma judul+url. Hanya
+/// http/https yang diterima; javascript:, data:, file: dan
+/// skema lain dibuang. Duplikat dibuang, hasil dibatasi
+/// MAX_BOOKMARK_IMPORT. Tanpa crate tambahan biar exe tetap kecil.
+pub fn parse_bookmark_import(html: &str) -> Vec<(String, String)> {
+    let lower = html.to_ascii_lowercase();
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    let mut pos = 0;
+    while out.len() < MAX_BOOKMARK_IMPORT {
+        let Some(rel) = lower[pos..].find("<a ") else { break };
+        let tag_start = pos + rel;
+        let Some(rel_end) = lower[tag_start..].find('>') else { break };
+        let tag_end = tag_start + rel_end;
+        let tag = &html[tag_start..tag_end];
+        let tag_lower = &lower[tag_start..tag_end];
+        pos = tag_end + 1;
+        let Some(href_rel) = tag_lower.find("href") else { continue };
+        let after = &tag[href_rel + 4..];
+        let after = after.trim_start();
+        let Some(after) = after.strip_prefix('=') else { continue };
+        let after = after.trim_start();
+        let url_raw = if let Some(q) = after.chars().next().filter(|c| *c == '"' || *c == '\'') {
+            let inner = &after[1..];
+            match inner.find(q) {
+                Some(e) => &inner[..e],
+                None => continue,
+            }
+        } else {
+            after.split_whitespace().next().unwrap_or("")
+        };
+        let url = decode_entities(url_raw.trim());
+        let url_lower = url.to_ascii_lowercase();
+        if !(url_lower.starts_with("http://") || url_lower.starts_with("https://")) {
+            continue;
+        }
+        let key = import_key(&url);
+        if seen.contains(&key) {
+            continue;
+        }
+        // Judul: teks sampai </a>, tag di dalamnya dibuang.
+        let title = match lower[pos..].find("</a>") {
+            Some(rel_close) => {
+                let raw = &html[pos..pos + rel_close];
+                let clean = decode_entities(&strip_tags(raw));
+                clean.split_whitespace().collect::<Vec<_>>().join(" ")
+            }
+            None => String::new(),
+        };
+        let title: String = if title.is_empty() {
+            host_of(&url).unwrap_or_else(|| url.clone())
+        } else {
+            title.chars().take(200).collect()
+        };
+        seen.push(key);
+        out.push((title, url));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -378,5 +512,36 @@ mod tests {
         assert!((ram_ratio(768, 1536) - 0.5).abs() < 0.001);
         assert_eq!(ram_ratio(99999, 1536), 1.0);
         assert_eq!(ram_ratio(100, 0), 0.0);
+    }
+
+    #[test]
+    fn impor_bookmark_chrome_firefox() {
+        let html = r#"<!DOCTYPE NETSCAPE-Bookmark-file-1>
+        <DL><p><DT><H3>Folder</H3><DL><p>
+        <DT><A HREF="https://example.com/" ADD_DATE="1700000000">Contoh &amp; Kawan</A>
+        <DT><A href='https://rust-lang.org'>Rust</A>
+        <DT><A HREF="javascript:alert(1)">Jahat</A>
+        <DT><A HREF="data:text/html,halo">Data</A>
+        <DT><A HREF="file:///etc/passwd">File</A>
+        <DT><A HREF="https://example.com">Duplikat slash</A>
+        <DT><A HREF=https://tanpa-kutip.example>Tanpa Kutip</A>
+        <DT><A HREF="https://kosong.example"></A>
+        </DL></DL>"#;
+        let got = parse_bookmark_import(html);
+        assert_eq!(got.len(), 4);
+        assert_eq!(got[0], ("Contoh & Kawan".into(), "https://example.com/".into()));
+        assert_eq!(got[1].0, "Rust");
+        assert_eq!(got[2].0, "Tanpa Kutip");
+        assert_eq!(got[3].0, "kosong.example");
+    }
+
+    #[test]
+    fn impor_bookmark_dibatasi() {
+        let mut html = String::new();
+        for i in 0..1005 {
+            html.push_str(&format!(r#"<A HREF="https://example.com/{i}">t{i}</A>"#));
+        }
+        assert_eq!(parse_bookmark_import(&html).len(), MAX_BOOKMARK_IMPORT);
+        assert!(parse_bookmark_import("bukan html").is_empty());
     }
 }

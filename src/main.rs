@@ -927,6 +927,15 @@ window.ipc.postMessage(JSON.stringify({{src:'tab',id:{id},cmd:'shortcut',action:
                     }
                 }
             }
+            "importBookmarks" => {
+                if let Some(html) = v.get("html").and_then(|x| x.as_str()) {
+                    // File ekspor raksasa ditolak sebagian: parser
+                    // sendiri sudah membatasi jumlah bookmark.
+                    if html.len() <= 4_000_000 {
+                        app.store.import_bookmarks(html);
+                    }
+                }
+            }
             "sleepOthers" => app.sleep_others(),
             "find" => {
                 let q = v.get("q").and_then(|x| x.as_str()).unwrap_or("");
