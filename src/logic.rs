@@ -74,18 +74,152 @@ pub fn normalize_input_with(input: &str, engine: &str) -> String {
     if s.starts_with("http://") || s.starts_with("https://") || s.starts_with("about:") {
         return s.to_string();
     }
-    let looks_like_host = !s.contains(char::is_whitespace)
-        && (s.contains('.') || s.starts_with("localhost"))
-        && !s.starts_with('.');
-    if looks_like_host {
-        let scheme = if s.starts_with("localhost") || s.starts_with("127.") {
-            "http"
-        } else {
-            "https"
-        };
+    // Skema lain yang diketik (javascript:, data:, file:, view-source:,
+    // dan sejenisnya) tidak diteruskan ke WebView: jadi pencarian.
+    // Pengecualian bentuk host:port di bawah, titik dua di situ bukan skema.
+    if let Some(scheme) = typed_scheme(s) {
+        let _ = scheme;
+        return search_url(engine, s);
+    }
+    if let Some(scheme) = host_scheme(s) {
         return format!("{scheme}://{s}");
     }
     search_url(engine, s)
+}
+
+/// Skema eksplisit di awal input, mis. "javascript:..." -> Some.
+/// Bentuk host:port ("localhost:8080", "myserver:8080/x",
+/// "example.com:8443") bukan skema: sesudah titik dua angka port.
+fn typed_scheme(s: &str) -> Option<&str> {
+    let (scheme, rest) = s.split_once(':')?;
+    if scheme.is_empty()
+        || !scheme.chars().next().unwrap().is_ascii_alphabetic()
+        || !scheme
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    {
+        return None;
+    }
+    // host:port atau host:port/path: angka port valid sesudah titik dua
+    let port_part = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if !port_part.is_empty()
+        && port_part.chars().all(|c| c.is_ascii_digit())
+        && port_part.parse::<u32>().map(|p| (1..=65535).contains(&p)).unwrap_or(false)
+        && !scheme.contains('.')
+    {
+        return None;
+    }
+    if port_part.chars().all(|c| c.is_ascii_digit()) && !port_part.is_empty() && scheme.contains('.') {
+        // example.com:8080 juga host:port, bukan skema "example.com"
+        if port_part.parse::<u32>().map(|p| (1..=65535).contains(&p)).unwrap_or(false) {
+            return None;
+        }
+    }
+    Some(scheme)
+}
+
+/// Ekstensi file umum yang bukan TLD: "file.txt" itu nama file yang
+/// dicari orang, bukan host. Ekstensi yang juga TLD asli (zip, mov)
+/// sengaja tidak masuk daftar, domainnya tetap bisa dibuka.
+const FILE_EXTENSIONS: &[&str] = &[
+    "txt", "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "csv", "json",
+    "xml", "html", "htm", "md", "log", "bak", "tmp", "exe", "msi", "dmg",
+    "iso", "jpg", "jpeg", "png", "gif", "webp", "svg", "mp3", "mp4", "wav",
+    "avi", "mkv", "tar", "gz", "bz2", "xz", "7z", "rar", "rs", "py", "js",
+    "ts", "css", "apk", "deb", "rpm",
+];
+
+/// Kalau input berbentuk host yang layak dibuka, kembalikan skemanya:
+/// http buat localhost, IP lokal/privat, dan host intranet satu label
+/// berport; https buat domain publik dan IP publik. Selain itu None,
+/// input jadi pencarian (nama file, angka desimal, kata tunggal).
+fn host_scheme(s: &str) -> Option<&'static str> {
+    if s.contains(char::is_whitespace) {
+        return None;
+    }
+    let authority = s.split(['/', '?', '#']).next().unwrap_or("");
+    // userinfo tidak mengubah host-nya: user@example.com tetap host
+    let hostport = authority.rsplit('@').next().unwrap_or("");
+    if hostport.is_empty() {
+        return None;
+    }
+    // IPv6 berkurung, boleh berport: [::1], [::1]:8080
+    if let Some(rest) = hostport.strip_prefix('[') {
+        let (inside, after) = rest.split_once(']')?;
+        if !inside.contains(':')
+            || !inside.chars().all(|c| c.is_ascii_hexdigit() || matches!(c, ':' | '.'))
+        {
+            return None;
+        }
+        if after.is_empty() {
+            return Some("http");
+        }
+        let port = after.strip_prefix(':')?;
+        return valid_port(port).then_some("http");
+    }
+    let (host, port) = match hostport.rsplit_once(':') {
+        Some((h, p)) if !h.contains(':') => (h, Some(p)),
+        _ => (hostport, None),
+    };
+    if let Some(p) = port {
+        if !valid_port(p) {
+            return None;
+        }
+    }
+    let host = host.strip_suffix('.').unwrap_or(host); // trailing dot sah
+    if host.is_empty() || host.starts_with('.') || host.contains("..") {
+        return None;
+    }
+    if host.eq_ignore_ascii_case("localhost") {
+        return Some("http");
+    }
+    let labels: Vec<&str> = host.split('.').collect();
+    let label_ok = |l: &str| {
+        !l.is_empty()
+            && l.len() <= 63
+            && !l.starts_with('-')
+            && !l.ends_with('-')
+            && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+    };
+    if !labels.iter().all(|l| label_ok(l)) {
+        return None;
+    }
+    // IPv4: empat label angka 0-255. Angka bertitik lain (1.5, 1.2.3,
+    // 999.1.1.1) bukan host, jadi pencarian.
+    if labels.iter().all(|l| l.chars().all(|c| c.is_ascii_digit())) {
+        if labels.len() != 4 {
+            return None;
+        }
+        let octets: Vec<u32> = labels.iter().map(|l| l.parse().unwrap_or(999)).collect();
+        if octets.iter().any(|o| *o > 255) {
+            return None;
+        }
+        let private = octets[0] == 127
+            || octets[0] == 10
+            || (octets[0] == 172 && (16..=31).contains(&octets[1]))
+            || (octets[0] == 192 && octets[1] == 168)
+            || (octets[0] == 169 && octets[1] == 254);
+        return Some(if private { "http" } else { "https" });
+    }
+    if labels.len() == 1 {
+        // Satu label cuma host kalau berport (intranet); kata tunggal
+        // tanpa port itu pencarian.
+        return port.map(|_| "http");
+    }
+    let tld = labels[labels.len() - 1].to_ascii_lowercase();
+    if tld.len() < 2
+        || !tld.chars().all(|c| c.is_ascii_alphabetic())
+        || FILE_EXTENSIONS.contains(&tld.as_str())
+    {
+        return None;
+    }
+    Some("https")
+}
+
+fn valid_port(p: &str) -> bool {
+    !p.is_empty()
+        && p.chars().all(|c| c.is_ascii_digit())
+        && p.parse::<u32>().map(|n| (1..=65535).contains(&n)).unwrap_or(false)
 }
 
 /// Alamat yang boleh ditampilkan di address bar. Data URL internal
@@ -780,6 +914,40 @@ mod tests {
         assert_eq!(normalize_input("hampa://home"), HOME_URL);
         assert_eq!(normalize_input("hampa://beranda"), HOME_URL);
         assert_eq!(HOME_URL, "hampa://beranda");
+    }
+
+    #[test]
+    fn klasifikasi_address_bar_host_atau_cari() {
+        let cari = |q: &str| search_url("duckduckgo", q);
+        // nama file dan angka bertitik jadi pencarian, bukan host
+        for q in ["file.txt", "arsip.tar.gz", "laporan.pdf", "1.5", "1.2.3",
+                  "999.1.1.1", "kata", "example.c", "-example.com",
+                  "example-.com", "example..com", ".example.com",
+                  "example.com:99999", "example.com:abc"] {
+            assert_eq!(normalize_input(q), cari(q), "{q}");
+        }
+        // skema berbahaya/asing tidak diteruskan ke WebView
+        for q in ["javascript:alert(document.domain)", "data:text/html,halo",
+                  "file:///C:/rahasia.txt", "view-source:https://example.com"] {
+            assert_eq!(normalize_input(q), cari(q), "{q}");
+        }
+        // host beneran tetap dibuka, skema sesuai jenisnya
+        assert_eq!(normalize_input("example.com/path?x=1"), "https://example.com/path?x=1");
+        assert_eq!(normalize_input("example.com."), "https://example.com.");
+        assert_eq!(normalize_input("sub.example.co.id"), "https://sub.example.co.id");
+        assert_eq!(normalize_input("example.com:8443/x"), "https://example.com:8443/x");
+        assert_eq!(normalize_input("user@example.com"), "https://user@example.com");
+        assert_eq!(normalize_input("localhost"), "http://localhost");
+        assert_eq!(normalize_input("myserver:8080/panel"), "http://myserver:8080/panel");
+        assert_eq!(normalize_input("127.0.0.1:3000"), "http://127.0.0.1:3000");
+        assert_eq!(normalize_input("192.168.1.1"), "http://192.168.1.1");
+        assert_eq!(normalize_input("8.8.8.8"), "https://8.8.8.8");
+        assert_eq!(normalize_input("[::1]:8080/x"), "http://[::1]:8080/x");
+        // tab privat ikut mesin pencari profil yang sama
+        assert_eq!(
+            normalize_input_with("file.txt", "brave"),
+            "https://search.brave.com/search?q=file.txt"
+        );
     }
 
     #[test]
