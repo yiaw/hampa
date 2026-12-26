@@ -418,6 +418,25 @@ pub fn pinned_partition_order(pinned: &[bool]) -> Vec<usize> {
     order
 }
 
+/// Batas tumpukan tab tertutup yang bisa dipulihkan
+/// (Ctrl+Shift+T). Tumpukan hidup di memori sesi saja, tidak
+/// pernah ditulis ke disk: tab privat dan sekali pakai tidak
+/// masuk, dan restart mengosongkannya.
+pub const MAX_CLOSED_TABS: usize = 25;
+
+/// Tab yang boleh masuk tumpukan pulih: hanya tab normal bukan
+/// beranda. Privat/sekali pakai ditolak supaya URL-nya tidak
+/// tertinggal di mana pun sesudah ditutup.
+pub fn can_reopen_tab(kind: &str, url: &str) -> bool {
+    kind == "normal" && url != HOME_URL
+}
+
+/// Posisi sisip tab pulih: posisi asalnya, dijepit ke daftar
+/// sekarang dan tidak pernah masuk grup pin di kiri.
+pub fn reopen_insert_index(original: usize, tab_count: usize, pinned: &[bool]) -> usize {
+    original.min(tab_count).max(pinned_count(pinned).min(tab_count))
+}
+
 pub fn ram_ratio(ram_mb: u64, ram_limit_mb: u64) -> f64 {
     if ram_limit_mb == 0 {
         return 0.0;
@@ -793,6 +812,20 @@ mod tests {
         assert!(!can_pin_tab("normal", HOME_URL));
         assert!(!can_pin_tab("private", "https://example.com"));
         assert!(!can_pin_tab("sekali-pakai", "https://example.com"));
+    }
+
+    #[test]
+    fn reopen_hanya_normal_dan_posisi_asal() {
+        assert!(can_reopen_tab("normal", "https://a.com"));
+        assert!(!can_reopen_tab("private", "https://a.com"));
+        assert!(!can_reopen_tab("sekali-pakai", "https://a.com"));
+        assert!(!can_reopen_tab("normal", HOME_URL));
+        let pinned = [true, true, false, false];
+        assert_eq!(reopen_insert_index(3, 4, &pinned), 3);
+        assert_eq!(reopen_insert_index(0, 4, &pinned), 2);
+        assert_eq!(reopen_insert_index(9, 4, &pinned), 4);
+        assert_eq!(reopen_insert_index(0, 0, &[]), 0);
+        assert_eq!(MAX_CLOSED_TABS, 25);
     }
 
     #[test]

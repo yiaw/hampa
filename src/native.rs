@@ -588,6 +588,7 @@ unsafe fn show_menu(hwnd: HWND, x: i32, y: i32, lang_en: bool) {
         &[
             ("New single-use tab\tCtrl+Shift+E", "newSekaliPakai", 1),
             ("New private tab\tCtrl+Shift+N", "newPriv", 2),
+            ("Reopen closed tab\tCtrl+Shift+T", "reopen", 14),
             ("Bookmarks\tCtrl+Shift+O", "bookmarks", 3),
             ("History\tCtrl+H", "history", 4),
             ("Downloads\tCtrl+J", "downloads", 5),
@@ -604,6 +605,7 @@ unsafe fn show_menu(hwnd: HWND, x: i32, y: i32, lang_en: bool) {
         &[
             ("Tab Sekali Pakai baru\tCtrl+Shift+E", "newSekaliPakai", 1),
             ("Tab privat baru\tCtrl+Shift+N", "newPriv", 2),
+            ("Pulihkan tab tertutup\tCtrl+Shift+T", "reopen", 14),
             ("Bookmark\tCtrl+Shift+O", "bookmarks", 3),
             ("Riwayat\tCtrl+H", "history", 4),
             ("Unduhan\tCtrl+J", "downloads", 5),

@@ -65,6 +65,15 @@ mod app {
         pinned: bool,
     }
 
+    /// Tab normal yang baru ditutup, buat Ctrl+Shift+T.
+    /// Hidup di memori sesi saja, tidak ke disk.
+    struct ClosedTab {
+        title: String,
+        url: String,
+        zoom: f64,
+        index: usize,
+    }
+
     #[derive(Clone)]
     struct Download {
         name: String,
@@ -276,7 +285,7 @@ window.ipc.postMessage(JSON.stringify({{src:'tab',id:{id},cmd:'shortcut',action:
         confirm_clear_site_data: bool,
         ram: u64,
         downloads: Vec<Download>,
-        closed: Vec<(String, String)>,
+        closed: Vec<ClosedTab>,
         proxy: EventLoopProxy<UserEvent>,
         shared_ctx: Option<WebContext>,
         hwnd: isize,
@@ -620,6 +629,40 @@ window.ipc.postMessage(JSON.stringify({{src:'tab',id:{id},cmd:'shortcut',action:
             self.save_session();
         }
 
+        /// Pulihkan tab tertutup terakhir (Ctrl+Shift+T) di
+        /// posisi asalnya dengan judul dan zoom yang sama.
+        /// Muat ulangnya tidak dicatat sebagai kunjungan baru.
+        fn reopen_closed_tab(&mut self, window: &tao::window::Window, w: f64, h: f64) {
+            let Some(closed) = self.closed.pop() else { return };
+            let pinned: Vec<bool> = self.tabs.iter().map(|t| t.pinned).collect();
+            let at = reopen_insert_index(closed.index, self.tabs.len(), &pinned);
+            let id = self.next_id;
+            self.next_id += 1;
+            let (view, ctx, data_dir) =
+                self.make_view(window, id, Kind::Normal, &closed.url, w, h);
+            if let Some(view) = &view {
+                let _ = view.zoom(closed.zoom);
+            }
+            self.tabs.insert(at, Tab {
+                id,
+                kind: Kind::Normal,
+                title: closed.title,
+                url: closed.url,
+                view,
+                ctx,
+                data_dir,
+                created: now_unix(),
+                last_active: Instant::now(),
+                zoom: closed.zoom,
+                skip_history_once: true,
+                pinned: false,
+            });
+            self.active = at;
+            self.panel = Panel::None;
+            self.layout(w, h);
+            self.save_session();
+        }
+
         fn close_tab(&mut self, window: &tao::window::Window, index: usize, w: f64, h: f64) {
             if index >= self.tabs.len() {
                 return;
@@ -630,8 +673,17 @@ window.ipc.postMessage(JSON.stringify({{src:'tab',id:{id},cmd:'shortcut',action:
                 return;
             }
             let tab = self.tabs.remove(index);
-            if tab.kind == Kind::Normal && tab.url != HOME_URL {
-                self.closed.push((tab.title.clone(), tab.url.clone()));
+            if can_reopen_tab(tab.kind.as_str(), &tab.url) {
+                self.closed.push(ClosedTab {
+                    title: tab.title.clone(),
+                    url: tab.url.clone(),
+                    zoom: tab.zoom,
+                    index,
+                });
+                // Tumpukan dibatasi: yang tertua terbuang.
+                if self.closed.len() > MAX_CLOSED_TABS {
+                    self.closed.remove(0);
+                }
             }
             let sekali_pakai_dir = if tab.kind == Kind::SekaliPakai {
                 tab.data_dir.clone()
@@ -1356,11 +1408,7 @@ window.ipc.postMessage(JSON.stringify({{src:'tab',id:{id},cmd:'shortcut',action:
                     app.activate(window, next, w, h);
                 }
             }
-            "reopen" => {
-                if let Some((_title, url)) = app.closed.pop() {
-                    app.new_tab(window, Kind::Normal, &url, w, h, true);
-                }
-            }
+            "reopen" => app.reopen_closed_tab(window, w, h),
             "addr" => native::focus_addr(true),
             "bookmark" => app.toggle_bookmark_active(),
             "bookmarks" => app.panel = Panel::Bookmarks,
