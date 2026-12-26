@@ -849,7 +849,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
         }
 
         fn navigate_active(&mut self, window: &tao::window::Window, input: &str, w: f64, h: f64) {
-            let url = normalize_input(input);
+            let url = normalize_input_with(input, &self.store.settings.search_engine);
             let index = self.active;
             self.panel = Panel::None;
             if url == HOME_URL {
@@ -949,6 +949,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                             (if en { "Sleep idle tabs (minutes)" } else { "Tidurkan tab idle (menit)" }.into(), s.idle_sleep_minutes.to_string()),
                             (if en { "Single-use tab timer (minutes)" } else { "Timer Tab Sekali Pakai (menit)" }.into(), s.sekali_pakai_minutes.to_string()),
                             (if en { "Encrypted DNS" } else { "DNS terenkripsi" }.into(), s.dns.clone()),
+                            (if en { "Search engine (private tabs use the same choice)" } else { "Mesin pencari (tab privat ikut pilihan ini)" }.into(), search_engine_label(&s.search_engine).into()),
                             (if en { "Block ads/trackers" } else { "Blokir iklan/tracker" }.into(), on(s.adblock)),
                             (if en { "Profile (applies on restart)" } else { "Profil (berlaku sesudah dibuka ulang)" }.into(), s.profile.clone()),
                             (if en { "Extensions (unpacked, restart)" } else { "Ekstensi (folder unpacked, buka ulang)" }.into(), on(s.extensions)),
@@ -1046,19 +1047,20 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                     let i = DNS.iter().position(|d| *d == s.dns).unwrap_or(0);
                     s.dns = DNS[(i + 1) % DNS.len()].into();
                 }
-                6 => s.adblock = !s.adblock,
-                7 => {
+                6 => s.search_engine = next_search_engine(&s.search_engine).into(),
+                7 => s.adblock = !s.adblock,
+                8 => {
                     let i = PROFILES.iter().position(|p| *p == s.profile).unwrap_or(0);
                     s.profile = PROFILES[(i + 1) % PROFILES.len()].into();
                     let _ = std::fs::create_dir_all(app_dir());
                     let _ = std::fs::write(app_dir().join("profile.txt"), &s.profile);
                 }
-                8 => s.extensions = !s.extensions,
-                9 => {
+                9 => s.extensions = !s.extensions,
+                10 => {
                     self.panel = Panel::Extensions;
                     return;
                 }
-                10 => {
+                11 => {
                     // Dua klik: klik pertama minta konfirmasi di
                     // baris yang sama, klik kedua benar-benar hapus.
                     // Riwayat profil aktif saja; bookmark dan sesi
@@ -1072,7 +1074,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                     self.confirm_clear_site_data = false;
                     return;
                 }
-                11 => {
+                12 => {
                     // Dua klik seperti hapus riwayat. WebView2
                     // bersama (tab normal/privat) dibersihkan lewat
                     // webview hidup pertama; tab Sekali Pakai punya
@@ -1608,7 +1610,8 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 app.save_session();
             }
             UserEvent::NewWindow(url) => {
-                app.new_tab(window, Kind::Normal, &normalize_input(&url), w, h, true);
+                let url = normalize_input_with(&url, &app.store.settings.search_engine);
+                app.new_tab(window, Kind::Normal, &url, w, h, true);
             }
             UserEvent::DownloadStarted(name, path) => {
                 app.downloads.push(Download {

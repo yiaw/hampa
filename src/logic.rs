@@ -24,8 +24,46 @@ pub fn translate_url(url: &str, lang: &str) -> Option<String> {
     ))
 }
 
-/// Ubah input address bar jadi URL. Teks bebas jadi pencarian DuckDuckGo.
+/// Pilihan mesin pencari address bar, urutan siklus pengaturan.
+/// Bawaan DuckDuckGo: perilaku user lama tidak berubah.
+pub const SEARCH_ENGINES: &[&str] = &["duckduckgo", "bing", "google", "brave"];
+
+pub fn search_engine_label(engine: &str) -> &'static str {
+    match engine {
+        "bing" => "Bing",
+        "google" => "Google",
+        "brave" => "Brave",
+        _ => "DuckDuckGo",
+    }
+}
+
+pub fn next_search_engine(engine: &str) -> &'static str {
+    match SEARCH_ENGINES.iter().position(|e| *e == engine) {
+        Some(i) => SEARCH_ENGINES[(i + 1) % SEARCH_ENGINES.len()],
+        None => "duckduckgo",
+    }
+}
+
+/// URL pencarian satu mesin. Query di-encode persen penuh
+/// (spasi %20, plus literal %2B) supaya parameter tidak pecah.
+pub fn search_url(engine: &str, query: &str) -> String {
+    let q = url_encode(query);
+    match engine {
+        "bing" => format!("https://www.bing.com/search?q={q}"),
+        "google" => format!("https://www.google.com/search?q={q}"),
+        "brave" => format!("https://search.brave.com/search?q={q}"),
+        _ => format!("https://duckduckgo.com/?q={q}"),
+    }
+}
+
+/// Ubah input address bar jadi URL. Teks bebas jadi pencarian
+/// mesin pilihan profil (tab privat ikut pilihan yang sama,
+/// tidak diganti diam-diam).
 pub fn normalize_input(input: &str) -> String {
+    normalize_input_with(input, "duckduckgo")
+}
+
+pub fn normalize_input_with(input: &str, engine: &str) -> String {
     let s = input.trim();
     if s.is_empty() {
         return HOME_URL.to_string();
@@ -47,7 +85,7 @@ pub fn normalize_input(input: &str) -> String {
         };
         return format!("{scheme}://{s}");
     }
-    format!("https://duckduckgo.com/?q={}", url_encode(s))
+    search_url(engine, s)
 }
 
 /// Alamat yang boleh ditampilkan di address bar. Data URL internal
@@ -101,7 +139,7 @@ pub fn url_encode(s: &str) -> String {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
                 out.push(b as char)
             }
-            b' ' => out.push('+'),
+            b' ' => out.push_str("%20"),
             _ => out.push_str(&format!("%{b:02X}")),
         }
     }
@@ -234,6 +272,8 @@ pub struct Settings {
     pub idle_sleep_minutes: u64,
     pub profile: String,
     pub extensions: bool,
+    /// Mesin pencari address bar: duckduckgo/bing/google/brave.
+    pub search_engine: String,
     /// Folder ekstensi yang dimatikan per satu (panel Ekstensi).
     pub disabled_extensions: Vec<String>,
 }
@@ -251,6 +291,7 @@ impl Default for Settings {
             idle_sleep_minutes: 10,
             profile: "Utama".into(),
             extensions: false,
+            search_engine: "duckduckgo".into(),
             disabled_extensions: Vec::new(),
         }
     }
@@ -275,6 +316,9 @@ impl Settings {
         ];
         if !DNS.contains(&self.dns.as_str()) {
             self.dns = "system".into();
+        }
+        if !SEARCH_ENGINES.contains(&self.search_engine.as_str()) {
+            self.search_engine = "duckduckgo".into();
         }
         if !PROFILES.contains(&self.profile.as_str()) {
             self.profile = "Utama".into();
@@ -729,13 +773,51 @@ mod tests {
         assert_eq!(normalize_input("https://a.b/c"), "https://a.b/c");
         assert_eq!(
             normalize_input("rust webview2"),
-            "https://duckduckgo.com/?q=rust+webview2"
+            "https://duckduckgo.com/?q=rust%20webview2"
         );
         assert_eq!(normalize_input("  "), HOME_URL);
         assert_eq!(normalize_input("hampa:home"), HOME_URL);
         assert_eq!(normalize_input("hampa://home"), HOME_URL);
         assert_eq!(normalize_input("hampa://beranda"), HOME_URL);
         assert_eq!(HOME_URL, "hampa://beranda");
+    }
+
+    #[test]
+    fn mesin_pencari_pilihan_dan_encoding() {
+        assert_eq!(
+            search_url("bing", "fish & chips"),
+            "https://www.bing.com/search?q=fish%20%26%20chips"
+        );
+        assert_eq!(
+            search_url("google", "site:example.com \"a&b=c#d\""),
+            "https://www.google.com/search?q=site%3Aexample.com%20%22a%26b%3Dc%23d%22"
+        );
+        assert_eq!(
+            search_url("brave", "a+b 100%"),
+            "https://search.brave.com/search?q=a%2Bb%20100%25"
+        );
+        assert_eq!(
+            search_url("duckduckgo", "kopi \u{2615}"),
+            "https://duckduckgo.com/?q=kopi%20%E2%98%95"
+        );
+        // nilai rusak/tidak dikenal jatuh ke DuckDuckGo, tidak crash
+        assert_eq!(search_url("yahoo", "kopi"), "https://duckduckgo.com/?q=kopi");
+        assert_eq!(next_search_engine("duckduckgo"), "bing");
+        assert_eq!(next_search_engine("bing"), "google");
+        assert_eq!(next_search_engine("google"), "brave");
+        assert_eq!(next_search_engine("brave"), "duckduckgo");
+        assert_eq!(next_search_engine(""), "duckduckgo");
+        // alamat situs tetap alamat di semua mesin
+        assert_eq!(normalize_input_with("example.com", "google"), "https://example.com");
+        assert_eq!(
+            normalize_input_with("kopi susu", "google"),
+            "https://www.google.com/search?q=kopi%20susu"
+        );
+        // pengaturan lama tanpa field / nilai rusak: DuckDuckGo
+        let lama: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(lama.sanitized().search_engine, "duckduckgo");
+        let rusak = Settings { search_engine: "yahoo".into(), ..Default::default() }.sanitized();
+        assert_eq!(rusak.search_engine, "duckduckgo");
     }
 
     #[test]

@@ -43,6 +43,7 @@ Bookmarks and history are stored locally as JSON; a corrupted data file falls ba
 - Bookmark import and export in the standard Netscape HTML format (Bookmarks panel, file picker): import flattens folders, skips duplicates and non-http(s) links such as `javascript:`, at most 1,000 bookmarks per import; export writes a file Chrome, Edge, and Firefox can import back. No extra dependency added.
 - Dark and light themes, three-dot menu, Indonesian and English UI.
 - Ad and tracker blocking for main-frame navigation to listed domains.
+- Search engine choice in Settings: DuckDuckGo (default), Bing, Google, or Brave for address-bar searches, remembered per profile and applied immediately without a restart. Existing installs keep DuckDuckGo until the row is clicked. Private and disposable tabs use the same choice as the profile; the engine is never swapped silently. Queries are fully percent-encoded, so symbols like `&`, `+`, and quotes cannot break the search URL. Choosing a different engine sends your searches to that provider, under its own privacy policy.
 - Encrypted DNS choices (System, Google, Cloudflare, Quad9, AdGuard, OpenDNS, CleanBrowsing, or custom), applied as WebView2 browser arguments.
 - Downloads to the Downloads folder with a pill indicator and a download list.
 - Local data only, in `%APPDATA%\Hampa` (settings, bookmarks, history, session JSON) and `%LOCALAPPDATA%\Hampa` (WebView2 data). No telemetry, no account.
