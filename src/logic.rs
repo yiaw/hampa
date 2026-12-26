@@ -157,7 +157,7 @@ impl Default for Settings {
         Self {
             dark: true,
             lang: "id".into(),
-            memory_limit_mb: 1536,
+            memory_limit_mb: 1024,
             sekali_pakai_minutes: 15,
             dns: "system".into(),
             dns_custom: String::new(),
@@ -211,14 +211,26 @@ impl Settings {
         Some(t.to_string())
     }
 
-    /// Argumen browser tambahan WebView2 untuk DoH (best-effort Chromium flag).
+    /// Satu string argumen untuk SEMUA WebView dalam satu environment.
+    /// Argumen berbeda di user data folder yang sama membuat WebView
+    /// gagal dibuat, dan argumen tambahan menggusur bawaan wry, jadi
+    /// bawaan wry (SmartScreen mati dll) disertakan lagi eksplisit.
+    /// Flag hemat: tanpa spare renderer, satu renderer per situs,
+    /// plafon renderer, tanpa back-forward cache, cache disk dibatasi.
     pub fn browser_args(&self) -> String {
-        match self.doh_template() {
-            Some(t) => format!(
-                "--enable-features=DnsOverHttps --dns-over-https-mode=secure --dns-over-https-templates={t}"
-            ),
-            None => String::new(),
+        let mut enable = "RemoveRedirectionBitmap".to_string();
+        let mut extra = String::new();
+        if let Some(t) = self.doh_template() {
+            enable.push_str(",DnsOverHttps");
+            extra = format!(
+                " --dns-over-https-mode=secure --dns-over-https-templates={t}"
+            );
         }
+        format!(
+            "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,SpareRendererForSitePerProcess,BackForwardCache,Translate,MediaRouter,OptimizationHints \
+             --enable-features={enable} --process-per-site --renderer-process-limit=6 \
+             --disk-cache-size=134217728 --media-cache-size=67108864{extra}"
+        )
     }
 }
 
@@ -252,6 +264,17 @@ pub fn should_sleep(
 }
 
 /// Rasio RAM 0..=1 terhadap batas, buat lebar bar meter RAM.
+/// Batas tab bangun: maks 3 WebView hidup (aktif + 2 terakhir dipakai).
+/// Indeks tab latar yang harus tidur, paling lama tidak dipakai dulu.
+pub fn tabs_to_sleep(awake: &[(usize, u64)], active: usize, max_awake: usize) -> Vec<usize> {
+    if awake.len() <= max_awake {
+        return Vec::new();
+    }
+    let mut latar: Vec<(usize, u64)> = awake.iter().copied().filter(|(i, _)| *i != active).collect();
+    latar.sort_by_key(|(_, idle)| std::cmp::Reverse(*idle));
+    latar.into_iter().take(awake.len() - max_awake).map(|(i, _)| i).collect()
+}
+
 pub fn ram_ratio(ram_mb: u64, ram_limit_mb: u64) -> f64 {
     if ram_limit_mb == 0 {
         return 0.0;
@@ -344,6 +367,9 @@ mod tests {
             ..Default::default()
         };
         assert!(s2.browser_args().contains("cloudflare-dns.com"));
+        assert!(s2.browser_args().contains("msSmartScreenProtection"));
+        assert!(s2.browser_args().contains("SpareRendererForSitePerProcess"));
+        assert!(!Settings::default().browser_args().is_empty());
         assert_eq!(Settings::default().accent(), ACCENT_DARK);
     }
 

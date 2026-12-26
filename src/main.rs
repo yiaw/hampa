@@ -183,8 +183,7 @@ window.ipc.postMessage(JSON.stringify({{src:'tab',id:{id},cmd:'shortcut',action:
         downloads: Vec<Download>,
         closed: Vec<(String, String)>,
         proxy: EventLoopProxy<UserEvent>,
-        normal_ctx: Option<WebContext>,
-        private_ctx: Option<WebContext>,
+        shared_ctx: Option<WebContext>,
     }
 
     impl App {
@@ -223,20 +222,19 @@ window.ipc.postMessage(JSON.stringify({{src:'tab',id:{id},cmd:'shortcut',action:
                     (Some(WebContext::new(Some(dir.clone()))), Some(dir))
                 }
             };
-            if self.normal_ctx.is_none() {
+            // Satu environment bersama: chrome UI, tab normal, dan tab
+            // privat (incognito di folder yang sama) berbagi satu grup
+            // proses WebView2. Sekali Pakai tetap folder sendiri per tab
+            // karena wry tidak mengekspos nama profil; grup prosesnya
+            // hanya hidup selama tab itu bangun.
+            if self.shared_ctx.is_none() {
                 let dir = local_dir().join("WebView2");
                 let _ = std::fs::create_dir_all(&dir);
-                self.normal_ctx = Some(WebContext::new(Some(dir)));
-            }
-            if self.private_ctx.is_none() {
-                let dir = local_dir().join("WebView2-private");
-                let _ = std::fs::create_dir_all(&dir);
-                self.private_ctx = Some(WebContext::new(Some(dir)));
+                self.shared_ctx = Some(WebContext::new(Some(dir)));
             }
             let rect = self.content_rect(w, h);
             let ctx_ref: &mut WebContext = match kind {
-                Kind::Normal => self.normal_ctx.as_mut().expect("ctx"),
-                Kind::Private => self.private_ctx.as_mut().expect("ctx"),
+                Kind::Normal | Kind::Private => self.shared_ctx.as_mut().expect("ctx"),
                 Kind::SekaliPakai => ctx_owned.as_mut().expect("ctx"),
             };
 
@@ -303,9 +301,7 @@ window.ipc.postMessage(JSON.stringify({{src:'tab',id:{id},cmd:'shortcut',action:
                     ok,
                 ));
             });
-            if !args.is_empty() {
-                builder = builder.with_additional_browser_args(args);
-            }
+            builder = builder.with_additional_browser_args(args);
             if url == HOME_URL {
                 builder = builder.with_html(HOME_HTML);
             } else {
@@ -612,7 +608,13 @@ window.ipc.postMessage(JSON.stringify({{src:'tab',id:{id},cmd:'shortcut',action:
         );
 
         let chrome_proxy = proxy.clone();
-        let chrome = match WebViewBuilder::new()
+        let mut shared_ctx = {
+            let dir = local_dir().join("WebView2");
+            let _ = std::fs::create_dir_all(&dir);
+            WebContext::new(Some(dir))
+        };
+        let chrome = match WebViewBuilder::new_with_web_context(&mut shared_ctx)
+            .with_additional_browser_args(store.settings.browser_args())
             .with_transparent(true)
             .with_bounds(Rect {
                 position: LogicalPosition::new(0.0, 0.0).into(),
@@ -642,8 +644,7 @@ window.ipc.postMessage(JSON.stringify({{src:'tab',id:{id},cmd:'shortcut',action:
             downloads: Vec::new(),
             closed: Vec::new(),
             proxy: proxy.clone(),
-            normal_ctx: None,
-            private_ctx: None,
+            shared_ctx: Some(shared_ctx),
         };
 
         // session restore: tab normal kemarin, sisanya tidur
@@ -733,6 +734,14 @@ window.ipc.postMessage(JSON.stringify({{src:'tab',id:{id},cmd:'shortcut',action:
                             {
                                 app.sleep_tab(i);
                             }
+                        }
+                        // batas tab bangun: maks 3 WebView hidup
+                        let awake: Vec<(usize, u64)> = app.tabs.iter().enumerate()
+                            .filter(|(_, t)| t.view.is_some())
+                            .map(|(i, t)| (i, t.last_active.elapsed().as_secs()))
+                            .collect();
+                        for i in tabs_to_sleep(&awake, app.active, 3) {
+                            app.sleep_tab(i);
                         }
                         app.push_state(&chrome);
                     }

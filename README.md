@@ -23,7 +23,8 @@ Bookmarks and history are stored locally as JSON; a corrupted data file falls ba
 ## Features
 
 - Sleeping tabs: idle background tabs have their renderer shut down while the URL and title are kept, freeing their RAM. Click a tab to wake it.
-- Memory cap: when process memory passes the configured limit, inactive tabs are put to sleep automatically.
+- Memory cap: when process memory passes the configured limit, inactive tabs are put to sleep automatically. At most 3 tabs stay awake; the least recently used background tab sleeps first.
+- One shared WebView2 environment for the toolbar, normal tabs, and private tabs (InPrivate), instead of a separate process group per tab kind. One-time tabs keep their own isolated folder while awake.
 - RAM meter in the toolbar showing the private memory of Hampa and its own WebView2 processes only, not every WebView2 process on the system. Click the meter to sleep the other tabs.
 - Separate data profiles per tab type, so the app can run on a secondary Windows desktop without disturbing the main one.
 - Tab bar and toolbar: add, close, and switch tabs, page titles, and local JSON session restore with background tabs asleep from the start.
@@ -63,7 +64,7 @@ cargo xwin build --release --target x86_64-pc-windows-msvc --xwin-arch x86_64
 
 ## How it works
 
-The shell is written in Rust with tao and wry on top of WebView2. Tab state, settings, bookmarks, and history are stored as local JSON. Sleeping a tab destroys its webview and keeps only the URL and title, which is where the memory saving comes from.
+The shell is written in Rust with tao and wry on top of WebView2. Tab state, settings, bookmarks, and history are stored as local JSON. Sleeping a tab destroys its webview and keeps only the URL and title, which is where the memory saving comes from. All webviews share one WebView2 user data folder and one identical browser-argument string (no spare renderer, process-per-site, capped renderer count and disk cache); differing arguments in one folder make WebView2 refuse to create webviews, so DNS changes apply on restart.
 
 ## Limitations
 
