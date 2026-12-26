@@ -12,11 +12,13 @@ The visual identity is deep space: a near-black blue background, static stars dr
 
 ## Install (Windows)
 
-Download `hampa.exe` from the [latest release](https://github.com/yiaw/hampa/releases/latest), or run the one-line installer in PowerShell:
+Run the one-line per-user installer in PowerShell (no admin rights, total download under 1 MB). It verifies the release SHA-256, installs to `%LOCALAPPDATA%\Programs\Hampa`, creates Desktop and Start Menu shortcuts, and registers an uninstall entry in Settings > Apps. Your data in `%APPDATA%\Hampa` is never touched by install, update, or uninstall:
 
 ```powershell
 irm https://raw.githubusercontent.com/yiaw/hampa/main/install.ps1 | iex
 ```
+
+Add `-RegisterBrowser` (download `install.ps1` from the release and run it with that flag) to register Hampa as an available browser; Windows still asks you to confirm the default in Settings, nothing is forced. A portable `hampa.exe` is also on the [latest release](https://github.com/yiaw/hampa/releases/latest) if you prefer no installer.
 
 Bookmarks and history are stored locally as JSON; a corrupted data file falls back to defaults instead of crashing.
 
@@ -50,8 +52,9 @@ Bookmarks and history are stored locally as JSON; a corrupted data file falls ba
 - Subresource ad/tracker blocking: scripts, images, fetches, and frames from known ad and tracker domains are answered with an empty 403 by a WebView2 `WebResourceRequested` interceptor before they reach the network. Filters are registered per blocked domain only, so ordinary site requests never enter the handler. Toggle in Settings.
 - Separate profiles (Utama, Kerja, Pribadi, Belajar): bookmarks, history, session, settings, and the WebView2 folder are kept apart per profile. Switching applies on restart.
 - Page translation from the menu (auto-detect to the interface language). Note: translation sends the page address to Google Translate.
-- Optional unpacked extensions: off by default. When enabled in Settings and Hampa is restarted, extension folders containing `manifest.json` under `%APPDATA%\Hampa\extensions` are loaded. Warning: unpacked extensions are unsigned and can read and change every page; only load folders from sources you trust.
-- Panels scroll with the mouse wheel; home cards and shortcuts use rounded native drawing.
+- Extensions panel (menu > Extensions): install an unpacked extension from its folder (pick its `manifest.json`; the folder is copied in, capped at 2,000 files / 64 MB, symlinks skipped), see each extension's name, version, and declared permissions including content-script host matches, and turn extensions on or off one by one. The master switch is off by default and changes apply on restart. A broken manifest is listed with its error and never loaded. Warning: unpacked extensions are unsigned and can read and change every page; only install folders from sources you trust. Installing from the Chrome Web Store or `.crx` files is not supported: WebView2 does not provide that path, and Hampa does not pretend otherwise.
+- Panels scroll with the mouse wheel and highlight the hovered row; home cards, shortcuts, the address field, and the RAM meter use rounded native drawing.
+- Opening a link from another app works when Hampa is the default browser: the link opens as the active tab and the previous session is restored behind it.
 - Clear browsing history from Settings: the row shows how many entries the active profile holds, the first click asks for confirmation on the same row, and the second click deletes that profile's history file. Bookmarks, the tab session, downloads, cookies, and cache are not touched; the row label says so.
 - Clear cookies, cache, and site storage from Settings, with the same two-click confirmation. This signs sites out and removes their offline data and locally saved drafts for the active profile only; bookmarks and downloaded files are kept, and disposable tabs (their own folder) are not touched. If no site tab is open yet, the row says the deletion is marked and it runs before the first site tab loads, instead of claiming the data is already gone.
 
@@ -79,7 +82,7 @@ Hampa's interface and home page are native Win32, its WebView2 environment start
 
 ## Installation
 
-Requirements: Windows 10 or 11 with the WebView2 Runtime (included with Windows 11). Hampa is currently a portable executable prototype, with no installer yet. Maintainers can build a portable zip plus SHA-256 checksum with `package-portable.ps1`; the zip contains only `hampa.exe`, `LICENSE`, and this README.
+Requirements: Windows 10 or 11 with the WebView2 Runtime (included with Windows 11). Maintainers can build a portable zip plus SHA-256 checksum with `package-portable.ps1`; the zip contains only `hampa.exe`, `LICENSE`, and this README. Releases are built by GitHub Actions on version tags and include `hampa.exe`, its SHA-256, the portable zip, and `install.ps1`.
 
 ## Usage
 
@@ -104,10 +107,10 @@ The shell is written in Rust with tao and wry on top of WebView2; the toolbar, t
 
 ## Limitations
 
-- Subresource blocking is not available yet: wry does not expose WebResourceRequested, so scripts and images inside a page are not blocked. The domain list and integration point live in `src/logic.rs`.
 - Downloads have no progress percentage, speed, or pause and resume, because wry only exposes start and finish events.
 - DNS settings are best-effort Chromium DoH flags and apply to new webviews. Restart the app after changing DNS.
-- No installer and no code signing yet.
+- No code signing yet, so Windows SmartScreen may warn on first run. The installer verifies the release SHA-256 instead.
+- Extensions are unpacked folders only (see above); extension popups and options pages are not hosted yet.
 - Spanish and Mandarin UI translations are planned, not included.
 
 ## License

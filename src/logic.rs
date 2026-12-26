@@ -234,6 +234,8 @@ pub struct Settings {
     pub idle_sleep_minutes: u64,
     pub profile: String,
     pub extensions: bool,
+    /// Folder ekstensi yang dimatikan per satu (panel Ekstensi).
+    pub disabled_extensions: Vec<String>,
 }
 
 impl Default for Settings {
@@ -249,6 +251,7 @@ impl Default for Settings {
             idle_sleep_minutes: 10,
             profile: "Utama".into(),
             extensions: false,
+            disabled_extensions: Vec::new(),
         }
     }
 }
@@ -276,6 +279,11 @@ impl Settings {
         if !PROFILES.contains(&self.profile.as_str()) {
             self.profile = "Utama".into();
         }
+        self.disabled_extensions.retain(|d| {
+            !d.is_empty() && !d.contains('/') && !d.contains('\\') && d != ".."
+        });
+        self.disabled_extensions.sort();
+        self.disabled_extensions.dedup();
         self
     }
 
@@ -322,6 +330,100 @@ impl Settings {
              --disk-cache-size=134217728 --media-cache-size=67108864{extra}"
         )
     }
+}
+
+
+/// Satu ekstensi unpacked yang terpasang di folder extensions.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExtensionInfo {
+    pub folder: String,
+    pub name: String,
+    pub version: String,
+    pub description: String,
+    pub permissions: Vec<String>,
+    pub manifest_version: u64,
+    pub valid: bool,
+    pub error: String,
+}
+
+/// Baca manifest.json ekstensi Chrome. Manifest rusak tidak bikin
+/// aplikasi crash: valid=false dengan alasan terus terang, ekstensi
+/// itu tidak dimuat. Nama __MSG_..__ (i18n) jatuh ke nama folder.
+pub fn parse_extension_manifest(folder: &str, json: &str) -> ExtensionInfo {
+    let mut info = ExtensionInfo {
+        folder: folder.to_string(),
+        name: folder.to_string(),
+        version: String::new(),
+        description: String::new(),
+        permissions: Vec::new(),
+        manifest_version: 0,
+        valid: false,
+        error: String::new(),
+    };
+    let v: serde_json::Value = match serde_json::from_str(json) {
+        Ok(v) => v,
+        Err(e) => {
+            info.error = format!("manifest.json rusak: {e}");
+            return info;
+        }
+    };
+    info.manifest_version = v.get("manifest_version").and_then(|x| x.as_u64()).unwrap_or(0);
+    if info.manifest_version != 2 && info.manifest_version != 3 {
+        info.error = format!("manifest_version {} tidak didukung", info.manifest_version);
+        return info;
+    }
+    if let Some(n) = v.get("name").and_then(|x| x.as_str()) {
+        if !n.starts_with("__MSG_") && !n.trim().is_empty() {
+            info.name = n.trim().to_string();
+        }
+    }
+    info.version = v.get("version").and_then(|x| x.as_str()).unwrap_or("").to_string();
+    if let Some(d) = v.get("description").and_then(|x| x.as_str()) {
+        if !d.starts_with("__MSG_") {
+            info.description = d.trim().to_string();
+        }
+    }
+    for key in ["permissions", "host_permissions", "optional_permissions", "optional_host_permissions"] {
+        if let Some(arr) = v.get(key).and_then(|x| x.as_array()) {
+            for item in arr {
+                if let Some(p) = item.as_str() {
+                    if !info.permissions.iter().any(|x| x == p) {
+                        info.permissions.push(p.to_string());
+                    }
+                }
+            }
+        }
+    }
+    // Izin content script host ikut ditampilkan: itu yang paling
+    // menentukan halaman mana yang bisa dibaca/diubah ekstensi.
+    if let Some(arr) = v.get("content_scripts").and_then(|x| x.as_array()) {
+        for cs in arr {
+            if let Some(matches) = cs.get("matches").and_then(|x| x.as_array()) {
+                for m in matches {
+                    if let Some(p) = m.as_str() {
+                        let label = format!("content: {p}");
+                        if !info.permissions.contains(&label) {
+                            info.permissions.push(label);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    info.valid = true;
+    info
+}
+
+/// Ekstensi yang benar-benar dimuat: valid, tidak dimatikan per satu.
+pub fn extension_enabled(info: &ExtensionInfo, disabled: &[String]) -> bool {
+    info.valid && !disabled.iter().any(|d| d == &info.folder)
+}
+
+/// URL dari argumen baris perintah (klik tautan saat Hampa jadi
+/// browser default, atau `hampa.exe https://...`). Hanya http/https
+/// yang diterima; argumen lain diabaikan.
+pub fn startup_url<I: Iterator<Item = String>>(args: I) -> Option<String> {
+    args.skip(1).find(|a| a.starts_with("http://") || a.starts_with("https://"))
 }
 
 /// Tab Sekali Pakai kedaluwarsa?
@@ -907,5 +1009,39 @@ mod tests {
         let html = export_bookmarks_html(&[], 1);
         assert!(html.contains("<DL><p>"));
         assert!(parse_bookmark_import(&html).is_empty());
+    }
+
+    #[test]
+    fn manifest_ekstensi_valid_dan_izin() {
+        let info = parse_extension_manifest("contoh", r#"{"manifest_version":3,"name":"Contoh","version":"1.2","permissions":["storage","tabs"],"host_permissions":["https://*.example.com/*"],"content_scripts":[{"matches":["<all_urls>"]}]}"#);
+        assert!(info.valid);
+        assert_eq!(info.name, "Contoh");
+        assert!(info.permissions.contains(&"storage".to_string()));
+        assert!(info.permissions.contains(&"content: <all_urls>".to_string()));
+        assert!(extension_enabled(&info, &[]));
+        assert!(!extension_enabled(&info, &["contoh".to_string()]));
+    }
+
+    #[test]
+    fn manifest_rusak_tidak_dimuat() {
+        assert!(!parse_extension_manifest("x", "bukan json").valid);
+        assert!(!parse_extension_manifest("x", r#"{"manifest_version":9,"name":"X"}"#).valid);
+        let i18n = parse_extension_manifest("folderku", r#"{"manifest_version":2,"name":"__MSG_appName__","version":"0.1"}"#);
+        assert!(i18n.valid);
+        assert_eq!(i18n.name, "folderku");
+    }
+
+    #[test]
+    fn url_awal_dari_argumen() {
+        let a = vec!["hampa.exe".to_string(), "--flag".to_string(), "https://example.com/x".to_string()];
+        assert_eq!(startup_url(a.into_iter()).as_deref(), Some("https://example.com/x"));
+        let b = vec!["hampa.exe".to_string(), "file:///etc/passwd".to_string()];
+        assert_eq!(startup_url(b.into_iter()), None);
+    }
+
+    #[test]
+    fn ekstensi_dimatikan_dibersihkan() {
+        let s = Settings { disabled_extensions: vec!["b".into(), "a".into(), "a".into(), "../jahat".into(), "".into()], ..Default::default() }.sanitized();
+        assert_eq!(s.disabled_extensions, vec!["a".to_string(), "b".to_string()]);
     }
 }

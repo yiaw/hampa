@@ -63,6 +63,13 @@ mod app {
         zoom: f64,
         skip_history_once: bool,
         pinned: bool,
+        /// Halaman lagi bekerja (form kotor/media main): tab
+        /// seperti ini tidak pernah ditidurkan berdasar waktu,
+        /// cuma di-suspend, biar tidak ada yang berkurang.
+        busy: bool,
+        /// Posisi scroll terakhir, dipulihkan saat tab bangun.
+        scroll_y: f64,
+        restore_scroll: bool,
     }
 
     /// Tab normal yang baru ditutup, buat Ctrl+Shift+T.
@@ -204,7 +211,20 @@ else if(e.ctrlKey&&k==='h')c='history';else if(e.ctrlKey&&k==='j')c='downloads';
 else if(e.ctrlKey&&k==='f')c='find';else if(e.ctrlKey&&k==='p')c='print';
 else if(e.key==='F11')c='fullscreen';
 if(c){{e.preventDefault();e.stopPropagation();
-window.ipc.postMessage(JSON.stringify({{src:'tab',id:{id},cmd:'shortcut',action:c}}));}}}},true);}})();"#
+window.ipc.postMessage(JSON.stringify({{src:'tab',id:{id},cmd:'shortcut',action:c}}));}}}},true);
+// Probe keutuhan tab: lapor form kotor/media main + posisi
+// scroll, biar tab yang lagi bekerja tidak ditidurkan dan tab
+// tidur bangun di posisi yang sama. Tidak mengubah halaman.
+var busy=false,lastY=-1,timer=0;
+function report(){{var y=window.scrollY||0;if(busy===report.b&&Math.abs(y-lastY)<2)return;report.b=busy;lastY=y;
+window.ipc.postMessage(JSON.stringify({{src:'tab',id:{id},cmd:'state',busy:busy,scroll:y}}));}}
+function setBusy(v){{if(busy!==v){{busy=v;report();}}}}
+document.addEventListener('input',function(e){{var t=e.target;if(t&&(t.tagName==='INPUT'||t.tagName==='TEXTAREA'||t.isContentEditable))setBusy(true);}},true);
+document.addEventListener('submit',function(){{setBusy(false);}},true);
+document.addEventListener('play',function(){{setBusy(true);}},true);
+document.addEventListener('pause',function(){{var m=document.querySelectorAll('video,audio'),any=false;for(var i=0;i<m.length;i++)if(!m[i].paused&&!m[i].ended)any=true;if(!any&&!document.querySelector('input:focus,textarea:focus'))setBusy(false);}},true);
+window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(function(){{timer=0;report();}},400);}},{{passive:true}});
+}})();"#
         )
     }
 
@@ -230,6 +250,65 @@ window.ipc.postMessage(JSON.stringify({{src:'tab',id:{id},cmd:'shortcut',action:
     /// tracker dengan respons 403 kosong, sebelum jaringan.
     /// Filter per domain terblokir saja, jadi permintaan situs
     /// biasa tidak pernah masuk handler (RAM/CPU tetap hemat).
+
+    /// Pasang ekstensi aktif ke profil WebView2 lewat API resmi
+    /// AddBrowserExtension. Gagal per ekstensi dicatat, tidak
+    /// menjatuhkan tab. Dipanggil sekali sebelum navigasi pertama
+    /// supaya content script ikut jalan di halaman pertama.
+    fn install_extensions(view: &WebView, dirs: &[PathBuf]) {
+        use webview2_com::Microsoft::Web::WebView2::Win32::{
+            ICoreWebView2Profile7, ICoreWebView2_13,
+        };
+        use webview2_com::ProfileAddBrowserExtensionCompletedHandler;
+        use windows_core::{HSTRING, Interface};
+        let wv = view.webview();
+        unsafe {
+            let profile = match wv
+                .cast::<ICoreWebView2_13>()
+                .and_then(|w| w.Profile())
+                .and_then(|p| p.cast::<ICoreWebView2Profile7>())
+            {
+                Ok(p) => p,
+                Err(e) => {
+                    let _ = std::fs::write(
+                        local_dir().join("debug.log"),
+                        format!("profil ekstensi tidak tersedia: {e}\n"),
+                    );
+                    return;
+                }
+            };
+            for dir in dirs {
+                let nama = dir.display().to_string();
+                let handler = ProfileAddBrowserExtensionCompletedHandler::create(Box::new(
+                    move |code, ext| {
+                        let id = ext
+                            .and_then(|e| {
+                                let mut id = windows_core::PWSTR::null();
+                                e.Id(&mut id).ok().map(|_| id.to_string().unwrap_or_default())
+                            })
+                            .unwrap_or_default();
+                        use std::io::Write;
+                        if let Ok(mut f) = std::fs::OpenOptions::new()
+                            .create(true)
+                            .append(true)
+                            .open(local_dir().join("debug.log"))
+                        {
+                            let _ = writeln!(f, "ekstensi {nama} selesai kode {code:?} id {id}");
+                        }
+                        Ok(())
+                    },
+                ));
+                if let Err(e) = profile.AddBrowserExtension(&HSTRING::from(dir.as_path()), &handler)
+                {
+                    let _ = std::fs::write(
+                        local_dir().join("debug.log"),
+                        format!("ekstensi {} gagal dipasang: {e}\n", dir.display()),
+                    );
+                }
+            }
+        }
+    }
+
     fn install_adblock(view: &WebView) {
         use webview2_com::Microsoft::Web::WebView2::Win32::{
             COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT,
@@ -283,6 +362,7 @@ window.ipc.postMessage(JSON.stringify({{src:'tab',id:{id},cmd:'shortcut',action:
         panel: Panel,
         confirm_clear_history: bool,
         confirm_clear_site_data: bool,
+        extensions_loaded: bool,
         ram: u64,
         downloads: Vec<Download>,
         closed: Vec<ClosedTab>,
@@ -320,23 +400,24 @@ window.ipc.postMessage(JSON.stringify({{src:'tab',id:{id},cmd:'shortcut',action:
             let proxy5 = self.proxy.clone();
             let proxy6 = self.proxy.clone();
             let adblock = self.store.settings.adblock;
-            let mut args = self.store.settings.browser_args();
-            if self.store.settings.extensions {
+            let args = self.store.settings.browser_args();
+            // Ekstensi hanya tab normal: privat dan Sekali Pakai
+            // tidak menjalankan ekstensi apa pun.
+            let ext_dirs: Vec<PathBuf> = if self.store.settings.extensions
+                && kind == Kind::Normal
+                && !self.extensions_loaded
+            {
                 let ext_root = app_dir().join("extensions");
-                let _ = std::fs::create_dir_all(&ext_root);
-                let mut dirs: Vec<String> = Vec::new();
-                if let Ok(rd) = std::fs::read_dir(&ext_root) {
-                    for e in rd.flatten() {
-                        let d = e.path();
-                        if d.join("manifest.json").exists() {
-                            dirs.push(d.to_string_lossy().into_owned());
-                        }
-                    }
-                }
-                if !dirs.is_empty() {
-                    args.push_str(&format!(" --load-extension={}", dirs.join(",")));
-                }
-            }
+                scan_extensions()
+                    .iter()
+                    .filter(|info| {
+                        extension_enabled(info, &self.store.settings.disabled_extensions)
+                    })
+                    .map(|info| ext_root.join(&info.folder))
+                    .collect()
+            } else {
+                Vec::new()
+            };
             let dl_dir = downloads_dir();
 
             let (mut ctx_owned, data_dir) = match kind {
@@ -425,8 +506,11 @@ window.ipc.postMessage(JSON.stringify({{src:'tab',id:{id},cmd:'shortcut',action:
             });
             let hapus_dulu = kind != Kind::SekaliPakai
                 && self.store.clear_site_data_pending();
-            builder = builder.with_additional_browser_args(args);
-            if !hapus_dulu {
+            builder = builder
+                .with_additional_browser_args(args)
+                .with_browser_extensions_enabled(self.store.settings.extensions);
+            let tunda_url = hapus_dulu || !ext_dirs.is_empty();
+            if !tunda_url {
                 builder = builder.with_url(url);
             }
             match builder.build_as_child(window) {
@@ -437,6 +521,12 @@ window.ipc.postMessage(JSON.stringify({{src:'tab',id:{id},cmd:'shortcut',action:
                         // dalam keadaan login lama.
                         let _ = view.clear_all_browsing_data();
                         let _ = self.store.take_clear_site_data_pending();
+                    }
+                    if !ext_dirs.is_empty() {
+                        install_extensions(&view, &ext_dirs);
+                        self.extensions_loaded = true;
+                    }
+                    if tunda_url {
                         let _ = view.load_url(url);
                     }
                     if adblock {
@@ -466,11 +556,20 @@ window.ipc.postMessage(JSON.stringify({{src:'tab',id:{id},cmd:'shortcut',action:
         ) {
             let id = self.next_id;
             self.next_id += 1;
-            let (view, ctx, data_dir) = if activate || self.tabs.is_empty() {
+            let (mut view, mut ctx, mut data_dir) = if activate {
                 self.make_view(window, id, kind, url, w, h)
             } else {
                 (None, None, None)
             };
+            // WebView pertama sesudah aplikasi dibuka kadang gagal
+            // state 0x8007139F saat environment baru dibuat; coba
+            // sekali lagi supaya tab aktif tidak kosong.
+            if view.is_none() && url != HOME_URL && activate {
+                let retry = self.make_view(window, id, kind, url, w, h);
+                view = retry.0;
+                ctx = retry.1;
+                data_dir = retry.2;
+            }
             let title = if url == HOME_URL {
                 "Tab baru".to_string()
             } else {
@@ -489,6 +588,9 @@ window.ipc.postMessage(JSON.stringify({{src:'tab',id:{id},cmd:'shortcut',action:
                 zoom: 1.0,
                 skip_history_once: false,
                 pinned: false,
+                busy: false,
+                scroll_y: 0.0,
+                restore_scroll: false,
             });
             if activate || self.tabs.len() == 1 {
                 self.active = self.tabs.len() - 1;
@@ -532,6 +634,9 @@ window.ipc.postMessage(JSON.stringify({{src:'tab',id:{id},cmd:'shortcut',action:
                 zoom,
                 skip_history_once: true,
                 pinned: false,
+                busy: false,
+                scroll_y: 0.0,
+                restore_scroll: false,
             });
             self.active = at;
             self.panel = Panel::None;
@@ -656,6 +761,9 @@ window.ipc.postMessage(JSON.stringify({{src:'tab',id:{id},cmd:'shortcut',action:
                 zoom: closed.zoom,
                 skip_history_once: true,
                 pinned: false,
+                busy: false,
+                scroll_y: 0.0,
+                restore_scroll: false,
             });
             self.active = at;
             self.panel = Panel::None;
@@ -730,6 +838,7 @@ window.ipc.postMessage(JSON.stringify({{src:'tab',id:{id},cmd:'shortcut',action:
                     }
                 }
                 tab.view = None;
+                tab.restore_scroll = tab.scroll_y > 0.0;
             }
         }
 
@@ -843,6 +952,7 @@ window.ipc.postMessage(JSON.stringify({{src:'tab',id:{id},cmd:'shortcut',action:
                             (if en { "Block ads/trackers" } else { "Blokir iklan/tracker" }.into(), on(s.adblock)),
                             (if en { "Profile (applies on restart)" } else { "Profil (berlaku sesudah dibuka ulang)" }.into(), s.profile.clone()),
                             (if en { "Extensions (unpacked, restart)" } else { "Ekstensi (folder unpacked, buka ulang)" }.into(), on(s.extensions)),
+                            (if en { "Manage extensions (install, permissions, on/off per extension)" } else { "Kelola ekstensi (pasang, izin, aktif/nonaktif per ekstensi)" }.into(), format!("{} {}", scan_extensions().len(), if en { "installed" } else { "terpasang" })),
                             (
                                 if self.confirm_clear_history {
                                     if en { "Sure? This profile's history will be permanently deleted. Click again to delete.".into() } else { "Yakin? Riwayat profil aktif akan dihapus permanen. Klik lagi untuk menghapus.".into() }
@@ -859,6 +969,44 @@ window.ipc.postMessage(JSON.stringify({{src:'tab',id:{id},cmd:'shortcut',action:
                             ),
                         ],
                     )
+                }
+                Panel::Extensions => {
+                    let s = &self.store.settings;
+                    let mut rows = vec![(
+                        if en { "Extensions master switch (applies on restart; unsigned, can read and change pages)".into() } else { "Sakelar utama ekstensi (berlaku sesudah dibuka ulang; tak bertanda tangan, bisa membaca dan mengubah halaman)".into() },
+                        if s.extensions { "ON".into() } else { "OFF".into() },
+                    )];
+                    for info in scan_extensions() {
+                        let state = if !info.valid {
+                            if en { "INVALID, not loaded" } else { "TIDAK VALID, tidak dimuat" }
+                        } else if s.disabled_extensions.contains(&info.folder) {
+                            "OFF"
+                        } else if s.extensions {
+                            "ON"
+                        } else {
+                            if en { "ready (master OFF)" } else { "siap (sakelar utama OFF)" }
+                        };
+                        let perms = if info.permissions.is_empty() {
+                            if en { "no permissions declared".to_string() } else { "tidak ada izin dinyatakan".to_string() }
+                        } else {
+                            info.permissions.join(", ")
+                        };
+                        rows.push((
+                            format!("{} {} · {}", info.name, info.version, state),
+                            if info.valid {
+                                format!("{} · {}", if en { "permissions" } else { "izin" }, perms)
+                            } else {
+                                info.error.clone()
+                            },
+                        ));
+                    }
+                    if rows.len() == 1 {
+                        rows.push((
+                            if en { "No extensions installed yet".into() } else { "Belum ada ekstensi terpasang".into() },
+                            if en { "Install from a folder containing manifest.json using the button above".into() } else { "Pasang dari folder berisi manifest.json lewat tombol di atas".into() },
+                        ));
+                    }
+                    (if en { "Extensions (click an extension to turn it on/off, applies on restart)".into() } else { "Ekstensi (klik ekstensi buat aktif/nonaktif, berlaku sesudah dibuka ulang)".into() }, rows)
                 }
                 Panel::None => (String::new(), Vec::new()),
             }
@@ -907,6 +1055,10 @@ window.ipc.postMessage(JSON.stringify({{src:'tab',id:{id},cmd:'shortcut',action:
                 }
                 8 => s.extensions = !s.extensions,
                 9 => {
+                    self.panel = Panel::Extensions;
+                    return;
+                }
+                10 => {
                     // Dua klik: klik pertama minta konfirmasi di
                     // baris yang sama, klik kedua benar-benar hapus.
                     // Riwayat profil aktif saja; bookmark dan sesi
@@ -920,7 +1072,7 @@ window.ipc.postMessage(JSON.stringify({{src:'tab',id:{id},cmd:'shortcut',action:
                     self.confirm_clear_site_data = false;
                     return;
                 }
-                10 => {
+                11 => {
                     // Dua klik seperti hapus riwayat. WebView2
                     // bersama (tab normal/privat) dibersihkan lewat
                     // webview hidup pertama; tab Sekali Pakai punya
@@ -1002,6 +1154,54 @@ window.ipc.postMessage(JSON.stringify({{src:'tab',id:{id},cmd:'shortcut',action:
             native::sync(self.hwnd, snap);
         }
 
+
+        fn toggle_extension_row(&mut self, row: usize) {
+            if row == 0 {
+                self.store.settings.extensions = !self.store.settings.extensions;
+            } else if let Some(info) = scan_extensions().get(row - 1) {
+                let d = &mut self.store.settings.disabled_extensions;
+                if let Some(pos) = d.iter().position(|x| x == &info.folder) {
+                    d.remove(pos);
+                } else {
+                    d.push(info.folder.clone());
+                }
+            } else {
+                return;
+            }
+            self.store.settings = self.store.settings.clone().sanitized();
+            self.store.save_settings();
+        }
+
+        fn install_extension_dialog(&mut self) {
+            use std::os::windows::ffi::OsStrExt;
+            use windows_sys::Win32::UI::Controls::Dialogs::{
+                GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+            };
+            let mut file = [0u16; 1024];
+            let filter: Vec<u16> = "manifest.json\0manifest.json\0\0".encode_utf16().collect();
+            let title: Vec<u16> = std::ffi::OsStr::new("Pasang ekstensi: pilih manifest.json di foldernya")
+                .encode_wide()
+                .chain([0])
+                .collect();
+            unsafe {
+                let mut ofn: OPENFILENAMEW = std::mem::zeroed();
+                ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+                ofn.hwndOwner = self.hwnd as _;
+                ofn.lpstrFilter = filter.as_ptr();
+                ofn.lpstrFile = file.as_mut_ptr();
+                ofn.nMaxFile = file.len() as u32;
+                ofn.lpstrTitle = title.as_ptr();
+                ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+                if GetOpenFileNameW(&mut ofn) != 0 {
+                    let end = file.iter().position(|c| *c == 0).unwrap_or(file.len());
+                    let path = PathBuf::from(String::from_utf16_lossy(&file[..end]));
+                    if let Some(src) = path.parent() {
+                        let _ = install_extension_folder(src);
+                    }
+                }
+            }
+        }
+
         fn import_bookmarks_dialog(&mut self) {
             use std::os::windows::ffi::OsStrExt;
             use windows_sys::Win32::UI::Controls::Dialogs::{
@@ -1065,6 +1265,82 @@ window.ipc.postMessage(JSON.stringify({{src:'tab',id:{id},cmd:'shortcut',action:
         }
     }
 
+
+    /// Semua ekstensi terpasang, urut nama folder. Manifest rusak
+    /// tetap tampil di panel dengan alasannya, tidak dimuat.
+    fn scan_extensions() -> Vec<ExtensionInfo> {
+        let root = app_dir().join("extensions");
+        let mut out = Vec::new();
+        if let Ok(rd) = std::fs::read_dir(&root) {
+            for e in rd.flatten() {
+                let d = e.path();
+                let manifest = d.join("manifest.json");
+                if d.is_dir() && manifest.exists() {
+                    let folder = e.file_name().to_string_lossy().into_owned();
+                    let json = std::fs::read_to_string(&manifest).unwrap_or_default();
+                    out.push(parse_extension_manifest(&folder, &json));
+                }
+            }
+        }
+        out.sort_by(|a, b| a.folder.cmp(&b.folder));
+        out
+    }
+
+    /// Salin folder ekstensi pilihan pengguna ke folder extensions.
+    /// Batas 2.000 file / 64 MB, symlink dilewati, folder tujuan
+    /// yang sudah ada tidak ditimpa diam-diam: nama diberi akhiran.
+    fn install_extension_folder(src: &std::path::Path) -> std::io::Result<PathBuf> {
+        let root = app_dir().join("extensions");
+        std::fs::create_dir_all(&root)?;
+        if src.starts_with(&root) {
+            return Ok(src.to_path_buf());
+        }
+        let base = src
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| "extension".into());
+        let mut dest = root.join(&base);
+        let mut n = 2;
+        while dest.exists() {
+            dest = root.join(format!("{base}-{n}"));
+            n += 1;
+        }
+        let mut budget = (2000usize, 64u64 * 1024 * 1024);
+        copy_dir_limited(src, &dest, &mut budget)?;
+        Ok(dest)
+    }
+
+    fn copy_dir_limited(
+        src: &std::path::Path,
+        dest: &std::path::Path,
+        budget: &mut (usize, u64),
+    ) -> std::io::Result<()> {
+        std::fs::create_dir_all(dest)?;
+        for e in std::fs::read_dir(src)?.flatten() {
+            let ft = e.file_type()?;
+            if ft.is_symlink() {
+                continue;
+            }
+            let to = dest.join(e.file_name());
+            if ft.is_dir() {
+                copy_dir_limited(&e.path(), &to, budget)?;
+            } else if ft.is_file() {
+                let size = e.metadata().map(|m| m.len()).unwrap_or(0);
+                if budget.0 == 0 || size > budget.1 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "extension folder too large",
+                    ));
+                }
+                budget.0 -= 1;
+                budget.1 -= size;
+                std::fs::copy(e.path(), &to)?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn run() {
         std::panic::set_hook(Box::new(|info| {
             let log = local_dir().join("debug.log");
@@ -1108,6 +1384,7 @@ window.ipc.postMessage(JSON.stringify({{src:'tab',id:{id},cmd:'shortcut',action:
             panel: Panel::None,
             confirm_clear_history: false,
             confirm_clear_site_data: false,
+            extensions_loaded: false,
             ram: 0,
             downloads: Vec::new(),
             closed: Vec::new(),
@@ -1119,7 +1396,15 @@ window.ipc.postMessage(JSON.stringify({{src:'tab',id:{id},cmd:'shortcut',action:
 
         let restored: Vec<SessionTab> =
             app.store.session.tabs.iter().take(20).cloned().collect();
-        if restored.is_empty() {
+        if let Some(url) = startup_url(std::env::args()) {
+            // Dibuka dari tautan luar: tab tautan itu aktif,
+            // sesi lama tetap dipulihkan di belakangnya.
+            app.new_tab(&window, Kind::Normal, &url, win_w, win_h, false);
+            for t in restored.iter().take(19) {
+                app.new_tab(&window, Kind::Normal, &canonical_url(&t.url), win_w, win_h, false);
+            }
+            app.active = 0;
+        } else if restored.is_empty() {
             app.new_tab(&window, Kind::Normal, HOME_URL, win_w, win_h, true);
         } else {
             let active_want = app.store.session.active.min(restored.len() - 1);
@@ -1132,7 +1417,7 @@ window.ipc.postMessage(JSON.stringify({{src:'tab',id:{id},cmd:'shortcut',action:
                 .iter()
                 .position(|i| *i == active_want)
                 .unwrap_or(active_want);
-            for (pos, orig) in order.iter().enumerate() {
+            for orig in order.iter() {
                 let t = &restored[*orig];
                 app.new_tab(
                     &window,
@@ -1140,7 +1425,7 @@ window.ipc.postMessage(JSON.stringify({{src:'tab',id:{id},cmd:'shortcut',action:
                     &canonical_url(&t.url),
                     win_w,
                     win_h,
-                    pos == active_new,
+                    false,
                 );
                 if let Some(tab) = app.tabs.last_mut() {
                     if !t.title.is_empty() {
@@ -1149,8 +1434,13 @@ window.ipc.postMessage(JSON.stringify({{src:'tab',id:{id},cmd:'shortcut',action:
                     tab.pinned = t.pinned;
                 }
             }
-            app.activate(&window, active_new, win_w, win_h);
+            app.active = active_new;
         }
+        // WebView situs pertama dibuat sesudah event loop jalan:
+        // dibuat sebelum itu gagal state 0x8007139F di Windows asli
+        // dan tab aktif tampil kosong. Tick pertama membangunkan
+        // tab aktif; beranda native tidak butuh webview.
+        let mut pending_wake = true;
         app.ram = ram_mb();
         app.sync();
 
@@ -1181,6 +1471,13 @@ window.ipc.postMessage(JSON.stringify({{src:'tab',id:{id},cmd:'shortcut',action:
                     app.sync();
                 }
                 Event::MainEventsCleared => {
+                    if pending_wake {
+                        pending_wake = false;
+                        let i = app.active;
+                        app.activate(&window, i, win_w, win_h);
+                        app.layout(win_w, win_h);
+                        app.sync();
+                    }
                     if last_tick.elapsed() >= Duration::from_secs(1) {
                         last_tick = Instant::now();
                         app.ram = ram_mb();
@@ -1207,30 +1504,42 @@ window.ipc.postMessage(JSON.stringify({{src:'tab',id:{id},cmd:'shortcut',action:
                         for i in 0..app.tabs.len() {
                             let idle = app.tabs[i].last_active.elapsed().as_secs();
                             if app.tabs[i].view.is_some()
+                                && !app.tabs[i].busy
                                 && should_sleep(i == app.active, idle, idle_limit, app.ram, limit)
                             {
                                 app.sleep_tab(i);
                             }
                         }
-                        // Tab latar >25 detik: renderer dimatikan
-                        // (tab tidur), bangun lagi saat diklik.
+                        // Tab latar bersih >25 detik: renderer
+                        // dimatikan (tab tidur), bangun lagi saat
+                        // diklik di posisi scroll yang sama. Tab
+                        // yang lagi bekerja (form kotor/media main)
+                        // tidak ditidurkan berdasar waktu: tetap
+                        // suspend + memory low, state utuh.
                         for i in 0..app.tabs.len() {
                             if i != app.active
                                 && app.tabs[i].view.is_some()
+                                && !app.tabs[i].busy
                                 && app.tabs[i].last_active.elapsed() >= Duration::from_secs(25)
                             {
                                 app.sleep_tab(i);
                             }
                         }
+                        // Maks 3 bangun, tapi hanya tab bersih yang
+                        // sudah 25 detik di latar yang boleh
+                        // ditidurkan: berganti-ganti 4 tab cepat
+                        // tidak mematikan tab keempat seketika.
                         let awake: Vec<(usize, u64)> = app
                             .tabs
                             .iter()
                             .enumerate()
-                            .filter(|(_, t)| t.view.is_some())
+                            .filter(|(_, t)| t.view.is_some() && !t.busy)
                             .map(|(i, t)| (i, t.last_active.elapsed().as_secs()))
                             .collect();
                         for i in tabs_to_sleep(&awake, app.active, 3) {
-                            app.sleep_tab(i);
+                            if app.tabs[i].last_active.elapsed() >= Duration::from_secs(25) {
+                                app.sleep_tab(i);
+                            }
                         }
                         app.layout(win_w, win_h);
                         app.sync();
@@ -1263,6 +1572,19 @@ window.ipc.postMessage(JSON.stringify({{src:'tab',id:{id},cmd:'shortcut',action:
                 }
             }
             UserEvent::Loaded(id, url) => {
+                // Tab yang bangun dari tidur kembali ke posisi
+                // scroll terakhirnya.
+                if let Some(tab) = app.tabs.iter_mut().find(|t| t.id == id) {
+                    if tab.restore_scroll {
+                        tab.restore_scroll = false;
+                        if let Some(view) = &tab.view {
+                            let _ = view.evaluate_script(&format!(
+                                "window.scrollTo(0,{})",
+                                tab.scroll_y as i64
+                            ));
+                        }
+                    }
+                }
                 let found = app
                     .tabs
                     .iter_mut()
@@ -1305,7 +1627,17 @@ window.ipc.postMessage(JSON.stringify({{src:'tab',id:{id},cmd:'shortcut',action:
             }
             UserEvent::Ipc(body) => {
                 if let Ok(v) = serde_json::from_str::<Value>(&body) {
-                    if v.get("cmd").and_then(|c| c.as_str()) == Some("shortcut") {
+                    if v.get("cmd").and_then(|c| c.as_str()) == Some("state") {
+                        let id = v.get("id").and_then(|x| x.as_u64()).unwrap_or(0);
+                        if let Some(tab) = app.tabs.iter_mut().find(|t| t.id == id) {
+                            tab.busy = v.get("busy").and_then(|x| x.as_bool()).unwrap_or(false);
+                            if let Some(y) = v.get("scroll").and_then(|x| x.as_f64()) {
+                                if y.is_finite() && y >= 0.0 {
+                                    tab.scroll_y = y;
+                                }
+                            }
+                        }
+                    } else if v.get("cmd").and_then(|c| c.as_str()) == Some("shortcut") {
                         let action = v.get("action").and_then(|x| x.as_str()).unwrap_or("");
                         shortcut_action(app, window, action, w, h);
                     }
@@ -1364,6 +1696,7 @@ window.ipc.postMessage(JSON.stringify({{src:'tab',id:{id},cmd:'shortcut',action:
                     }
                 }
                 Panel::Settings => app.cycle_setting(i),
+                Panel::Extensions => app.toggle_extension_row(i),
                 _ => {}
             },
             Action::PanelClose => {
@@ -1373,6 +1706,12 @@ window.ipc.postMessage(JSON.stringify({{src:'tab',id:{id},cmd:'shortcut',action:
                 }
             }
             Action::ImportBookmarks => app.import_bookmarks_dialog(),
+            Action::InstallExtension => app.install_extension_dialog(),
+            Action::OpenExtensionsFolder => {
+                let dir = app_dir().join("extensions");
+                let _ = std::fs::create_dir_all(&dir);
+                let _ = std::process::Command::new("explorer.exe").arg(&dir).spawn();
+            }
             Action::ExportBookmarks => app.export_bookmarks_dialog(),
             Action::Shortcut(action) => shortcut_action(app, window, &action, w, h),
         }
@@ -1415,6 +1754,7 @@ window.ipc.postMessage(JSON.stringify({{src:'tab',id:{id},cmd:'shortcut',action:
             "history" => app.panel = Panel::History,
             "downloads" => app.panel = Panel::Downloads,
             "settings" => app.panel = Panel::Settings,
+            "extensions" => app.panel = Panel::Extensions,
             "translate" => {
                 let url = app.tabs.get(app.active).map(|t| t.url.clone()).unwrap_or_default();
                 if let Some(t) = translate_url(&url, &app.store.settings.lang) {

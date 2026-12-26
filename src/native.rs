@@ -22,6 +22,7 @@ pub enum Panel {
     History,
     Downloads,
     Settings,
+    Extensions,
 }
 
 #[derive(Clone, Debug)]
@@ -41,6 +42,8 @@ pub enum Action {
     PanelClose,
     ImportBookmarks,
     ExportBookmarks,
+    InstallExtension,
+    OpenExtensionsFolder,
     Shortcut(String),
 }
 
@@ -333,7 +336,7 @@ unsafe fn paint(hwnd: HWND, sh: &Shared) {
         let hovered = in_rect(r, sh.hover.0, sh.hover.1);
         round_card(mem, r, if hovered && i != snap.active { p.field } else { p.bg2 }, p.line);
         if i == snap.active {
-            let top = RECT { bottom: r.top + s(scale, 2), ..*r };
+            let top = RECT { left: r.left + s(scale, 8), right: r.right - s(scale, 8), bottom: r.top + s(scale, 3), ..*r };
             fill(mem, &top, p.accent);
         }
         let mut label = tab.title.clone();
@@ -387,8 +390,7 @@ unsafe fn paint(hwnd: HWND, sh: &Shared) {
     }
     let er = edit_rect(w, scale);
     let pill = RECT { left: er.left - s(scale, 6), top: s(scale, 46), right: er.right + s(scale, 2), bottom: s(scale, 82) };
-    fill(mem, &pill, p.field);
-    frame(mem, &pill, p.line);
+    round_card(mem, &pill, p.field, p.line);
     text(
         mem,
         &rects[4],
@@ -396,7 +398,7 @@ unsafe fn paint(hwnd: HWND, sh: &Shared) {
         if snap.bookmarked { p.accent } else { p.fg },
         DT_SINGLELINE | DT_VCENTER | DT_CENTER,
     );
-    frame(mem, &rects[5], p.line);
+    round_card(mem, &rects[5], p.bg2, p.line);
     text(
         mem,
         &rects[5],
@@ -413,7 +415,7 @@ unsafe fn paint(hwnd: HWND, sh: &Shared) {
     text(mem, &rects[7], "⋮", p.fg, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
 
     if snap.panel != Panel::None {
-        paint_panel(mem, w, h, snap, &p, sh.panel_scroll);
+        paint_panel(mem, w, h, snap, &p, sh.panel_scroll, sh.hover);
     } else if snap.home_active {
         paint_home(mem, w, h, sh, &p);
     }
@@ -519,7 +521,7 @@ unsafe fn paint_home(hdc: HDC, w: i32, h: i32, sh: &Shared, p: &Palette) {
     }
 }
 
-unsafe fn paint_panel(hdc: HDC, w: i32, h: i32, snap: &Snap, p: &Palette, scroll: i32) {
+unsafe fn paint_panel(hdc: HDC, w: i32, h: i32, snap: &Snap, p: &Palette, scroll: i32, hover: (i32, i32)) {
     let scale = snap.scale;
     let area = RECT { left: 0, top: CHROME_H, right: w, bottom: h };
     fill(hdc, &area, p.bg2);
@@ -527,13 +529,14 @@ unsafe fn paint_panel(hdc: HDC, w: i32, h: i32, snap: &Snap, p: &Palette, scroll
     text(hdc, &title_r, &snap.panel_title, p.fg, DT_SINGLELINE | DT_VCENTER);
     let close_r = RECT { left: w - s(scale, 64), top: CHROME_H + s(scale, 12), right: w - s(scale, 24), bottom: CHROME_H + s(scale, 48) };
     text(hdc, &close_r, "×", p.muted, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
-    let import_row = snap.panel == Panel::Bookmarks;
+    let import_row = matches!(snap.panel, Panel::Bookmarks | Panel::Extensions);
     if import_row {
         let mid = w / 2;
-        let labels = if snap.lang_en {
-            ["Import bookmarks (Chrome/Firefox HTML)…", "Export bookmarks to HTML…"]
-        } else {
-            ["Impor bookmark (HTML Chrome/Firefox)…", "Ekspor bookmark ke HTML…"]
+        let labels = match (snap.panel, snap.lang_en) {
+            (Panel::Extensions, true) => ["Install extension from folder (pick manifest.json)…", "Open extensions folder"],
+            (Panel::Extensions, false) => ["Pasang ekstensi dari folder (pilih manifest.json)…", "Buka folder ekstensi"],
+            (_, true) => ["Import bookmarks (Chrome/Firefox HTML)…", "Export bookmarks to HTML…"],
+            (_, false) => ["Impor bookmark (HTML Chrome/Firefox)…", "Ekspor bookmark ke HTML…"],
         };
         for (i, label) in labels.iter().enumerate() {
             let r = RECT {
@@ -559,6 +562,10 @@ unsafe fn paint_panel(hdc: HDC, w: i32, h: i32, snap: &Snap, p: &Palette, scroll
         }
         if r.top >= h {
             break;
+        }
+        if in_rect(r, hover.0, hover.1) {
+            let card = RECT { left: r.left - s(scale, 6), top: r.top + s(scale, 1), right: r.right + s(scale, 6), bottom: r.bottom - s(scale, 1) };
+            round_card(hdc, &card, p.field, p.line);
         }
         let mr = RECT { left: r.left + s(scale, 8), top: r.top + s(scale, 2), right: r.right - s(scale, 8), bottom: r.top + s(scale, 22) };
         text(hdc, &mr, main, p.fg, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
@@ -599,6 +606,7 @@ unsafe fn show_menu(hwnd: HWND, x: i32, y: i32, lang_en: bool) {
             ("Print\tCtrl+P", "print", 10),
             ("Sleep other tabs", "sleepOthers", 11),
             ("Translate page", "translate", 13),
+            ("Extensions", "extensions", 15),
             ("Settings", "settings", 12),
         ]
     } else {
@@ -616,6 +624,7 @@ unsafe fn show_menu(hwnd: HWND, x: i32, y: i32, lang_en: bool) {
             ("Cetak\tCtrl+P", "print", 10),
             ("Tidurkan tab lain", "sleepOthers", 11),
             ("Terjemahkan halaman", "translate", 13),
+            ("Ekstensi", "extensions", 15),
             ("Pengaturan", "settings", 12),
         ]
     };
@@ -698,20 +707,21 @@ unsafe fn on_click(hwnd: HWND, x: i32, y: i32) {
             push_action(Action::PanelClose);
             return;
         }
-        if snap.panel == Panel::Bookmarks {
+        if matches!(snap.panel, Panel::Bookmarks | Panel::Extensions) {
             let mid = w / 2;
             let r = RECT { left: s(scale, 24), top: CHROME_H + s(scale, 56), right: w - s(scale, 24), bottom: CHROME_H + s(scale, 96) };
             if in_rect(&r, x, y) {
-                if x < mid {
-                    push_action(Action::ImportBookmarks);
-                } else {
-                    push_action(Action::ExportBookmarks);
+                match (snap.panel, x < mid) {
+                    (Panel::Extensions, true) => push_action(Action::InstallExtension),
+                    (Panel::Extensions, false) => push_action(Action::OpenExtensionsFolder),
+                    (_, true) => push_action(Action::ImportBookmarks),
+                    (_, false) => push_action(Action::ExportBookmarks),
                 }
                 return;
             }
         }
         let scroll = SHARED.with(|cell| cell.borrow().as_ref().map(|sh| sh.panel_scroll).unwrap_or(0));
-        let rects = panel_row_rects(w, h, snap.panel_rows.len(), scale, snap.panel == Panel::Bookmarks);
+        let rects = panel_row_rects(w, h, snap.panel_rows.len(), scale, matches!(snap.panel, Panel::Bookmarks | Panel::Extensions));
         for (i, r0) in rects.iter().enumerate() {
             let r = &RECT { top: r0.top - scroll, bottom: r0.bottom - scroll, ..*r0 };
             if in_rect(r, x, y) {
