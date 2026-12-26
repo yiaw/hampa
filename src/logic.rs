@@ -1045,6 +1045,34 @@ pub fn can_reopen_tab(kind: &str, url: &str) -> bool {
     kind == "normal" && url != HOME_URL
 }
 
+/// Target tutup massal (tutup tab lain / tutup tab di kanan)
+/// dari tab jangkar: hanya tab sejenis dengan jangkar (aksi
+/// massal tidak menyeberang batas privat/sekali-pakai, Baldur),
+/// tab tersemat tidak pernah ikut (janji pin, Athena), jangkar
+/// sendiri tidak ikut. Hasil urutan menurun (kanan ke kiri)
+/// supaya penghapusan tidak menggeser indeks target berikutnya
+/// dan tumpukan pulihkan menerima yang paling dekat jangkar
+/// paling akhir, jadi Ctrl+Shift+T memulihkannya lebih dulu.
+pub fn close_tab_targets(
+    kinds: &[&str],
+    pinned: &[bool],
+    anchor: usize,
+    right_only: bool,
+) -> Vec<usize> {
+    let Some(anchor_kind) = kinds.get(anchor) else {
+        return Vec::new();
+    };
+    (0..kinds.len())
+        .rev()
+        .filter(|&i| {
+            i != anchor
+                && (!right_only || i > anchor)
+                && kinds[i] == *anchor_kind
+                && !pinned.get(i).copied().unwrap_or(false)
+        })
+        .collect()
+}
+
 /// Posisi sisip tab pulih: posisi asalnya, dijepit ke daftar
 /// sekarang dan tidak pernah masuk grup pin di kiri.
 pub fn reopen_insert_index(original: usize, tab_count: usize, pinned: &[bool]) -> usize {
@@ -1518,6 +1546,32 @@ mod tests {
         assert_eq!(reopen_insert_index(9, 4, &pinned), 4);
         assert_eq!(reopen_insert_index(0, 0, &[]), 0);
         assert_eq!(MAX_CLOSED_TABS, 25);
+    }
+
+    #[test]
+    fn tutup_massal_sejenis_tanpa_pin_urutan_menurun() {
+        // pin, normal, privat, normal (jangkar), normal, sekali-pakai
+        let kinds = ["normal", "normal", "private", "normal", "normal", "sekali-pakai"];
+        let pinned = [true, false, false, false, false, false];
+        // tutup lain: hanya normal bukan pin, kanan ke kiri;
+        // privat dan sekali-pakai tidak menyeberang konteks
+        assert_eq!(close_tab_targets(&kinds, &pinned, 3, false), vec![4, 1]);
+        // tutup kanan dari jangkar: hanya normal di kanan
+        assert_eq!(close_tab_targets(&kinds, &pinned, 3, true), vec![4]);
+        // jangkar privat: hanya privat lain yang jadi target
+        let kinds2 = ["normal", "private", "private", "normal"];
+        let pinned2 = [false; 4];
+        assert_eq!(close_tab_targets(&kinds2, &pinned2, 1, false), vec![2]);
+        assert_eq!(close_tab_targets(&kinds2, &pinned2, 2, true), Vec::<usize>::new());
+        // jangkar di luar daftar dan daftar kosong: tidak ada target
+        assert_eq!(close_tab_targets(&kinds, &pinned, 9, false), Vec::<usize>::new());
+        assert_eq!(close_tab_targets(&[], &[], 0, false), Vec::<usize>::new());
+        // pin di kanan jangkar tetap tidak ikut tutup kanan
+        let pinned3 = [false, false, true];
+        assert_eq!(
+            close_tab_targets(&["normal", "normal", "normal"], &pinned3, 0, true),
+            vec![1]
+        );
     }
 
     #[test]

@@ -593,50 +593,68 @@ fn push_action(action: Action) {
     });
 }
 
-unsafe fn show_menu(hwnd: HWND, x: i32, y: i32, lang_en: bool) {
+unsafe fn show_menu(hwnd: HWND, x: i32, y: i32, lang_en: bool, close_others: usize, close_right: usize) {
     let menu = CreatePopupMenu();
-    let items: &[(&str, &str, u32)] = if lang_en {
-        &[
-            ("New single-use tab\tCtrl+Shift+E", "newSekaliPakai", 1),
-            ("New private tab\tCtrl+Shift+N", "newPriv", 2),
-            ("Reopen closed tab\tCtrl+Shift+T", "reopen", 14),
-            ("Bookmarks\tCtrl+Shift+O", "bookmarks", 3),
-            ("Bookmark all tabs\tCtrl+Shift+D", "bookmarkAll", 16),
-            ("History\tCtrl+H", "history", 4),
-            ("Downloads\tCtrl+J", "downloads", 5),
-            ("Find in page\tCtrl+F", "find", 6),
-            ("Zoom in", "zoomIn", 7),
-            ("Zoom out", "zoomOut", 8),
-            ("Zoom 100%", "zoomReset", 9),
-            ("Mute tab\tCtrl+M", "mute", 17),
-            ("Print\tCtrl+P", "print", 10),
-            ("Sleep other tabs", "sleepOthers", 11),
-            ("Translate page", "translate", 13),
-            ("Extensions", "extensions", 15),
-            ("Settings", "settings", 12),
+    // Label tutup massal menyebut jumlah persis yang akan
+    // tertutup (Baldur); nol target itemnya tidak ditampilkan.
+    let others_label = if lang_en {
+        format!("Close {close_others} other tabs")
+    } else {
+        format!("Tutup {close_others} tab lain")
+    };
+    let right_label = if lang_en {
+        format!("Close {close_right} tabs to the right")
+    } else {
+        format!("Tutup {close_right} tab di kanan")
+    };
+    let mut items: Vec<(String, &str, u32)> = if lang_en {
+        vec![
+            ("New single-use tab\tCtrl+Shift+E".into(), "newSekaliPakai", 1),
+            ("New private tab\tCtrl+Shift+N".into(), "newPriv", 2),
+            ("Reopen closed tab\tCtrl+Shift+T".into(), "reopen", 14),
+            ("Bookmarks\tCtrl+Shift+O".into(), "bookmarks", 3),
+            ("Bookmark all tabs\tCtrl+Shift+D".into(), "bookmarkAll", 16),
+            ("History\tCtrl+H".into(), "history", 4),
+            ("Downloads\tCtrl+J".into(), "downloads", 5),
+            ("Find in page\tCtrl+F".into(), "find", 6),
+            ("Zoom in".into(), "zoomIn", 7),
+            ("Zoom out".into(), "zoomOut", 8),
+            ("Zoom 100%".into(), "zoomReset", 9),
+            ("Mute tab\tCtrl+M".into(), "mute", 17),
+            ("Print\tCtrl+P".into(), "print", 10),
+            ("Sleep other tabs".into(), "sleepOthers", 11),
+            ("Translate page".into(), "translate", 13),
+            ("Extensions".into(), "extensions", 15),
+            ("Settings".into(), "settings", 12),
         ]
     } else {
-        &[
-            ("Tab Sekali Pakai baru\tCtrl+Shift+E", "newSekaliPakai", 1),
-            ("Tab privat baru\tCtrl+Shift+N", "newPriv", 2),
-            ("Pulihkan tab tertutup\tCtrl+Shift+T", "reopen", 14),
-            ("Bookmark\tCtrl+Shift+O", "bookmarks", 3),
-            ("Bookmark semua tab\tCtrl+Shift+D", "bookmarkAll", 16),
-            ("Riwayat\tCtrl+H", "history", 4),
-            ("Unduhan\tCtrl+J", "downloads", 5),
-            ("Cari di halaman\tCtrl+F", "find", 6),
-            ("Zoom masuk", "zoomIn", 7),
-            ("Zoom keluar", "zoomOut", 8),
-            ("Zoom 100%", "zoomReset", 9),
-            ("Bisukan tab\tCtrl+M", "mute", 17),
-            ("Cetak\tCtrl+P", "print", 10),
-            ("Tidurkan tab lain", "sleepOthers", 11),
-            ("Terjemahkan halaman", "translate", 13),
-            ("Ekstensi", "extensions", 15),
-            ("Pengaturan", "settings", 12),
+        vec![
+            ("Tab Sekali Pakai baru\tCtrl+Shift+E".into(), "newSekaliPakai", 1),
+            ("Tab privat baru\tCtrl+Shift+N".into(), "newPriv", 2),
+            ("Pulihkan tab tertutup\tCtrl+Shift+T".into(), "reopen", 14),
+            ("Bookmark\tCtrl+Shift+O".into(), "bookmarks", 3),
+            ("Bookmark semua tab\tCtrl+Shift+D".into(), "bookmarkAll", 16),
+            ("Riwayat\tCtrl+H".into(), "history", 4),
+            ("Unduhan\tCtrl+J".into(), "downloads", 5),
+            ("Cari di halaman\tCtrl+F".into(), "find", 6),
+            ("Zoom masuk".into(), "zoomIn", 7),
+            ("Zoom keluar".into(), "zoomOut", 8),
+            ("Zoom 100%".into(), "zoomReset", 9),
+            ("Bisukan tab\tCtrl+M".into(), "mute", 17),
+            ("Cetak\tCtrl+P".into(), "print", 10),
+            ("Tidurkan tab lain".into(), "sleepOthers", 11),
+            ("Terjemahkan halaman".into(), "translate", 13),
+            ("Ekstensi".into(), "extensions", 15),
+            ("Pengaturan".into(), "settings", 12),
         ]
     };
-    for (label, _, id) in items {
+    if close_right > 0 {
+        items.insert(3, (right_label, "closeRight", 19));
+    }
+    if close_others > 0 {
+        items.insert(3, (others_label, "closeOthers", 18));
+    }
+    for (label, _, id) in &items {
         AppendMenuW(menu, MF_STRING, *id as usize, wide(label).as_ptr());
     }
     let mut pt = windows_sys::Win32::Foundation::POINT { x, y };
@@ -701,7 +719,25 @@ unsafe fn on_click(hwnd: HWND, x: i32, y: i32) {
                     4 => push_action(Action::Star),
                     5 => push_action(Action::SleepOthers),
                     6 => push_action(Action::Downloads),
-                    7 => show_menu(hwnd, r.left, r.bottom, snap.lang_en),
+                    7 => {
+                        // Jumlah target tutup massal persis aturan
+                        // close_tab_targets: sejenis tab aktif,
+                        // tersemat tidak ikut.
+                        let anchor_kind = snap.tabs.get(snap.active).map(|t| t.kind.as_str());
+                        let count = |right_only: bool| {
+                            snap.tabs
+                                .iter()
+                                .enumerate()
+                                .filter(|(i, t)| {
+                                    *i != snap.active
+                                        && (!right_only || *i > snap.active)
+                                        && Some(t.kind.as_str()) == anchor_kind
+                                        && !t.pinned
+                                })
+                                .count()
+                        };
+                        show_menu(hwnd, r.left, r.bottom, snap.lang_en, count(false), count(true))
+                    }
                     _ => {}
                 }
                 return;

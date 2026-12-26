@@ -856,14 +856,18 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             self.save_session();
         }
 
-        fn close_tab(&mut self, window: &tao::window::Window, index: usize, w: f64, h: f64) {
+        /// Buang satu tab tanpa mengaktifkan tab lain: renderer
+        /// dilepas lebih dulu, folder sekali-pakai dihapus sesudah
+        /// renderernya mati (Surtur), tab tidur tidak dibangunkan
+        /// hanya buat ditutup. Pemanggil yang mengurus tab aktif.
+        fn remove_tab_at(&mut self, index: usize) -> bool {
             if index >= self.tabs.len() {
-                return;
+                return false;
             }
             // Tab ter-pin tidak bisa ditutup (Ctrl+W maupun klik
             // × sama-sama lewat sini) sampai pin-nya dilepas.
             if self.tabs[index].pinned {
-                return;
+                return false;
             }
             let tab = self.tabs.remove(index);
             if can_reopen_tab(tab.kind.as_str(), &tab.url) {
@@ -896,6 +900,13 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                     }
                 });
             }
+            true
+        }
+
+        fn close_tab(&mut self, window: &tao::window::Window, index: usize, w: f64, h: f64) {
+            if !self.remove_tab_at(index) {
+                return;
+            }
             if self.tabs.is_empty() {
                 self.new_tab(window, Kind::Normal, HOME_URL, w, h, true);
                 return;
@@ -906,6 +917,32 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 self.active -= 1;
             }
             let active = self.active;
+            self.activate(window, active, w, h);
+            self.save_session();
+        }
+
+        /// Tutup tab lain / tab di kanan tab aktif dari menu.
+        /// Hanya tab sejenis dengan tab aktif yang ikut, tab
+        /// tersemat tidak pernah ikut (Athena/Baldur). Target
+        /// dibuang kanan ke kiri tanpa mengaktifkan apa pun di
+        /// tengah, jadi tab tidur tidak bangun dan tidak ada
+        /// proses baru; tab aktif dipertahankan persis dan
+        /// diaktifkan sekali di akhir. Nol target: diam saja.
+        fn close_other_tabs(&mut self, window: &tao::window::Window, right_only: bool, w: f64, h: f64) {
+            let kinds: Vec<&str> = self.tabs.iter().map(|t| t.kind.as_str()).collect();
+            let pinned: Vec<bool> = self.tabs.iter().map(|t| t.pinned).collect();
+            let targets = close_tab_targets(&kinds, &pinned, self.active, right_only);
+            if targets.is_empty() {
+                return;
+            }
+            let anchor_id = self.tabs[self.active].id;
+            for index in targets {
+                self.remove_tab_at(index);
+            }
+            if let Some(pos) = self.tabs.iter().position(|t| t.id == anchor_id) {
+                self.active = pos;
+            }
+            let active = self.active.min(self.tabs.len().saturating_sub(1));
             self.activate(window, active, w, h);
             self.save_session();
         }
@@ -1893,6 +1930,8 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 }
             }
             "reopen" => app.reopen_closed_tab(window, w, h),
+            "closeOthers" => app.close_other_tabs(window, false, w, h),
+            "closeRight" => app.close_other_tabs(window, true, w, h),
             "addr" => native::focus_addr(true),
             "bookmark" => app.toggle_bookmark_active(),
             "bookmarkAll" => app.bookmark_all_tabs(),
