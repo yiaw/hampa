@@ -271,6 +271,7 @@ window.ipc.postMessage(JSON.stringify({{src:'tab',id:{id},cmd:'shortcut',action:
         next_id: u64,
         panel: Panel,
         confirm_clear_history: bool,
+        confirm_clear_site_data: bool,
         ram: u64,
         downloads: Vec<Download>,
         closed: Vec<(String, String)>,
@@ -411,9 +412,22 @@ window.ipc.postMessage(JSON.stringify({{src:'tab',id:{id},cmd:'shortcut',action:
                     ok,
                 ));
             });
-            builder = builder.with_additional_browser_args(args).with_url(url);
+            let hapus_dulu = kind != Kind::SekaliPakai
+                && self.store.clear_site_data_pending();
+            builder = builder.with_additional_browser_args(args);
+            if !hapus_dulu {
+                builder = builder.with_url(url);
+            }
             match builder.build_as_child(window) {
                 Ok(view) => {
+                    if hapus_dulu {
+                        // Hapus dimulai sebelum navigasi pertama
+                        // dimulai, supaya situs tidak sempat tampil
+                        // dalam keadaan login lama.
+                        let _ = view.clear_all_browsing_data();
+                        let _ = self.store.take_clear_site_data_pending();
+                        let _ = view.load_url(url);
+                    }
                     if adblock {
                         install_adblock(&view);
                     }
@@ -700,6 +714,14 @@ window.ipc.postMessage(JSON.stringify({{src:'tab',id:{id},cmd:'shortcut',action:
                                 } else if en { "Clear browsing history for this profile only (cookies and cache are kept)".into() } else { "Hapus riwayat penjelajahan profil ini saja (cookie dan cache tetap tersimpan)".into() },
                                 format!("{} {}", self.store.history.len(), if en { "entries" } else { "entri" }),
                             ),
+                            (
+                                if self.confirm_clear_site_data {
+                                    if en { "Sure? Cookies, cache and site storage for this profile will be deleted: sites will sign you out and their offline data and local drafts will be lost. Click again to delete.".into() } else { "Yakin? Cookie, cache, dan penyimpanan situs profil ini akan dihapus: situs mengeluarkan kamu dan data offline serta draf lokal situs hilang. Klik lagi untuk menghapus.".into() }
+                                } else if self.store.clear_site_data_pending() {
+                                    if en { "Site data marked for deletion: it clears when the first site tab opens".into() } else { "Data situs ditandai buat dihapus: dibersihkan saat tab situs pertama dibuka".into() }
+                                } else if en { "Clear cookies, cache and site storage for this profile only (bookmarks and downloads are kept)".into() } else { "Hapus cookie, cache, dan penyimpanan situs profil ini saja (bookmark dan unduhan tetap tersimpan)".into() },
+                                self.store.settings.profile.clone(),
+                            ),
                         ],
                     )
                 }
@@ -760,11 +782,41 @@ window.ipc.postMessage(JSON.stringify({{src:'tab',id:{id},cmd:'shortcut',action:
                     } else {
                         self.confirm_clear_history = true;
                     }
+                    self.confirm_clear_site_data = false;
+                    return;
+                }
+                10 => {
+                    // Dua klik seperti hapus riwayat. WebView2
+                    // bersama (tab normal/privat) dibersihkan lewat
+                    // webview hidup pertama; tab Sekali Pakai punya
+                    // folder sendiri dan tidak ikut. Kalau belum ada
+                    // webview hidup (beranda native saja), tandai
+                    // dulu dan jalankan sebelum tab situs pertama
+                    // dimuat, jangan klaim sudah terhapus.
+                    if self.confirm_clear_site_data {
+                        self.confirm_clear_site_data = false;
+                        let hidup = self.tabs.iter().find(|t| {
+                            t.kind != Kind::SekaliPakai && t.view.is_some()
+                        });
+                        match hidup {
+                            Some(tab) => {
+                                if let Some(view) = &tab.view {
+                                    let _ = view.clear_all_browsing_data();
+                                }
+                                let _ = self.store.take_clear_site_data_pending();
+                            }
+                            None => self.store.mark_clear_site_data_pending(),
+                        }
+                    } else {
+                        self.confirm_clear_site_data = true;
+                    }
+                    self.confirm_clear_history = false;
                     return;
                 }
                 _ => return,
             }
             self.confirm_clear_history = false;
+            self.confirm_clear_site_data = false;
             self.store.settings = self.store.settings.clone().sanitized();
             self.store.save_settings();
         }
@@ -919,6 +971,7 @@ window.ipc.postMessage(JSON.stringify({{src:'tab',id:{id},cmd:'shortcut',action:
             next_id: 1,
             panel: Panel::None,
             confirm_clear_history: false,
+            confirm_clear_site_data: false,
             ram: 0,
             downloads: Vec::new(),
             closed: Vec::new(),

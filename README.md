@@ -50,6 +50,7 @@ Bookmarks and history are stored locally as JSON; a corrupted data file falls ba
 - Optional unpacked extensions: off by default. When enabled in Settings and Hampa is restarted, extension folders containing `manifest.json` under `%APPDATA%\Hampa\extensions` are loaded. Warning: unpacked extensions are unsigned and can read and change every page; only load folders from sources you trust.
 - Panels scroll with the mouse wheel; home cards and shortcuts use rounded native drawing.
 - Clear browsing history from Settings: the row shows how many entries the active profile holds, the first click asks for confirmation on the same row, and the second click deletes that profile's history file. Bookmarks, the tab session, downloads, cookies, and cache are not touched; the row label says so.
+- Clear cookies, cache, and site storage from Settings, with the same two-click confirmation. This signs sites out and removes their offline data and locally saved drafts for the active profile only; bookmarks and downloaded files are kept, and disposable tabs (their own folder) are not touched. If no site tab is open yet, the row says the deletion is marked and it runs before the first site tab loads, instead of claiming the data is already gone.
 
 ## Measured memory
 

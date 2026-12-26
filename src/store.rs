@@ -162,6 +162,29 @@ impl Store {
         n
     }
 
+    /// Penanda hapus data situs (cookie/cache) yang menunggu
+    /// WebView2 hidup: beranda native tidak pernah membuat
+    /// WebView2, jadi hapus dari pengaturan saat belum ada tab
+    /// situs tidak bisa langsung menyentuh data di disk. Penanda
+    /// disimpan per profil dan dijalankan sebelum tab situs
+    /// pertama dimuat, bukan diklaim sudah terhapus.
+    pub fn mark_clear_site_data_pending(&self) {
+        let _ = std::fs::create_dir_all(&self.dir);
+        let _ = std::fs::write(self.dir.join("clear-site-data-pending"), "1");
+    }
+    pub fn clear_site_data_pending(&self) -> bool {
+        self.dir.join("clear-site-data-pending").exists()
+    }
+    pub fn take_clear_site_data_pending(&self) -> bool {
+        let f = self.dir.join("clear-site-data-pending");
+        if f.exists() {
+            let _ = std::fs::remove_file(&f);
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn is_bookmarked(&self, url: &str) -> bool {
         self.bookmarks.iter().any(|b| b.url == url)
     }
@@ -195,6 +218,21 @@ mod tests {
         // file riwayat di disk ikut kosong, bukan cuma di memori
         let muat = Store::load(dir.clone());
         assert!(muat.history.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn penanda_hapus_data_situs_per_profil() {
+        let dir = std::env::temp_dir().join(format!("hampa-pending-{}", std::process::id()));
+        let s = Store { dir: dir.clone(), ..Default::default() };
+        assert!(!s.clear_site_data_pending());
+        s.mark_clear_site_data_pending();
+        // penanda bertahan sesudah aplikasi ditutup dan dibuka lagi
+        let muat = Store::load(dir.clone());
+        assert!(muat.clear_site_data_pending());
+        assert!(muat.take_clear_site_data_pending());
+        assert!(!muat.clear_site_data_pending());
+        assert!(!muat.take_clear_site_data_pending());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
