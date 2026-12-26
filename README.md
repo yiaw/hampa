@@ -10,6 +10,16 @@ A lightweight Windows browser with a space theme, built for 8 GB laptops: a smal
 
 The visual identity is deep space: a near-black blue background, static stars drawn once (no running animation), thin orbit lines, and a cyan accent. A light mode with the same blue accent is included.
 
+## Install (Windows)
+
+Download `hampa.exe` from the [latest release](https://github.com/yiaw/hampa/releases/latest), or run the one-line installer in PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/yiaw/hampa/main/install.ps1 | iex
+```
+
+Bookmarks and history are stored locally as JSON; a corrupted data file falls back to defaults instead of crashing.
+
 ## Features
 
 - Sleeping tabs: idle background tabs have their renderer shut down while the URL and title are kept, freeing their RAM. Click a tab to wake it.
