@@ -71,7 +71,13 @@ pub fn normalize_input_with(input: &str, engine: &str) -> String {
     if matches!(s, "hampa:home" | "hampa://home" | "hampa://beranda" | "beranda") {
         return HOME_URL.to_string();
     }
-    if s.starts_with("http://") || s.starts_with("https://") || s.starts_with("about:") {
+    if s.starts_with("http://") || s.starts_with("https://") {
+        return s.to_string();
+    }
+    // about: cuma about:blank yang diteruskan; about: lain tidak ada
+    // halamannya di Hampa (pengaturan panel native), jadi pencarian
+    // daripada halaman error WebView (audit Idun).
+    if s.eq_ignore_ascii_case("about:blank") {
         return s.to_string();
     }
     // Skema lain yang diketik (javascript:, data:, file:, view-source:,
@@ -92,6 +98,11 @@ pub fn normalize_input_with(input: &str, engine: &str) -> String {
 /// "example.com:8443") bukan skema: sesudah titik dua angka port.
 fn typed_scheme(s: &str) -> Option<&str> {
     let (scheme, rest) = s.split_once(':')?;
+    // user:pass@host: titik dua pertama itu pemisah kata sandi
+    // userinfo, bukan skema
+    if rest.split(['/', '?', '#']).next().unwrap_or("").contains('@') {
+        return None;
+    }
     if scheme.is_empty()
         || !scheme.chars().next().unwrap().is_ascii_alphabetic()
         || !scheme
@@ -138,7 +149,14 @@ fn host_scheme(s: &str) -> Option<&'static str> {
         return None;
     }
     let authority = s.split(['/', '?', '#']).next().unwrap_or("");
-    // userinfo tidak mengubah host-nya: user@example.com tetap host
+    // user@example.com tanpa port dan tanpa kata sandi itu alamat
+    // email, jadi pencarian (kasus Bragi). user:pass@host dan
+    // user@host:port tetap host beruserinfo.
+    if let Some((userinfo, sesudah)) = authority.rsplit_once('@') {
+        if !userinfo.contains(':') && !sesudah.contains(':') {
+            return None;
+        }
+    }
     let hostport = authority.rsplit('@').next().unwrap_or("");
     if hostport.is_empty() {
         return None;
@@ -936,7 +954,13 @@ mod tests {
         assert_eq!(normalize_input("example.com."), "https://example.com.");
         assert_eq!(normalize_input("sub.example.co.id"), "https://sub.example.co.id");
         assert_eq!(normalize_input("example.com:8443/x"), "https://example.com:8443/x");
-        assert_eq!(normalize_input("user@example.com"), "https://user@example.com");
+        assert_eq!(normalize_input("user@example.com"), cari("user@example.com"));
+        assert_eq!(normalize_input("user:pass@example.com"), "https://user:pass@example.com");
+        assert_eq!(normalize_input("user@localhost:3000"), "http://user@localhost:3000");
+        assert_eq!(normalize_input("about:blank"), "about:blank");
+        assert_eq!(normalize_input("about:config"), cari("about:config"));
+        assert_eq!(normalize_input("12:30"), cari("12:30"));
+        assert_eq!(normalize_input("::1"), cari("::1"));
         assert_eq!(normalize_input("localhost"), "http://localhost");
         assert_eq!(normalize_input("myserver:8080/panel"), "http://myserver:8080/panel");
         assert_eq!(normalize_input("127.0.0.1:3000"), "http://127.0.0.1:3000");
