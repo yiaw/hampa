@@ -105,6 +105,7 @@ struct Shared {
     brush_field: HBRUSH,
     find_mode: bool,
     panel_scroll: i32,
+    hover: (i32, i32),
 }
 
 thread_local! {
@@ -328,7 +329,8 @@ unsafe fn paint(hwnd: HWND, sh: &Shared) {
     // tab bar
     let tabs = tab_rects(w, snap.tabs.len(), scale);
     for (i, (tab, r)) in snap.tabs.iter().zip(tabs.iter()).enumerate() {
-        fill(mem, r, p.bg2);
+        let hovered = in_rect(r, sh.hover.0, sh.hover.1);
+        round_card(mem, r, if hovered && i != snap.active { p.field } else { p.bg2 }, p.line);
         if i == snap.active {
             let top = RECT { bottom: r.top + s(scale, 2), ..*r };
             fill(mem, &top, p.accent);
@@ -365,6 +367,9 @@ unsafe fn paint(hwnd: HWND, sh: &Shared) {
     let rects = toolbar_rects(w, scale);
     let glyphs = ["←", "→", "↻", "⌂"];
     for (i, g) in glyphs.iter().enumerate() {
+        if in_rect(&rects[i], sh.hover.0, sh.hover.1) {
+            round_card(mem, &rects[i], p.field, p.line);
+        }
         text(mem, &rects[i], g, p.fg, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
     }
     let er = edit_rect(w, scale);
@@ -756,6 +761,21 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             0
         }
         WM_ERASEBKGND => 1,
+        WM_MOUSEMOVE => {
+            let x = (lparam & 0xffff) as i16 as i32;
+            let y = ((lparam >> 16) & 0xffff) as i16 as i32;
+            let changed = SHARED.with(|cell| {
+                cell.borrow_mut().as_mut().map(|sh| {
+                    let c = sh.hover != (x, y) && y < s(sh.snap.scale, CHROME_H);
+                    sh.hover = (x, y);
+                    c
+                }).unwrap_or(false)
+            });
+            if changed {
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+            }
+            0
+        }
         WM_MOUSEWHEEL => {
             let delta = ((wparam >> 16) & 0xffff) as i16 as i32;
             SHARED.with(|cell| {
@@ -916,6 +936,7 @@ pub fn install(hwnd_isize: isize, scale: f64, wake: Box<dyn Fn()>) {
                 brush_field: CreateSolidBrush(palette(true).field),
                 find_mode: false,
                 panel_scroll: 0,
+                hover: (-1, -1),
             });
         });
         SetFocus(edit);

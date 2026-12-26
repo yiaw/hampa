@@ -152,6 +152,16 @@ impl Store {
         export_bookmarks_html(&pairs, add_date)
     }
 
+    /// Hapus semua riwayat profil ini dan simpan. Bookmark,
+    /// pengaturan, dan sesi tab tidak disentuh. Mengembalikan
+    /// jumlah entri yang terhapus.
+    pub fn clear_history(&mut self) -> usize {
+        let n = self.history.len();
+        self.history.clear();
+        self.save_history();
+        n
+    }
+
     pub fn is_bookmarked(&self, url: &str) -> bool {
         self.bookmarks.iter().any(|b| b.url == url)
     }
@@ -170,6 +180,22 @@ mod tests {
         s.add_history("Home", "data:text/html;base64,AAAA", 4);
         assert_eq!(s.history.len(), 1);
         assert_eq!(s.history[0].title, "A2");
+    }
+
+    #[test]
+    fn hapus_riwayat_tidak_menyentuh_bookmark() {
+        let dir = std::env::temp_dir().join(format!("hampa-clear-{}", std::process::id()));
+        let mut s = Store { dir: dir.clone(), ..Default::default() };
+        s.add_history("A", "https://a.com", 1);
+        s.add_history("B", "https://b.com", 2);
+        s.toggle_bookmark("A", "https://a.com");
+        assert_eq!(s.clear_history(), 2);
+        assert!(s.history.is_empty());
+        assert_eq!(s.bookmarks.len(), 1);
+        // file riwayat di disk ikut kosong, bukan cuma di memori
+        let muat = Store::load(dir.clone());
+        assert!(muat.history.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

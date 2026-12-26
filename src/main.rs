@@ -270,6 +270,7 @@ window.ipc.postMessage(JSON.stringify({{src:'tab',id:{id},cmd:'shortcut',action:
         active: usize,
         next_id: u64,
         panel: Panel,
+        confirm_clear_history: bool,
         ram: u64,
         downloads: Vec<Download>,
         closed: Vec<(String, String)>,
@@ -693,6 +694,12 @@ window.ipc.postMessage(JSON.stringify({{src:'tab',id:{id},cmd:'shortcut',action:
                             (if en { "Block ads/trackers" } else { "Blokir iklan/tracker" }.into(), on(s.adblock)),
                             (if en { "Profile (applies on restart)" } else { "Profil (berlaku sesudah dibuka ulang)" }.into(), s.profile.clone()),
                             (if en { "Extensions (unpacked, restart)" } else { "Ekstensi (folder unpacked, buka ulang)" }.into(), on(s.extensions)),
+                            (
+                                if self.confirm_clear_history {
+                                    if en { "Clear history: click again to confirm" } else { "Hapus riwayat: klik lagi buat konfirmasi" }.into()
+                                } else if en { "Clear browsing history".into() } else { "Hapus riwayat penjelajahan".into() },
+                                format!("{} {}", self.store.history.len(), if en { "entries" } else { "entri" }),
+                            ),
                         ],
                     )
                 }
@@ -742,8 +749,22 @@ window.ipc.postMessage(JSON.stringify({{src:'tab',id:{id},cmd:'shortcut',action:
                     let _ = std::fs::write(app_dir().join("profile.txt"), &s.profile);
                 }
                 8 => s.extensions = !s.extensions,
+                9 => {
+                    // Dua klik: klik pertama minta konfirmasi di
+                    // baris yang sama, klik kedua benar-benar hapus.
+                    // Riwayat profil aktif saja; bookmark dan sesi
+                    // tab tidak disentuh.
+                    if self.confirm_clear_history {
+                        self.store.clear_history();
+                        self.confirm_clear_history = false;
+                    } else {
+                        self.confirm_clear_history = true;
+                    }
+                    return;
+                }
                 _ => return,
             }
+            self.confirm_clear_history = false;
             self.store.settings = self.store.settings.clone().sanitized();
             self.store.save_settings();
         }
@@ -897,6 +918,7 @@ window.ipc.postMessage(JSON.stringify({{src:'tab',id:{id},cmd:'shortcut',action:
             active: 0,
             next_id: 1,
             panel: Panel::None,
+            confirm_clear_history: false,
             ram: 0,
             downloads: Vec::new(),
             closed: Vec::new(),
