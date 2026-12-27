@@ -912,6 +912,13 @@ pub struct Settings {
     pub idle_sleep_minutes: u64,
     pub profile: String,
     pub extensions: bool,
+    /// Simpan kata sandi + isi otomatis formulir lewat
+    /// penyimpanan profil WebView2 sendiri (Hampa tidak
+    /// menyimpan kata sandi sendiri). Hanya tab normal yang
+    /// mengikuti sakelar ini; tab privat dan Sekali Pakai
+    /// selalu mati (password_autofill_enabled). Mematikan
+    /// tidak menghapus yang sudah tersimpan.
+    pub password_autofill: bool,
     /// Mesin pencari address bar: duckduckgo/bing/google/brave.
     pub search_engine: String,
     /// Folder ekstensi yang dimatikan per satu (panel Ekstensi).
@@ -939,6 +946,7 @@ impl Default for Settings {
             idle_sleep_minutes: 10,
             profile: "Utama".into(),
             extensions: false,
+            password_autofill: true,
             search_engine: "duckduckgo".into(),
             disabled_extensions: Vec::new(),
             site_zoom: Vec::new(),
@@ -1114,6 +1122,15 @@ impl Settings {
     }
 }
 
+/// Simpan kata sandi + isi otomatis formulir boleh jalan di
+/// tab ini? Hanya tab normal yang mengikuti sakelar profil;
+/// tab privat, Sekali Pakai, dan jenis asing selalu mati apa
+/// pun sakelarnya, jadi tab privat tidak pernah membalik
+/// sakelar profil dan tidak pernah menyimpan/mengisi. Nilai
+/// kind persis Kind::as_str di main.rs.
+pub fn password_autofill_enabled(setting: bool, kind: &str) -> bool {
+    setting && kind == "normal"
+}
 
 /// Satu ekstensi unpacked yang terpasang di folder extensions.
 #[derive(Debug, Clone, PartialEq)]
@@ -2443,6 +2460,30 @@ mod tests {
         assert!(s2.browser_args().contains("SpareRendererForSitePerProcess"));
         assert!(!Settings::default().browser_args().is_empty());
         assert_eq!(Settings::default().accent(), ACCENT_DARK);
+    }
+
+    #[test]
+    fn kata_sandi_autofill_hanya_tab_normal_ikut_sakelar() {
+        // tab normal mengikuti sakelar profil dua arah
+        assert!(password_autofill_enabled(true, "normal"));
+        assert!(!password_autofill_enabled(false, "normal"));
+        // privat dan Sekali Pakai selalu mati, sakelar ON pun
+        assert!(!password_autofill_enabled(true, "private"));
+        assert!(!password_autofill_enabled(true, "sekali-pakai"));
+        assert!(!password_autofill_enabled(false, "private"));
+        assert!(!password_autofill_enabled(false, "sekali-pakai"));
+        // jenis asing/kosong tidak pernah ikut menyala
+        assert!(!password_autofill_enabled(true, "asing"));
+        assert!(!password_autofill_enabled(true, ""));
+        // bawaan menyala; settings lama tanpa field = menyala,
+        // nilai eksplisit false tetap dihormati sesudah sanitized
+        assert!(Settings::default().password_autofill);
+        let lama: Settings = serde_json::from_str("{}").unwrap();
+        assert!(lama.password_autofill);
+        assert!(lama.sanitized().password_autofill);
+        let mati: Settings =
+            serde_json::from_str(r#"{"password_autofill":false}"#).unwrap();
+        assert!(!mati.sanitized().password_autofill);
     }
 
     #[test]

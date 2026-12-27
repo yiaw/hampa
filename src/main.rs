@@ -306,6 +306,31 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
         }
     }
 
+    /// Simpan kata sandi + isi otomatis formulir satu webview
+    /// lewat ICoreWebView2Settings4 bawaan WebView2: penyimpanan
+    /// profil WebView2 sendiri yang bekerja, Hampa tidak
+    /// menyimpan kata sandi buatan sendiri dan tidak ada proses
+    /// atau renderer baru. Pengaturan per webview, jadi tab
+    /// privat/Sekali Pakai yang dipaksa mati tidak membalik
+    /// sakelar profil. Mematikan menghentikan simpan dan isi
+    /// otomatis berikutnya, termasuk di tab yang sudah hidup,
+    /// tanpa menghapus yang sudah tersimpan. Nilai enabled
+    /// selalu hasil password_autofill_enabled di logic.rs.
+    fn apply_password_autofill(view: &WebView, enabled: bool) {
+        use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Settings4;
+        use windows_core::Interface;
+        unsafe {
+            if let Ok(settings) = view
+                .webview()
+                .Settings()
+                .and_then(|s| s.cast::<ICoreWebView2Settings4>())
+            {
+                let _ = settings.SetIsPasswordAutosaveEnabled(enabled);
+                let _ = settings.SetIsGeneralAutofillEnabled(enabled);
+            }
+        }
+    }
+
     /// Token permintaan favicon monotonik global. Navigasi beda
     /// origin menaikkan watermark tab ke nilai sekarang, jadi
     /// hasil permintaan yang sedang terbang selalu basi.
@@ -793,10 +818,17 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             builder = builder
                 .with_additional_browser_args(args)
                 .with_browser_extensions_enabled(self.store.settings.extensions);
-            let tunda_url = hapus_dulu || !ext_dirs.is_empty();
-            if !tunda_url {
-                builder = builder.with_url(url);
-            }
+            // URL selalu ditunda sampai sesudah build, seperti
+            // jalur ekstensi/hapus data: sakelar kata sandi dan
+            // autofill diterapkan dulu sebelum navigasi pertama
+            // dimulai, supaya sakelar mati (atau tab privat/
+            // Sekali Pakai yang selalu mati) tidak telanjur
+            // mengisi otomatis di muatan pertama. Tab tidur yang
+            // bangun lewat sini ikut nilai sakelar terbaru.
+            let autofill = password_autofill_enabled(
+                self.store.settings.password_autofill,
+                kind.as_str(),
+            );
             match builder.build_as_child(window) {
                 Ok(view) => {
                     if hapus_dulu {
@@ -810,9 +842,8 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                         install_extensions(&view, &ext_dirs);
                         self.extensions_loaded = true;
                     }
-                    if tunda_url {
-                        let _ = view.load_url(url);
-                    }
+                    apply_password_autofill(&view, autofill);
+                    let _ = view.load_url(url);
                     if adblock {
                         install_adblock(&view);
                     }
@@ -2001,6 +2032,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                             (if en { "Profile (applies on restart)" } else { "Profil (berlaku sesudah dibuka ulang)" }.into(), s.profile.clone()),
                             (if en { "Extensions (unpacked, restart)" } else { "Ekstensi (folder unpacked, buka ulang)" }.into(), on(s.extensions)),
                             (if en { "Manage extensions (install, permissions, on/off per extension)" } else { "Kelola ekstensi (pasang, izin, aktif/nonaktif per ekstensi)" }.into(), format!("{} {}", scan_extensions().len(), if en { "installed" } else { "terpasang" })),
+                            (if en { "Save passwords and autofill forms (private and Single-use tabs are always off; turning this off does not delete what is already saved)" } else { "Simpan kata sandi dan isi otomatis formulir (tab privat dan Sekali Pakai selalu mati; mematikan tidak menghapus yang sudah tersimpan)" }.into(), on(s.password_autofill)),
                             (
                                 if self.confirm_clear_history {
                                     if en { "Sure? This profile's history will be permanently deleted. Click again to delete.".into() } else { "Yakin? Riwayat profil aktif akan dihapus permanen. Klik lagi untuk menghapus.".into() }
@@ -2061,6 +2093,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
         }
 
         fn cycle_setting(&mut self, row: usize) {
+            let mut apply_autofill = false;
             let s = &mut self.store.settings;
             match row {
                 0 => s.dark = !s.dark,
@@ -2108,6 +2141,10 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                     return;
                 }
                 11 => {
+                    s.password_autofill = !s.password_autofill;
+                    apply_autofill = true;
+                }
+                12 => {
                     // Dua klik: klik pertama minta konfirmasi di
                     // baris yang sama, klik kedua benar-benar hapus.
                     // Riwayat profil aktif saja; bookmark dan sesi
@@ -2121,7 +2158,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                     self.confirm_clear_site_data = false;
                     return;
                 }
-                12 => {
+                13 => {
                     // Dua klik seperti hapus riwayat. WebView2
                     // bersama (tab normal/privat) dibersihkan lewat
                     // webview hidup pertama; tab Sekali Pakai punya
@@ -2155,6 +2192,23 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             self.confirm_clear_site_data = false;
             self.store.settings = self.store.settings.clone().sanitized();
             self.store.save_settings();
+            if apply_autofill {
+                // Berlaku langsung ke semua webview hidup tanpa
+                // reload dan tanpa proses baru: tab normal ikut
+                // sakelar (mematikan menghentikan isi otomatis
+                // tab lama juga), privat/Sekali Pakai dipaksa
+                // mati. Tab tidur tidak dibangunkan; bangunnya
+                // lewat make_view membaca nilai terbaru.
+                let setting = self.store.settings.password_autofill;
+                for tab in &self.tabs {
+                    if let Some(view) = &tab.view {
+                        apply_password_autofill(
+                            view,
+                            password_autofill_enabled(setting, tab.kind.as_str()),
+                        );
+                    }
+                }
+            }
         }
 
         fn sync(&self) {
