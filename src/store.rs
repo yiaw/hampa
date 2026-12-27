@@ -45,6 +45,30 @@ pub struct SessionTab {
     pub group: Option<String>,
 }
 
+/// Keadaan awal profil ini saat aplikasi dibuka: sesi
+/// sebelumnya tidak ditutup bersih (crash), sesi dipulihkan
+/// dari cadangan, atau berkas sesi rusak dua-duanya. Dipakai
+/// buat pemberitahuan sekali per launch; penanda profil lain
+/// tidak pernah dibaca di sini.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StartupInfo {
+    pub crashed: bool,
+    pub from_backup: bool,
+    pub corrupt: bool,
+}
+
+/// Penanda berjalan per profil: isinya run id + waktu saja,
+/// tanpa URL/judul. Ada saat start = sesi sebelumnya tidak
+/// ditutup bersih, kecuali isinya tanda clean (hapus penanda
+/// saat tutup bersih gagal; start berikutnya tetap bersih
+/// dan hapusnya diulang).
+const RUNNING_MARKER: &str = "running";
+const SESSION_BACKUP: &str = "session.json.bak";
+const SESSION_CORRUPT: &str = "session.json.corrupt";
+/// Cadangan session.json diputar paling sering sekali per
+/// 5 menit, plus saat tutup bersih.
+const BACKUP_MIN_INTERVAL_SECS: u64 = 300;
+
 #[derive(Debug, Default)]
 pub struct Store {
     pub dir: PathBuf,
@@ -52,6 +76,91 @@ pub struct Store {
     pub bookmarks: Vec<Bookmark>,
     pub history: Vec<HistoryEntry>,
     pub session: Session,
+    pub startup: StartupInfo,
+    /// Waktu cadangan sesi terakhir diputar (unix). Di awal
+    /// launch dianggap baru saja diputar, jadi cadangan sesi
+    /// sebelumnya tidak ditimpa simpan-simpan awal restore
+    /// yang isinya masih parsial; tutup bersih tetap memaksa.
+    last_backup_unix: u64,
+}
+
+/// Isi penanda lama berarti crash? Tidak ada penanda atau
+/// tanda clean berarti tutup bersih sebelumnya.
+fn marker_means_crash(content: Option<&str>) -> bool {
+    match content {
+        None => false,
+        Some(c) => !c.trim_start().starts_with("clean"),
+    }
+}
+
+/// Cadangan hanya diputar bila isinya benar-benar berubah
+/// dan jeda minimum lewat, atau dipaksa saat tutup bersih.
+fn should_rotate_backup(now: u64, last_backup_unix: u64, changed: bool, force: bool) -> bool {
+    changed
+        && (force
+            || last_backup_unix == 0
+            || now.saturating_sub(last_backup_unix) >= BACKUP_MIN_INTERVAL_SECS)
+}
+
+/// Pemberitahuan awal sekali per launch, pendek buat toast
+/// chrome native. None = start bersih tanpa masalah sesi.
+pub fn startup_notice(info: StartupInfo, restored_tabs: usize, lang: &str) -> Option<&'static str> {
+    let en = lang == "en";
+    if info.corrupt {
+        Some(if en {
+            "Session file damaged"
+        } else {
+            "Berkas sesi rusak"
+        })
+    } else if info.from_backup && info.crashed {
+        Some(if en {
+            "Crash: session from backup"
+        } else {
+            "Crash: sesi dari cadangan"
+        })
+    } else if info.from_backup {
+        Some(if en {
+            "Session restored from backup"
+        } else {
+            "Sesi dipulihkan dari cadangan"
+        })
+    } else if info.crashed && restored_tabs > 0 {
+        Some(if en {
+            "Session restored after a crash"
+        } else {
+            "Sesi dipulihkan sesudah crash"
+        })
+    } else if info.crashed {
+        Some(if en {
+            "Hampa did not close cleanly"
+        } else {
+            "Hampa tidak ditutup bersih"
+        })
+    } else {
+        None
+    }
+}
+
+fn now_unix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Tulis kecil atomik: berkas sementara di folder sama lalu
+/// rename, jadi pembaca tidak pernah melihat isi separuh.
+fn write_text_atomic(path: &Path, text: &str) -> bool {
+    if let Some(parent) = path.parent() {
+        if std::fs::create_dir_all(parent).is_err() {
+            return false;
+        }
+    }
+    let tmp = path.with_file_name(format!(
+        "{}.tmp",
+        path.file_name().unwrap_or_default().to_string_lossy()
+    ));
+    std::fs::write(&tmp, text).is_ok() && std::fs::rename(&tmp, path).is_ok()
 }
 
 fn read_json<T: for<'de> Deserialize<'de> + Default>(path: &Path) -> T {
@@ -73,8 +182,66 @@ fn write_json<T: Serialize>(path: &Path, value: &T) {
     }
 }
 
+/// Muat sesi: utama sah dipakai; utama rusak memakai
+/// cadangan sah (from_backup); dua-duanya rusak mulai sesi
+/// kosong (corrupt) tanpa mengarang tab. Berkas utama rusak
+/// dikarantina maks satu salinan, tidak dihapus diam-diam;
+/// slot karantina sudah terisi berarti berkas rusak dibiarkan
+/// dan pemanggil memberi tahu sekali. Utama tidak ada sama
+/// sekali = profil baru, bukan kerusakan.
+fn load_session(dir: &Path) -> (Session, bool, bool) {
+    let primary = dir.join("session.json");
+    let text = match std::fs::read_to_string(&primary) {
+        Ok(t) => t,
+        Err(_) if !primary.exists() => return (Session::default(), false, false),
+        Err(_) => String::new(),
+    };
+    if let Ok(session) = serde_json::from_str::<Session>(&text) {
+        return (session, false, false);
+    }
+    let quarantine = dir.join(SESSION_CORRUPT);
+    if !quarantine.exists() {
+        let _ = std::fs::rename(&primary, &quarantine);
+    }
+    match std::fs::read_to_string(dir.join(SESSION_BACKUP))
+        .ok()
+        .and_then(|t| serde_json::from_str::<Session>(&t).ok())
+    {
+        Some(session) => (session, true, false),
+        None => (Session::default(), false, true),
+    }
+}
+
 impl Store {
     pub fn load(dir: PathBuf) -> Self {
+        let _ = std::fs::create_dir_all(&dir);
+        // Urutan start: baca penanda lama, tulis penanda run
+        // baru, baru muat sesi. Penanda gagal ditulis berarti
+        // lanjut tanpa deteksi crash, browsing tidak diblokir
+        // dan tidak ada retry berputar.
+        let marker = dir.join(RUNNING_MARKER);
+        let old_marker = if marker.exists() {
+            Some(std::fs::read_to_string(&marker).unwrap_or_default())
+        } else {
+            None
+        };
+        let crashed = marker_means_crash(old_marker.as_deref());
+        if old_marker
+            .as_deref()
+            .is_some_and(|c| c.trim_start().starts_with("clean"))
+        {
+            // Hapus penanda clean yang tertinggal diulang;
+            // penanda run baru di bawah menimpanya juga bila
+            // hapus ini gagal lagi.
+            let _ = std::fs::remove_file(&marker);
+        }
+        let now = now_unix();
+        let _ = write_text_atomic(
+            &marker,
+            &format!("run {}-{}\n{}\n", std::process::id(), now, now),
+        );
+        let (session, from_backup, corrupt) = load_session(&dir);
+        let last_backup_unix = now;
         // parse_settings toleran per entri site_zoom rusak
         // (termasuk token NaN/Infinity), bukan default se-file.
         let settings = std::fs::read_to_string(dir.join("settings.json"))
@@ -84,7 +251,13 @@ impl Store {
             settings,
             bookmarks: read_json(&dir.join("bookmarks.json")),
             history: read_json(&dir.join("history.json")),
-            session: read_json(&dir.join("session.json")),
+            session,
+            startup: StartupInfo {
+                crashed,
+                from_backup,
+                corrupt,
+            },
+            last_backup_unix,
             dir,
         }
     }
@@ -98,8 +271,56 @@ impl Store {
     pub fn save_history(&self) {
         write_json(&self.dir.join("history.json"), &self.history);
     }
-    pub fn save_session(&self) {
-        write_json(&self.dir.join("session.json"), &self.session);
+    pub fn save_session(&mut self) {
+        self.save_session_at(now_unix(), false);
+    }
+
+    /// Tutup bersih: simpan sesi (cadangan diputar paksa bila
+    /// berubah), lalu tandai penanda clean dan hapus. Hapus
+    /// gagal tapi tanda clean ada berarti start berikutnya
+    /// bersih dan hapusnya diulang, bukan crash palsu.
+    pub fn save_session_clean(&mut self) {
+        self.save_session_at(now_unix(), true);
+        self.mark_clean_shutdown();
+    }
+
+    /// Tandai tutup bersih tanpa menyimpan sesi; buat jalur
+    /// gagal start sebelum sesi dimuat tampil.
+    pub fn mark_clean_shutdown(&self) {
+        if self.dir.as_os_str().is_empty() {
+            return;
+        }
+        let marker = self.dir.join(RUNNING_MARKER);
+        if !write_text_atomic(&marker, "clean\n") {
+            let _ = std::fs::remove_file(&marker);
+            return;
+        }
+        let _ = std::fs::remove_file(&marker);
+    }
+
+    fn save_session_at(&mut self, now: u64, force_backup: bool) {
+        if self.dir.as_os_str().is_empty() {
+            return;
+        }
+        let Ok(text) = serde_json::to_string_pretty(&self.session) else {
+            return;
+        };
+        // Utama ditulis atomik dulu; cadangan hanya diputar
+        // dari isi utama sah yang baru tertulis itu, bila
+        // isinya berubah dari cadangan sekarang dan jeda
+        // 5 menit lewat (atau tutup bersih). Bukan tiap
+        // save_session, jadi disk dan RAM tetap hemat dan
+        // tidak ada proses/renderer baru.
+        if !write_text_atomic(&self.dir.join("session.json"), &text) {
+            return;
+        }
+        let backup = self.dir.join(SESSION_BACKUP);
+        let changed = std::fs::read_to_string(&backup).ok().as_deref() != Some(text.as_str());
+        if should_rotate_backup(now, self.last_backup_unix, changed, force_backup)
+            && write_text_atomic(&backup, &text)
+        {
+            self.last_backup_unix = now;
+        }
     }
 
     pub fn add_history(&mut self, title: &str, url: &str, at_unix: u64) {
@@ -379,5 +600,243 @@ mod tests {
         assert_eq!(s.bookmarks.len(), 2);
         assert_eq!(s.bookmarks[1].title, "Baru");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn sesi_satu_tab(url: &str) -> Session {
+        Session {
+            tabs: vec![SessionTab {
+                title: "T".into(),
+                url: url.into(),
+                pinned: false,
+                muted: false,
+                group: None,
+            }],
+            active: 0,
+            collapsed_groups: Vec::new(),
+        }
+    }
+
+    fn dir_tes(nama: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("hampa-{nama}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn penanda_crash_dan_clean() {
+        assert!(!marker_means_crash(None));
+        assert!(!marker_means_crash(Some("clean\n")));
+        assert!(marker_means_crash(Some("run 123-456\n456\n")));
+        assert!(marker_means_crash(Some("")));
+    }
+
+    #[test]
+    fn rotasi_cadangan_berubah_jeda_dan_paksa() {
+        // belum pernah dicadangkan: putar
+        assert!(should_rotate_backup(1_000, 0, true, false));
+        // isi sama: tidak pernah, termasuk paksa tutup bersih
+        assert!(!should_rotate_backup(1_000, 0, false, false));
+        assert!(!should_rotate_backup(9_999, 1_000, false, true));
+        // berubah tapi jeda 5 menit belum lewat: tahan
+        assert!(!should_rotate_backup(1_299, 1_000, true, false));
+        assert!(should_rotate_backup(1_300, 1_000, true, false));
+        // tutup bersih memaksa walau jeda belum lewat
+        assert!(should_rotate_backup(1_010, 1_000, true, true));
+    }
+
+    #[test]
+    fn pemberitahuan_awal_sekali_dan_jujur() {
+        let bersih = StartupInfo::default();
+        assert_eq!(startup_notice(bersih, 3, "id"), None);
+        let crash = StartupInfo { crashed: true, ..Default::default() };
+        assert_eq!(
+            startup_notice(crash, 3, "id"),
+            Some("Sesi dipulihkan sesudah crash")
+        );
+        // crash sesi kosong: tetap diberitahu, tanpa tab karangan
+        assert_eq!(
+            startup_notice(crash, 0, "id"),
+            Some("Hampa tidak ditutup bersih")
+        );
+        let cadangan = StartupInfo { from_backup: true, ..Default::default() };
+        assert_eq!(
+            startup_notice(cadangan, 2, "en"),
+            Some("Session restored from backup")
+        );
+        let crash_cadangan = StartupInfo { crashed: true, from_backup: true, corrupt: false };
+        assert_eq!(
+            startup_notice(crash_cadangan, 2, "id"),
+            Some("Crash: sesi dari cadangan")
+        );
+        let rusak = StartupInfo { crashed: true, from_backup: false, corrupt: true };
+        assert_eq!(startup_notice(rusak, 0, "id"), Some("Berkas sesi rusak"));
+    }
+
+    #[test]
+    fn crash_terdeteksi_tab_pulih_tutup_bersih_bersih() {
+        let dir = dir_tes("crash");
+        std::fs::write(
+            dir.join("session.json"),
+            serde_json::to_string(&sesi_satu_tab("https://a.example")).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(dir.join(RUNNING_MARKER), "run 1-2\n2\n").unwrap();
+        let mut s = Store::load(dir.clone());
+        assert!(s.startup.crashed);
+        assert_eq!(s.session.tabs.len(), 1);
+        assert_eq!(s.session.tabs[0].url, "https://a.example");
+        // penanda run baru: run id + waktu saja, tanpa URL/judul
+        let penanda = std::fs::read_to_string(dir.join(RUNNING_MARKER)).unwrap();
+        assert!(penanda.starts_with("run "));
+        assert!(!penanda.contains("a.example"));
+        // tutup bersih menghapus penanda, start berikut bersih
+        s.save_session_clean();
+        assert!(!dir.join(RUNNING_MARKER).exists());
+        let s2 = Store::load(dir.clone());
+        assert!(!s2.startup.crashed);
+        assert_eq!(s2.session.tabs.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tanda_clean_tertinggal_bukan_crash_palsu() {
+        // hapus penanda saat tutup bersih gagal, tanda clean
+        // tertinggal: start berikut bersih, bukan crash palsu
+        let dir = dir_tes("clean-tertinggal");
+        std::fs::write(dir.join(RUNNING_MARKER), "clean\n").unwrap();
+        let s = Store::load(dir.clone());
+        assert!(!s.startup.crashed);
+        // penanda run baru sudah menggantikan tanda clean lama
+        let penanda = std::fs::read_to_string(dir.join(RUNNING_MARKER)).unwrap();
+        assert!(penanda.starts_with("run "));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn utama_rusak_pakai_cadangan_dan_karantina_satu() {
+        let dir = dir_tes("cadangan");
+        std::fs::write(dir.join("session.json"), "{rusak").unwrap();
+        std::fs::write(
+            dir.join(SESSION_BACKUP),
+            serde_json::to_string(&sesi_satu_tab("https://cadangan.example")).unwrap(),
+        )
+        .unwrap();
+        let s = Store::load(dir.clone());
+        assert!(s.startup.from_backup);
+        assert!(!s.startup.corrupt);
+        assert_eq!(s.session.tabs[0].url, "https://cadangan.example");
+        // berkas rusak dikarantina, tidak dihapus diam-diam
+        assert_eq!(
+            std::fs::read_to_string(dir.join(SESSION_CORRUPT)).unwrap(),
+            "{rusak"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dua_duanya_rusak_mulai_kosong_karantina_tetap_satu() {
+        let dir = dir_tes("rusak-dua");
+        std::fs::write(dir.join("session.json"), "{rusak-1").unwrap();
+        std::fs::write(dir.join(SESSION_BACKUP), "{rusak-2").unwrap();
+        let s = Store::load(dir.clone());
+        assert!(s.startup.corrupt);
+        assert!(s.session.tabs.is_empty());
+        assert_eq!(
+            std::fs::read_to_string(dir.join(SESSION_CORRUPT)).unwrap(),
+            "{rusak-1"
+        );
+        // rusak lagi saat slot karantina terisi: salinan lama
+        // tetap satu-satunya, tidak ditumpuk/ditimpa diam-diam
+        std::fs::write(dir.join("session.json"), "{rusak-3").unwrap();
+        let s2 = Store::load(dir.clone());
+        assert!(s2.startup.corrupt);
+        assert_eq!(
+            std::fs::read_to_string(dir.join(SESSION_CORRUPT)).unwrap(),
+            "{rusak-1"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cadangan_diputar_berjeda_bukan_tiap_simpan() {
+        let dir = dir_tes("rotasi");
+        let mut s = Store::load(dir.clone());
+        // jam tes dikendalikan manual, bukan waktu launch asli
+        s.last_backup_unix = 0;
+        s.session = sesi_satu_tab("https://a.example");
+        s.save_session_at(10_000, false);
+        let cadangan = || std::fs::read_to_string(dir.join(SESSION_BACKUP)).unwrap();
+        assert!(cadangan().contains("a.example"));
+        // berubah dalam jeda 5 menit: cadangan tidak diputar
+        s.session = sesi_satu_tab("https://b.example");
+        s.save_session_at(10_060, false);
+        assert!(cadangan().contains("a.example"));
+        // jeda lewat: diputar ke isi terbaru
+        s.save_session_at(10_300, false);
+        assert!(cadangan().contains("b.example"));
+        // isi sama tidak memutar dan tidak menggeser jeda
+        s.save_session_at(10_900, false);
+        assert_eq!(s.last_backup_unix, 10_300);
+        // tutup bersih memaksa walau jeda belum lewat
+        s.session = sesi_satu_tab("https://c.example");
+        s.save_session_at(10_360, true);
+        assert!(cadangan().contains("c.example"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cadangan_sesi_sebelumnya_tidak_ditimpa_awal_restore() {
+        let dir = dir_tes("cadangan-awal");
+        std::fs::write(
+            dir.join(SESSION_BACKUP),
+            serde_json::to_string(&sesi_satu_tab("https://lama.example")).unwrap(),
+        )
+        .unwrap();
+        let mut s = Store::load(dir.clone());
+        // simpan awal restore yang parsial tidak memutar cadangan
+        s.session = sesi_satu_tab("https://parsial.example");
+        s.save_session();
+        assert!(
+            std::fs::read_to_string(dir.join(SESSION_BACKUP))
+                .unwrap()
+                .contains("lama.example")
+        );
+        // tutup bersih tetap memutar ke isi final
+        s.save_session_clean();
+        assert!(
+            std::fs::read_to_string(dir.join(SESSION_BACKUP))
+                .unwrap()
+                .contains("parsial.example")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn penanda_profil_lain_tidak_memengaruhi_profil_aktif() {
+        let aktif = dir_tes("profil-aktif");
+        let lain = dir_tes("profil-lain");
+        std::fs::write(lain.join(RUNNING_MARKER), "run 9-9\n9\n").unwrap();
+        let s = Store::load(aktif.clone());
+        assert!(!s.startup.crashed);
+        // penanda profil lain tidak dihapus diam-diam
+        assert_eq!(
+            std::fs::read_to_string(lain.join(RUNNING_MARKER)).unwrap(),
+            "run 9-9\n9\n"
+        );
+        let _ = std::fs::remove_dir_all(&aktif);
+        let _ = std::fs::remove_dir_all(&lain);
+    }
+
+    #[test]
+    fn penanda_gagal_ditulis_lanjut_tanpa_deteksi() {
+        // dir profil ternyata berkas: penanda dan sesi tidak
+        // bisa ditulis/dibaca, load tetap lanjut tanpa crash
+        let berkas = std::env::temp_dir().join(format!("hampa-bukan-dir-{}", std::process::id()));
+        std::fs::write(&berkas, "x").unwrap();
+        let s = Store::load(berkas.clone());
+        assert!(!s.startup.crashed);
+        assert!(s.session.tabs.is_empty());
+        let _ = std::fs::remove_file(&berkas);
     }
 }

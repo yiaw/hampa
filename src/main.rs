@@ -776,6 +776,10 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
         /// Cache favicon memori profil aktif, tab normal saja.
         favicon_cache: FaviconCache,
         profile: String,
+        /// Selama tab sesi dipulihkan di awal, simpan sesi
+        /// ditahan: crash di tengah restore tidak menimpa
+        /// session.json utuh dengan isi parsial.
+        restoring: bool,
         proxy: EventLoopProxy<UserEvent>,
         shared_ctx: Option<WebContext>,
         hwnd: isize,
@@ -2042,6 +2046,21 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
         }
 
         fn save_session(&mut self) {
+            self.save_session_inner(false);
+        }
+
+        /// Tutup bersih jendela: sesi disimpan, cadangan
+        /// diputar, penanda berjalan ditandai clean/dihapus
+        /// paling akhir, jadi start berikutnya tahu sesi ini
+        /// ditutup bersih dan bukan crash.
+        fn save_session_clean(&mut self) {
+            self.save_session_inner(true);
+        }
+
+        fn save_session_inner(&mut self, clean: bool) {
+            if self.restoring {
+                return;
+            }
             self.store.session = Session {
                 tabs: self
                     .tabs
@@ -2068,7 +2087,14 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                     .count()
                     .saturating_sub(1),
             };
-            self.store.save_session();
+            // Hanya tab normal yang masuk sesi (saringan di
+            // atas), jadi tab privat/sekali pakai tidak
+            // pernah ikut sesi pulihan sesudah crash.
+            if clean {
+                self.store.save_session_clean();
+            } else {
+                self.store.save_session();
+            }
         }
 
         /// Bookmark semua tab normal sekaligus (Ctrl+Shift+D):
@@ -2812,6 +2838,9 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             Ok(w) => w,
             Err(e) => {
                 eprintln!("gagal buat jendela: {e}");
+                // Sesi belum sempat jalan: jangan tinggalkan
+                // penanda run yang jadi crash palsu berikutnya.
+                store.mark_clean_shutdown();
                 return;
             }
         };
@@ -2849,6 +2878,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             suggestions_tab: None,
             favicon_cache: FaviconCache::default(),
             profile: profile_name(),
+            restoring: true,
             proxy: proxy.clone(),
             shared_ctx: None,
             hwnd,
@@ -2931,6 +2961,10 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 app.collapsed_groups.retain(|c| c != &g);
             }
         }
+        // Restore selesai: simpan sesi sekali dalam keadaan
+        // utuh (tab latar tetap tidur, tidak dibangunkan).
+        app.restoring = false;
+        app.save_session();
         // WebView situs pertama dibuat sesudah event loop jalan:
         // dibuat sebelum itu gagal state 0x8007139F di Windows asli
         // dan tab aktif tampil kosong. Tick pertama membangunkan
@@ -2938,6 +2972,18 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
         let mut pending_wake = true;
         app.ram = ram_mb();
         app.sync();
+        // Pemberitahuan crash/cadangan/rusak sekali per launch
+        // profil ini, toast chrome native tanpa WebView2.
+        // Tab tetap dipulihkan seperti biasa di atas: tab
+        // latar tetap tidur, sesi kosong sesudah crash tetap
+        // beranda native, tidak ada tab karangan.
+        if let Some(msg) = startup_notice(
+            app.store.startup,
+            restored.len(),
+            &app.store.settings.lang,
+        ) {
+            native::show_toast(hwnd, msg);
+        }
 
         let mut last_tick = Instant::now();
         event_loop.run(move |event, _, control_flow| {
@@ -2947,7 +2993,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                     event: WindowEvent::CloseRequested,
                     ..
                 } => {
-                    app.save_session();
+                    app.save_session_clean();
                     *control_flow = ControlFlow::Exit;
                 }
                 Event::WindowEvent {
