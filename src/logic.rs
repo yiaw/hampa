@@ -1102,6 +1102,21 @@ pub fn can_history_nav_tab(url: &str, has_view: bool) -> bool {
     can_reload_tab(url, has_view)
 }
 
+/// Alamat yang boleh disalin ke clipboard (Ctrl+Shift+C/menu,
+/// Athena/Set): hanya URL committed http/https/file, dikembalikan
+/// persis apa adanya. Beranda native, about:blank, dan URL
+/// internal lain (hampa:, about:, data:, javascript:, dst)
+/// menghasilkan None, jadi clipboard lama tidak ditimpa.
+/// Jenis tab tidak diperiksa di sini: tab privat dan sekali
+/// pakai boleh disalin karena tindakan sadar user, dan salin
+/// sendiri tidak menulis URL ke riwayat, sesi, atau log.
+pub fn copyable_address(url: &str) -> Option<&str> {
+    let ada_isi = (url.starts_with("http://") && url.len() > "http://".len())
+        || (url.starts_with("https://") && url.len() > "https://".len())
+        || (url.starts_with("file:") && url.len() > "file:".len());
+    ada_isi.then_some(url)
+}
+
 /// Tujuan kursor lompat per kata di editor teks (Alt+Left/
 /// Alt+Right di kolom alamat/ganti nama grup/cari): kiri ke
 /// awal kata sebelumnya, kanan ke awal kata berikutnya. Kata
@@ -2417,6 +2432,29 @@ mod tests {
         // tab tidur (tanpa webview) tidak dibangunkan
         assert!(!can_history_nav_tab("https://contoh.id/", false));
         assert!(!can_history_nav_tab("", true));
+    }
+    #[test]
+    fn salin_alamat_hanya_url_committed_nyata() {
+        // URL nyata dikembalikan persis, termasuk query/fragment
+        assert_eq!(
+            copyable_address("https://contoh.id/a?b=1#c"),
+            Some("https://contoh.id/a?b=1#c")
+        );
+        assert_eq!(copyable_address("http://localhost:8080/x"), Some("http://localhost:8080/x"));
+        assert_eq!(copyable_address("file:///C:/dokumen/a.html"), Some("file:///C:/dokumen/a.html"));
+        // beranda native dan URL internal tidak menyalin apa-apa,
+        // clipboard lama tidak ditimpa
+        assert_eq!(copyable_address(HOME_URL), None);
+        assert_eq!(copyable_address("about:blank"), None);
+        assert_eq!(copyable_address("about:config"), None);
+        assert_eq!(copyable_address("data:text/html,halo"), None);
+        assert_eq!(copyable_address("javascript:alert(1)"), None);
+        assert_eq!(copyable_address("view-source:https://contoh.id/"), None);
+        assert_eq!(copyable_address(""), None);
+        assert_eq!(copyable_address("https://"), None);
+        assert_eq!(copyable_address("file:"), None);
+        // draft kolom alamat tanpa skema bukan alamat committed
+        assert_eq!(copyable_address("contoh.id/belum-enter"), None);
     }
     #[test]
     fn lompat_kata_editor_teks() {

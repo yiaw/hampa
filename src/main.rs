@@ -211,9 +211,10 @@ mod app {
         format!(
             r#"(function(){{if(window.__hampaKeys)return;window.__hampaKeys=1;
 document.addEventListener('keydown',function(e){{var k=(e.key||'').toLowerCase();var c=null;var t=e.target;var ed=t&&(t.tagName==='INPUT'||t.tagName==='TEXTAREA'||t.tagName==='SELECT'||t.isContentEditable);
+var sel=false;try{{if(ed){{if(typeof t.selectionStart==='number'&&typeof t.selectionEnd==='number')sel=t.selectionStart!==t.selectionEnd;else{{var gs=window.getSelection&&window.getSelection();sel=!!(gs&&gs.toString());}}}}}}catch(_){{sel=false;}}
 if(e.altKey&&!e.ctrlKey&&!e.shiftKey&&!e.metaKey&&!(e.getModifierState&&e.getModifierState('AltGraph'))&&!ed&&(k==='arrowleft'||k==='arrowright'))c=k==='arrowleft'?'back':'forward';
 else if(e.ctrlKey&&e.shiftKey&&k==='e')c='newSekaliPakai';else if(e.ctrlKey&&e.shiftKey&&k==='n')c='newPriv';
-else if(e.ctrlKey&&e.shiftKey&&k==='t')c='reopen';else if(e.ctrlKey&&e.shiftKey&&k==='k')c='duplicate';else if(e.ctrlKey&&e.shiftKey&&k==='o')c='bookmarks';else if(e.ctrlKey&&e.shiftKey&&k==='d')c='bookmarkAll';else if(e.ctrlKey&&e.shiftKey&&k==='p')c='pin';else if(e.ctrlKey&&e.shiftKey&&k==='g')c='newGroup';else if(e.ctrlKey&&e.shiftKey&&k==='l')c='toggleCollapse';else if(e.ctrlKey&&e.shiftKey&&k==='pageup')c='moveLeft';else if(e.ctrlKey&&e.shiftKey&&k==='pagedown')c='moveRight';
+else if(e.ctrlKey&&e.shiftKey&&k==='t')c='reopen';else if(e.ctrlKey&&e.shiftKey&&k==='c'&&!sel)c='copyAddress';else if(e.ctrlKey&&e.shiftKey&&k==='k')c='duplicate';else if(e.ctrlKey&&e.shiftKey&&k==='o')c='bookmarks';else if(e.ctrlKey&&e.shiftKey&&k==='d')c='bookmarkAll';else if(e.ctrlKey&&e.shiftKey&&k==='p')c='pin';else if(e.ctrlKey&&e.shiftKey&&k==='g')c='newGroup';else if(e.ctrlKey&&e.shiftKey&&k==='l')c='toggleCollapse';else if(e.ctrlKey&&e.shiftKey&&k==='pageup')c='moveLeft';else if(e.ctrlKey&&e.shiftKey&&k==='pagedown')c='moveRight';
 else if(e.ctrlKey&&e.shiftKey&&k==='r')c='hardReload';else if(e.ctrlKey&&k==='r')c='reload';else if(k==='f5')c=e.ctrlKey?'hardReload':'reload';
 else if(e.ctrlKey&&k==='t')c='new';else if(e.ctrlKey&&k==='w')c='close';
 else if(e.ctrlKey&&k==='tab')c=e.shiftKey?'cyclePrev':'cycle';
@@ -224,7 +225,8 @@ else if(e.ctrlKey&&!e.shiftKey&&!e.altKey&&!e.metaKey&&k>='1'&&k<='9')c='jump'+k
 else if(e.key==='Escape'&&document.readyState!=='complete'&&!document.fullscreenElement)c='stop';
 else if(e.key==='F11')c='fullscreen';
 if(c){{e.preventDefault();e.stopPropagation();
-window.ipc.postMessage(JSON.stringify({{src:'tab',id:{id},cmd:'shortcut',action:c}}));}}}},true);
+window.ipc.postMessage(JSON.stringify({{src:'tab',id:{id},cmd:'shortcut',action:c}}));}}
+else if(e.ctrlKey&&e.shiftKey&&k==='c'&&sel){{try{{document.execCommand('copy');}}catch(_){{}}e.preventDefault();e.stopPropagation();}}}},true);
 // Probe keutuhan tab: lapor form kotor/media main + posisi
 // scroll, biar tab yang lagi bekerja tidak ditidurkan dan tab
 // tidur bangun di posisi yang sama. Tidak mengubah halaman.
@@ -937,6 +939,37 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             }
             if let Some(view) = &tab.view {
                 let _ = if back { view.go_back() } else { view.go_forward() };
+            }
+        }
+
+        /// Salin alamat tab aktif (Ctrl+Shift+C/menu, Athena/
+        /// Set): URL committed persis ke clipboard Windows.
+        /// Webview hidup ditanya Source-nya (sesudah redirect),
+        /// bukan draft kolom alamat; tab tidur memakai URL
+        /// tersimpannya tanpa dibangunkan dan nol proses baru.
+        /// Tab privat dan sekali pakai boleh disalin karena
+        /// tindakan sadar user, tapi salin tidak menulis URL
+        /// ke riwayat, sesi, atau log. Beranda native dan URL
+        /// internal tidak menyalin apa-apa, clipboard lama
+        /// tidak ditimpa. Berhasil: toast singkat chrome
+        /// native, hilang sendiri tanpa dialog/WebView2 baru.
+        fn copy_address_active(&self) {
+            let Some(tab) = self.tabs.get(self.active) else { return };
+            let candidate = tab
+                .view
+                .as_ref()
+                .and_then(|view| view.url().ok())
+                .unwrap_or_else(|| tab.url.clone());
+            let Some(url) = copyable_address(&candidate) else { return };
+            if native::copy_to_clipboard(self.hwnd, url) {
+                native::show_toast(
+                    self.hwnd,
+                    if self.store.settings.lang == "en" {
+                        "Address copied"
+                    } else {
+                        "Alamat tersalin"
+                    },
+                );
             }
         }
 
@@ -2340,6 +2373,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             }
             "back" => app.history_nav_active(true),
             "forward" => app.history_nav_active(false),
+            "copyAddress" => app.copy_address_active(),
             "reload" => app.reload_active(false),
             "hardReload" => app.reload_active(true),
             "close" => {

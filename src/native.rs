@@ -6,9 +6,18 @@
 use std::cell::RefCell;
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
-use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{
+    COLORREF, GlobalFree, HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM,
+};
 use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Memory::{
+    GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE,
+};
+use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
 use windows_sys::Win32::System::SystemInformation::GetLocalTime;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetFocus, GetKeyState, SetFocus, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
@@ -125,7 +134,14 @@ struct Shared {
     rename_mode: Option<String>,
     panel_scroll: i32,
     hover: (i32, i32),
+    /// Umpan balik singkat di chrome native (mis. "Alamat
+    /// tersalin"), hilang sendiri lewat timer, tanpa dialog
+    /// dan tanpa WebView2 baru.
+    toast: Option<String>,
 }
+
+/// Id timer toast; WM_TIMER lain diteruskan ke proc lama.
+const TOAST_TIMER_ID: usize = 0x4841;
 
 thread_local! {
     static SHARED: RefCell<Option<Shared>> = const { RefCell::new(None) };
@@ -457,6 +473,21 @@ unsafe fn paint(hwnd: HWND, sh: &Shared) {
         paint_home(mem, w, h, sh, &p);
     }
 
+    // Toast di strip tab bar chrome native: di bawah chrome
+    // ada WebView2 anak yang menutupi lukisan jendela induk,
+    // jadi umpan balik harus tinggal di strip chrome ini.
+    if let Some(toast) = &sh.toast {
+        let tw = s(scale, 220).min((w - s(scale, 16)).max(0));
+        let tr = RECT {
+            left: (w - tw) / 2,
+            top: s(scale, 8),
+            right: (w - tw) / 2 + tw,
+            bottom: s(scale, 38),
+        };
+        round_card(mem, &tr, p.field, p.accent);
+        text(mem, &tr, toast, p.fg, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
+    }
+
     BitBlt(hdc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
     SelectObject(mem, old_bmp);
     DeleteObject(bmp as _);
@@ -656,6 +687,7 @@ unsafe fn show_menu(hwnd: HWND, x: i32, y: i32, lang_en: bool, close_others: usi
             ("Reload\tCtrl+R".into(), "reload".into(), 23),
             ("Reload bypassing cache\tCtrl+Shift+R".into(), "hardReload".into(), 24),
             ("Stop loading\tEsc".into(), "stop".into(), 25),
+            ("Copy address\tCtrl+Shift+C".into(), "copyAddress".into(), 26),
             ("Mute tab\tCtrl+M".into(), "mute".into(), 17),
             ("Move tab left\tCtrl+Shift+PageUp".into(), "moveLeft".into(), 21),
             ("Move tab right\tCtrl+Shift+PageDown".into(), "moveRight".into(), 22),
@@ -681,6 +713,7 @@ unsafe fn show_menu(hwnd: HWND, x: i32, y: i32, lang_en: bool, close_others: usi
             ("Muat ulang\tCtrl+R".into(), "reload".into(), 23),
             ("Muat ulang lewati cache\tCtrl+Shift+R".into(), "hardReload".into(), 24),
             ("Hentikan muatan\tEsc".into(), "stop".into(), 25),
+            ("Salin alamat\tCtrl+Shift+C".into(), "copyAddress".into(), 26),
             ("Bisukan tab\tCtrl+M".into(), "mute".into(), 17),
             ("Geser tab ke kiri\tCtrl+Shift+PageUp".into(), "moveLeft".into(), 21),
             ("Geser tab ke kanan\tCtrl+Shift+PageDown".into(), "moveRight".into(), 22),
@@ -967,6 +1000,7 @@ fn shortcut_for(vk: u32) -> Option<&'static str> {
         (0x4E, true) => Some("newPriv"),
         (0x54, true) => Some("reopen"),
         (0x4F, true) => Some("bookmarks"),
+        (0x43, true) => Some("copyAddress"), // Ctrl+Shift+C
         (0x4B, true) => Some("duplicate"),
         (0x50, true) => Some("pin"),
         (0x47, true) => Some("newGroup"),
@@ -1023,6 +1057,19 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 }
             });
             0
+        }
+        WM_TIMER => {
+            if wparam == TOAST_TIMER_ID {
+                SHARED.with(|cell| {
+                    if let Some(sh) = cell.borrow_mut().as_mut() {
+                        sh.toast = None;
+                    }
+                });
+                KillTimer(hwnd, TOAST_TIMER_ID);
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+                return 0;
+            }
+            CallWindowProcW(std::mem::transmute(old), hwnd, msg, wparam, lparam)
         }
         WM_ERASEBKGND => 1,
         WM_MOUSEMOVE => {
@@ -1103,6 +1150,18 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
     }
 }
 
+/// Seleksi EDIT dalam satuan UTF-16 (EM_GETSEL).
+unsafe fn edit_selection(hwnd: HWND) -> (u32, u32) {
+    let (mut sel_start, mut sel_end) = (0u32, 0u32);
+    SendMessageW(
+        hwnd,
+        0x00B0,
+        &mut sel_start as *mut u32 as WPARAM,
+        &mut sel_end as *mut u32 as LPARAM,
+    );
+    (sel_start, sel_end)
+}
+
 unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let old = SHARED.with(|cell| cell.borrow().as_ref().map(|sh| sh.old_edit_proc).unwrap_or(0));
     if msg == WM_SYSKEYDOWN && matches!(wparam as u32, 0x25 | 0x27) {
@@ -1117,14 +1176,7 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
             let n = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
             let text = String::from_utf16_lossy(&buf[..n.max(0) as usize]);
             let chars: Vec<char> = text.chars().collect();
-            let (mut sel_start, mut sel_end) = (0u32, 0u32);
-            // EM_GETSEL: seleksi dalam satuan UTF-16.
-            SendMessageW(
-                hwnd,
-                0x00B0,
-                &mut sel_start as *mut u32 as WPARAM,
-                &mut sel_end as *mut u32 as LPARAM,
-            );
+            let (sel_start, sel_end) = edit_selection(hwnd);
             let caret_utf16 = if forward { sel_end } else { sel_start } as usize;
             let caret = hampa::logic::char_index_for_utf16(&chars, caret_utf16);
             let target = hampa::logic::word_jump_target(&chars, caret, forward);
@@ -1189,6 +1241,19 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
                         }
                         _ => {
                             if let Some(action) = shortcut_for(wparam as u32) {
+                                if action == "copyAddress" {
+                                    // Editor fokus dengan teks
+                                    // terpilih: Ctrl+Shift+C tetap
+                                    // menyalin teks terpilih
+                                    // (WM_COPY), tidak merebutnya
+                                    // jadi salin alamat. Menu tetap
+                                    // menyalin alamat.
+                                    let (sel_start, sel_end) = edit_selection(hwnd);
+                                    if sel_start != sel_end {
+                                        SendMessageW(hwnd, 0x0301, 0, 0);
+                                        return 0;
+                                    }
+                                }
                                 if action != "addr" {
                                     push_action(Action::Shortcut(action.to_string()));
                                     return 0;
@@ -1264,6 +1329,7 @@ pub fn install(hwnd_isize: isize, scale: f64, wake: Box<dyn Fn()>) {
                 rename_mode: None,
                 panel_scroll: 0,
                 hover: (-1, -1),
+                toast: None,
             });
         });
         SetFocus(edit);
@@ -1361,5 +1427,57 @@ pub fn set_rename_mode(old: &str) {
             SetFocus(edit);
             SendMessageW(edit, 0x00B1, 0, -1);
         }
+    }
+}
+
+/// Salin teks persis ke clipboard Windows (CF_UNICODETEXT).
+/// Blok memori disiapkan dan diisi sebelum clipboard dibuka,
+/// jadi kegagalan alokasi tidak mengosongkan clipboard lama.
+/// Sesudah SetClipboardData berhasil kepemilikan blok pindah
+/// ke sistem dan tidak boleh dibebaskan di sini.
+pub fn copy_to_clipboard(hwnd_isize: isize, text: &str) -> bool {
+    unsafe {
+        let wide_text = wide(text);
+        let bytes = wide_text.len() * 2;
+        let hmem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+        if hmem.is_null() {
+            return false;
+        }
+        let ptr = GlobalLock(hmem) as *mut u16;
+        if ptr.is_null() {
+            GlobalFree(hmem);
+            return false;
+        }
+        std::ptr::copy_nonoverlapping(wide_text.as_ptr(), ptr, wide_text.len());
+        GlobalUnlock(hmem);
+        if OpenClipboard(hwnd_isize as HWND) == 0 {
+            GlobalFree(hmem);
+            return false;
+        }
+        if EmptyClipboard() == 0
+            || SetClipboardData(CF_UNICODETEXT as u32, hmem as HANDLE).is_null()
+        {
+            GlobalFree(hmem);
+            CloseClipboard();
+            return false;
+        }
+        CloseClipboard();
+        true
+    }
+}
+
+/// Tampilkan umpan balik singkat di chrome native; hilang
+/// sendiri sesudah 1,6 detik lewat WM_TIMER, tanpa dialog
+/// dan tanpa WebView2 baru.
+pub fn show_toast(hwnd_isize: isize, text: &str) {
+    let hwnd = hwnd_isize as HWND;
+    SHARED.with(|cell| {
+        if let Some(sh) = cell.borrow_mut().as_mut() {
+            sh.toast = Some(text.to_string());
+        }
+    });
+    unsafe {
+        SetTimer(hwnd, TOAST_TIMER_ID, 1600, None);
+        InvalidateRect(hwnd, std::ptr::null(), 0);
     }
 }
