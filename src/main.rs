@@ -63,6 +63,9 @@ mod app {
         zoom: f64,
         skip_history_once: bool,
         pinned: bool,
+        /// Nama grup tab bernama; hanya tab normal bukan
+        /// beranda tidak tersemat yang boleh bergrup.
+        group: Option<String>,
         /// Niat bisu melekat ke tab, bukan halaman: navigasi,
         /// tidur-bangun, dan media baru tetap bisu sampai
         /// user membunyikan lagi (masukan Athena/Hel).
@@ -84,6 +87,7 @@ mod app {
         zoom: f64,
         index: usize,
         muted: bool,
+        group: Option<String>,
     }
 
     #[derive(Clone)]
@@ -208,7 +212,7 @@ mod app {
             r#"(function(){{if(window.__hampaKeys)return;window.__hampaKeys=1;
 document.addEventListener('keydown',function(e){{var k=(e.key||'').toLowerCase();var c=null;
 if(e.ctrlKey&&e.shiftKey&&k==='e')c='newSekaliPakai';else if(e.ctrlKey&&e.shiftKey&&k==='n')c='newPriv';
-else if(e.ctrlKey&&e.shiftKey&&k==='t')c='reopen';else if(e.ctrlKey&&e.shiftKey&&k==='k')c='duplicate';else if(e.ctrlKey&&e.shiftKey&&k==='o')c='bookmarks';else if(e.ctrlKey&&e.shiftKey&&k==='d')c='bookmarkAll';else if(e.ctrlKey&&e.shiftKey&&k==='p')c='pin';
+else if(e.ctrlKey&&e.shiftKey&&k==='t')c='reopen';else if(e.ctrlKey&&e.shiftKey&&k==='k')c='duplicate';else if(e.ctrlKey&&e.shiftKey&&k==='o')c='bookmarks';else if(e.ctrlKey&&e.shiftKey&&k==='d')c='bookmarkAll';else if(e.ctrlKey&&e.shiftKey&&k==='p')c='pin';else if(e.ctrlKey&&e.shiftKey&&k==='g')c='newGroup';
 else if(e.ctrlKey&&k==='t')c='new';else if(e.ctrlKey&&k==='w')c='close';
 else if(e.ctrlKey&&k==='tab')c=e.shiftKey?'cyclePrev':'cycle';
 else if(e.ctrlKey&&k==='l')c='addr';else if(e.ctrlKey&&k==='d')c='bookmark';
@@ -615,6 +619,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 zoom,
                 skip_history_once: false,
                 pinned: false,
+                group: None,
                 muted: false,
                 busy: false,
                 scroll_y: 0.0,
@@ -639,8 +644,17 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
         /// tepat sesudah grup pin di kiri.
         fn duplicate_tab(&mut self, window: &tao::window::Window, w: f64, h: f64) {
             let Some(src) = self.tabs.get(self.active) else { return };
-            let (kind, url, title, zoom, muted) =
-                (src.kind, src.url.clone(), src.title.clone(), src.zoom, src.muted);
+            let (kind, url, title, zoom, muted, group) = (
+                src.kind,
+                src.url.clone(),
+                src.title.clone(),
+                src.zoom,
+                src.muted,
+                // Duplikat tab grup masuk grup sama di kanan
+                // asalnya (Athena/Hoenir); duplikat tab tersemat
+                // tidak bergrup karena tab tersemat tidak bergrup.
+                src.group.clone(),
+            );
             let pinned: Vec<bool> = self.tabs.iter().map(|t| t.pinned).collect();
             let at = duplicate_insert_index(self.active, self.tabs.len(), &pinned);
             // Duplikat normal mengikuti zoom origin-nya yang
@@ -667,6 +681,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 zoom,
                 skip_history_once: true,
                 pinned: false,
+                group,
                 muted,
                 busy: false,
                 scroll_y: 0.0,
@@ -792,6 +807,10 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             };
             let mut tab = self.tabs.remove(self.active);
             tab.pinned = !tab.pinned;
+            if tab.pinned {
+                // Tab tersemat tidak bergrup (Athena/Hoenir).
+                tab.group = None;
+            }
             self.tabs.insert(at, tab);
             self.active = at;
             self.layout(w, h);
@@ -813,13 +832,96 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             self.save_session();
         }
 
+        /// Buat grup bernama dari tab aktif (Ctrl+Shift+G /
+        /// menu). Nama otomatis "Grup N" terkecil yang belum
+        /// dipakai; tab tidak berpindah dan tidak ada proses
+        /// atau renderer baru, tab tidur tetap tidur.
+        fn new_group_active(&mut self, w: f64, h: f64) {
+            let Some(tab) = self.tabs.get(self.active) else { return };
+            if !can_group_tab(tab.kind.as_str(), &tab.url, tab.pinned) {
+                return;
+            }
+            let existing: Vec<Option<String>> =
+                self.tabs.iter().map(|t| t.group.clone()).collect();
+            let Some(nama) = new_group_name(&existing) else { return };
+            self.tabs[self.active].group = Some(nama);
+            self.layout(w, h);
+            self.save_session();
+        }
+
+        /// Masukkan tab aktif ke grup yang sudah ada: tab
+        /// berpindah sesudah anggota terakhir grup itu supaya
+        /// anggota bersebelahan; keadaan tidur tidak berubah.
+        fn join_group_active(&mut self, target: &str, w: f64, h: f64) {
+            let Some(tab) = self.tabs.get(self.active) else { return };
+            if !can_group_tab(tab.kind.as_str(), &tab.url, tab.pinned) {
+                return;
+            }
+            let groups: Vec<Option<String>> =
+                self.tabs.iter().map(|t| t.group.clone()).collect();
+            let at = group_join_index(&groups, self.active, target);
+            let mut tab = self.tabs.remove(self.active);
+            tab.group = Some(target.to_string());
+            let at = at.min(self.tabs.len());
+            self.tabs.insert(at, tab);
+            self.active = at;
+            self.layout(w, h);
+            self.save_session();
+        }
+
+        /// Keluarkan tab aktif dari grupnya, tetap di posisi.
+        /// Grup yang tab terakhirnya keluar hilang sendiri
+        /// karena grup hanya label di tab anggotanya.
+        fn leave_group_active(&mut self, w: f64, h: f64) {
+            let Some(tab) = self.tabs.get_mut(self.active) else { return };
+            if tab.group.take().is_none() {
+                return;
+            }
+            self.layout(w, h);
+            self.save_session();
+        }
+
+        /// Bubarkan grup tab aktif: label hilang, semua
+        /// anggota tetap terbuka di urutan yang sama.
+        fn dissolve_group_active(&mut self, w: f64, h: f64) {
+            let Some(nama) = self
+                .tabs
+                .get(self.active)
+                .and_then(|t| t.group.clone())
+            else {
+                return;
+            };
+            for tab in self.tabs.iter_mut() {
+                if tab.group.as_deref() == Some(nama.as_str()) {
+                    tab.group = None;
+                }
+            }
+            self.layout(w, h);
+            self.save_session();
+        }
+
         /// Pulihkan tab tertutup terakhir (Ctrl+Shift+T) di
         /// posisi asalnya dengan judul dan zoom yang sama.
         /// Muat ulangnya tidak dicatat sebagai kunjungan baru.
         fn reopen_closed_tab(&mut self, window: &tao::window::Window, w: f64, h: f64) {
             let Some(closed) = self.closed.pop() else { return };
             let pinned: Vec<bool> = self.tabs.iter().map(|t| t.pinned).collect();
-            let at = reopen_insert_index(closed.index, self.tabs.len(), &pinned);
+            let mut at = reopen_insert_index(closed.index, self.tabs.len(), &pinned);
+            // Pulihkan tab grup kembali ke grupnya bila grup
+            // masih ada, mendarat sesudah anggota terakhir;
+            // grup sudah bubar: tab biasa (Athena/Hoenir).
+            let group = closed.group.clone().filter(|g| {
+                self.tabs.iter().any(|t| t.group.as_deref() == Some(g.as_str()))
+            });
+            if let Some(g) = &group {
+                if let Some(last) = self
+                    .tabs
+                    .iter()
+                    .rposition(|t| t.group.as_deref() == Some(g.as_str()))
+                {
+                    at = (last + 1).max(pinned_count(&pinned).min(self.tabs.len()));
+                }
+            }
             // Pulihkan mengikuti zoom origin-nya yang tersimpan
             // sekarang; snapshot zoom tab tertutup hanya buat URL
             // bukan http/https.
@@ -845,6 +947,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 zoom,
                 skip_history_once: true,
                 pinned: false,
+                group,
                 muted: closed.muted,
                 busy: false,
                 scroll_y: 0.0,
@@ -877,6 +980,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                     zoom: tab.zoom,
                     index,
                     muted: tab.muted,
+                    group: tab.group.clone(),
                 });
                 // Tumpukan dibatasi: yang tertua terbuang.
                 if self.closed.len() > MAX_CLOSED_TABS {
@@ -1010,6 +1114,11 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                         url: canonical_url(&t.url),
                         pinned: t.pinned,
                         muted: t.muted && t.url != HOME_URL,
+                        group: if can_group_tab(t.kind.as_str(), &t.url, t.pinned) {
+                            t.group.clone()
+                        } else {
+                            None
+                        },
                     })
                     .collect(),
                 active: self
@@ -1273,6 +1382,8 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                         },
                         pinned: t.pinned,
                         muted: t.muted,
+                        group: t.group.clone(),
+                        groupable: can_group_tab(t.kind.as_str(), &t.url, t.pinned),
                     })
                     .collect(),
                 active: self.active,
@@ -1570,12 +1681,29 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                     win_h,
                     false,
                 );
+                // Grup sesi dibersihkan; nilai rusak jadi tab
+                // biasa, grup ke-21 dan seterusnya dilewati
+                // (Fenrir batas 20 grup).
+                let grup_pulih = sanitize_group_name(t.group.as_deref()).filter(|g| {
+                    let mut unik: Vec<&str> = Vec::new();
+                    for x in app.tabs.iter().filter_map(|x| x.group.as_deref()) {
+                        if !unik.contains(&x) {
+                            unik.push(x);
+                        }
+                    }
+                    unik.contains(&g.as_str()) || unik.len() < MAX_TAB_GROUPS
+                });
                 if let Some(tab) = app.tabs.last_mut() {
                     if !t.title.is_empty() {
                         tab.title = t.title.clone();
                     }
                     tab.pinned = t.pinned;
                     tab.muted = t.muted && t.url != HOME_URL;
+                    tab.group = if can_group_tab("normal", &tab.url, tab.pinned) {
+                        grup_pulih
+                    } else {
+                        None
+                    };
                 }
             }
             app.active = active_new;
@@ -1896,12 +2024,19 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             }
             return;
         }
+        if let Some(nama) = action.strip_prefix("joinGroup:") {
+            app.join_group_active(nama, w, h);
+            return;
+        }
         match action {
             "new" => app.new_tab(window, Kind::Normal, HOME_URL, w, h, true),
             "newSekaliPakai" => app.new_tab(window, Kind::SekaliPakai, HOME_URL, w, h, true),
             "newPriv" => app.new_tab(window, Kind::Private, HOME_URL, w, h, true),
             "duplicate" => app.duplicate_tab(window, w, h),
             "pin" => app.toggle_pin_active(w, h),
+            "newGroup" => app.new_group_active(w, h),
+            "leaveGroup" => app.leave_group_active(w, h),
+            "dissolveGroup" => app.dissolve_group_active(w, h),
             "mute" => app.toggle_mute_active(),
             "close" => {
                 let i = app.active;

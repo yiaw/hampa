@@ -34,6 +34,11 @@ pub struct SessionTab {
     /// dan sekali pakai tidak pernah tersimpan.
     #[serde(default)]
     pub muted: bool,
+    /// Nama grup tab; sesi lama tanpa field ini muat sebagai
+    /// tidak bergrup. Hanya tab normal bukan beranda yang
+    /// menyimpan grup, dibersihkan saat dipulihkan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -301,8 +306,8 @@ mod tests {
         // sesi baru: pinned tersimpan dan terbaca balik
         let baru = Session {
             tabs: vec![
-                SessionTab { title: "A".into(), url: "https://a.com".into(), pinned: true, muted: true },
-                SessionTab { title: "B".into(), url: "https://b.com".into(), pinned: false, muted: false },
+                SessionTab { title: "A".into(), url: "https://a.com".into(), pinned: true, muted: true, group: None },
+                SessionTab { title: "B".into(), url: "https://b.com".into(), pinned: false, muted: false, group: Some("Grup 1".into()) },
             ],
             active: 0,
         };

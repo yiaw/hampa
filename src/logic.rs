@@ -1079,6 +1079,73 @@ pub fn reopen_insert_index(original: usize, tab_count: usize, pinned: &[bool]) -
     original.min(tab_count).max(pinned_count(pinned).min(tab_count))
 }
 
+/// Batas grup tab bernama (Fenrir): maks 20 grup, nama maks
+/// 24 karakter. Grup cuma label di tab yang sudah ada, nol
+/// proses dan renderer baru, tab tidur tetap tidur.
+pub const MAX_TAB_GROUPS: usize = 20;
+pub const MAX_GROUP_NAME_CHARS: usize = 24;
+
+/// Tab yang boleh masuk grup: normal, bukan beranda, tidak
+/// tersemat (Athena/Hoenir). Privat dan sekali pakai ditolak
+/// supaya grup tidak meninggalkan jejak tab itu di sesi.
+pub fn can_group_tab(kind: &str, url: &str, pinned: bool) -> bool {
+    kind == "normal" && url != HOME_URL && !pinned
+}
+
+/// Nama grup dari sesi dibersihkan: kosong/spasi saja atau
+/// mengandung karakter kontrol jadi tidak bergrup, kelebihan
+/// panjang dipotong 24 karakter. Nilai rusak tidak pernah
+/// menggagalkan muat sesi, tabnya dimuat tanpa grup.
+pub fn sanitize_group_name(raw: Option<&str>) -> Option<String> {
+    let nama = raw?.trim();
+    if nama.is_empty() || nama.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    Some(nama.chars().take(MAX_GROUP_NAME_CHARS).collect())
+}
+
+/// Nama grup baru otomatis: "Grup N" terkecil yang belum
+/// dipakai, None kalau sudah 20 grup. Nama sama dari sesi
+/// lama adalah grup yang sama, tidak digabung diam-diam
+/// selain lewat nama persis itu.
+pub fn new_group_name(existing: &[Option<String>]) -> Option<String> {
+    let mut unik: Vec<&str> = Vec::new();
+    for g in existing.iter().flatten() {
+        if !unik.contains(&g.as_str()) {
+            unik.push(g.as_str());
+        }
+    }
+    if unik.len() >= MAX_TAB_GROUPS {
+        return None;
+    }
+    (1..=MAX_TAB_GROUPS + 1)
+        .map(|n| format!("Grup {n}"))
+        .find(|calon| !unik.contains(&calon.as_str()))
+}
+
+/// Indeks tujuan tab yang masuk grup: tab asal dikeluarkan
+/// dulu, lalu disisipkan tepat sesudah anggota terakhir grup
+/// tujuan supaya anggota selalu bersebelahan (Athena). Grup
+/// tujuan kosong/tidak ada: tab tidak berpindah.
+pub fn group_join_index(
+    groups: &[Option<String>],
+    active: usize,
+    target: &str,
+) -> usize {
+    let Some(last) = groups
+        .iter()
+        .rposition(|g| g.as_deref() == Some(target))
+    else {
+        return active;
+    };
+    if last == active {
+        return active;
+    }
+    // Sesudah tab asal dikeluarkan, anggota terakhir bergeser
+    // satu ke kiri kalau tab asal ada di kirinya.
+    if active < last { last } else { last + 1 }
+}
+
 pub fn ram_ratio(ram_mb: u64, ram_limit_mb: u64) -> f64 {
     if ram_limit_mb == 0 {
         return 0.0;
@@ -1838,5 +1905,48 @@ mod tests {
         assert_eq!(tab_index_for_digit(1, 0), None);
         assert_eq!(tab_index_for_digit(0, 5), None);
         assert_eq!(tab_index_for_digit(10, 20), None);
+    }
+
+    #[test]
+    fn grup_tab_aturan() {
+        assert!(can_group_tab("normal", "https://a.com", false));
+        assert!(!can_group_tab("normal", HOME_URL, false));
+        assert!(!can_group_tab("normal", "https://a.com", true));
+        assert!(!can_group_tab("private", "https://a.com", false));
+        assert!(!can_group_tab("sekali-pakai", "https://a.com", false));
+        assert_eq!(sanitize_group_name(None), None);
+        assert_eq!(sanitize_group_name(Some("   ")), None);
+        assert_eq!(sanitize_group_name(Some("a\nb")), None);
+        assert_eq!(
+            sanitize_group_name(Some("  Kerja  ")),
+            Some("Kerja".to_string())
+        );
+        assert_eq!(
+            sanitize_group_name(Some(&"x".repeat(40))).unwrap().chars().count(),
+            MAX_GROUP_NAME_CHARS
+        );
+        let ada = vec![
+            Some("Grup 1".to_string()),
+            None,
+            Some("Grup 3".to_string()),
+            Some("Grup 1".to_string()),
+        ];
+        assert_eq!(new_group_name(&ada), Some("Grup 2".to_string()));
+        let penuh: Vec<Option<String>> = (1..=MAX_TAB_GROUPS)
+            .map(|n| Some(format!("Grup {n}")))
+            .collect();
+        assert_eq!(new_group_name(&penuh), None);
+        // masuk grup: mendarat sesudah anggota terakhir,
+        // anggota bersebelahan dari kiri maupun kanan
+        let groups = vec![
+            Some("Grup 1".to_string()),
+            None,
+            Some("Grup 1".to_string()),
+            None,
+        ];
+        assert_eq!(group_join_index(&groups, 3, "Grup 1"), 3);
+        assert_eq!(group_join_index(&groups, 1, "Grup 1"), 2);
+        assert_eq!(group_join_index(&groups, 1, "Grup 9"), 1);
+        assert_eq!(group_join_index(&groups, 2, "Grup 1"), 2);
     }
 }

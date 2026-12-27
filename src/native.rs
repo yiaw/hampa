@@ -55,6 +55,8 @@ pub struct TabSnap {
     pub left_secs: Option<u64>,
     pub pinned: bool,
     pub muted: bool,
+    pub group: Option<String>,
+    pub groupable: bool,
 }
 
 #[derive(Clone)]
@@ -340,7 +342,14 @@ unsafe fn paint(hwnd: HWND, sh: &Shared) {
             let top = RECT { left: r.left + s(scale, 8), right: r.right - s(scale, 8), bottom: r.top + s(scale, 3), ..*r };
             fill(mem, &top, p.accent);
         }
-        let mut label = tab.title.clone();
+        // Label grup menempel di tab anggota pertama dan
+        // seterusnya sebagai awalan nama grup; bukan chip
+        // terpisah, jadi lebar tab bar tidak berubah dan
+        // lompat tab tetap menghitung tab saja.
+        let mut label = match &tab.group {
+            Some(g) => format!("[{g}] {}", tab.title),
+            None => tab.title.clone(),
+        };
         if tab.pinned {
             // teks, bukan emoji pin: glyph emoji belum tentu ada
             // di font tab, akhiran teks sama seperti Privat/tidur
@@ -593,7 +602,7 @@ fn push_action(action: Action) {
     });
 }
 
-unsafe fn show_menu(hwnd: HWND, x: i32, y: i32, lang_en: bool, close_others: usize, close_right: usize) {
+unsafe fn show_menu(hwnd: HWND, x: i32, y: i32, lang_en: bool, close_others: usize, close_right: usize, group_items: Vec<(String, String)>) {
     let menu = CreatePopupMenu();
     // Label tutup massal menyebut jumlah persis yang akan
     // tertutup (Baldur); nol target itemnya tidak ditampilkan.
@@ -607,52 +616,57 @@ unsafe fn show_menu(hwnd: HWND, x: i32, y: i32, lang_en: bool, close_others: usi
     } else {
         format!("Tutup {close_right} tab di kanan")
     };
-    let mut items: Vec<(String, &str, u32)> = if lang_en {
+    let mut items: Vec<(String, String, u32)> = if lang_en {
         vec![
-            ("New single-use tab\tCtrl+Shift+E".into(), "newSekaliPakai", 1),
-            ("New private tab\tCtrl+Shift+N".into(), "newPriv", 2),
-            ("Reopen closed tab\tCtrl+Shift+T".into(), "reopen", 14),
-            ("Bookmarks\tCtrl+Shift+O".into(), "bookmarks", 3),
-            ("Bookmark all tabs\tCtrl+Shift+D".into(), "bookmarkAll", 16),
-            ("History\tCtrl+H".into(), "history", 4),
-            ("Downloads\tCtrl+J".into(), "downloads", 5),
-            ("Find in page\tCtrl+F".into(), "find", 6),
-            ("Zoom in".into(), "zoomIn", 7),
-            ("Zoom out".into(), "zoomOut", 8),
-            ("Zoom 100%".into(), "zoomReset", 9),
-            ("Mute tab\tCtrl+M".into(), "mute", 17),
-            ("Print\tCtrl+P".into(), "print", 10),
-            ("Sleep other tabs".into(), "sleepOthers", 11),
-            ("Translate page".into(), "translate", 13),
-            ("Extensions".into(), "extensions", 15),
-            ("Settings".into(), "settings", 12),
+            ("New single-use tab\tCtrl+Shift+E".into(), "newSekaliPakai".into(), 1),
+            ("New private tab\tCtrl+Shift+N".into(), "newPriv".into(), 2),
+            ("Reopen closed tab\tCtrl+Shift+T".into(), "reopen".into(), 14),
+            ("Bookmarks\tCtrl+Shift+O".into(), "bookmarks".into(), 3),
+            ("Bookmark all tabs\tCtrl+Shift+D".into(), "bookmarkAll".into(), 16),
+            ("History\tCtrl+H".into(), "history".into(), 4),
+            ("Downloads\tCtrl+J".into(), "downloads".into(), 5),
+            ("Find in page\tCtrl+F".into(), "find".into(), 6),
+            ("Zoom in".into(), "zoomIn".into(), 7),
+            ("Zoom out".into(), "zoomOut".into(), 8),
+            ("Zoom 100%".into(), "zoomReset".into(), 9),
+            ("Mute tab\tCtrl+M".into(), "mute".into(), 17),
+            ("Print\tCtrl+P".into(), "print".into(), 10),
+            ("Sleep other tabs".into(), "sleepOthers".into(), 11),
+            ("Translate page".into(), "translate".into(), 13),
+            ("Extensions".into(), "extensions".into(), 15),
+            ("Settings".into(), "settings".into(), 12),
         ]
     } else {
         vec![
-            ("Tab Sekali Pakai baru\tCtrl+Shift+E".into(), "newSekaliPakai", 1),
-            ("Tab privat baru\tCtrl+Shift+N".into(), "newPriv", 2),
-            ("Pulihkan tab tertutup\tCtrl+Shift+T".into(), "reopen", 14),
-            ("Bookmark\tCtrl+Shift+O".into(), "bookmarks", 3),
-            ("Bookmark semua tab\tCtrl+Shift+D".into(), "bookmarkAll", 16),
-            ("Riwayat\tCtrl+H".into(), "history", 4),
-            ("Unduhan\tCtrl+J".into(), "downloads", 5),
-            ("Cari di halaman\tCtrl+F".into(), "find", 6),
-            ("Zoom masuk".into(), "zoomIn", 7),
-            ("Zoom keluar".into(), "zoomOut", 8),
-            ("Zoom 100%".into(), "zoomReset", 9),
-            ("Bisukan tab\tCtrl+M".into(), "mute", 17),
-            ("Cetak\tCtrl+P".into(), "print", 10),
-            ("Tidurkan tab lain".into(), "sleepOthers", 11),
-            ("Terjemahkan halaman".into(), "translate", 13),
-            ("Ekstensi".into(), "extensions", 15),
-            ("Pengaturan".into(), "settings", 12),
+            ("Tab Sekali Pakai baru\tCtrl+Shift+E".into(), "newSekaliPakai".into(), 1),
+            ("Tab privat baru\tCtrl+Shift+N".into(), "newPriv".into(), 2),
+            ("Pulihkan tab tertutup\tCtrl+Shift+T".into(), "reopen".into(), 14),
+            ("Bookmark\tCtrl+Shift+O".into(), "bookmarks".into(), 3),
+            ("Bookmark semua tab\tCtrl+Shift+D".into(), "bookmarkAll".into(), 16),
+            ("Riwayat\tCtrl+H".into(), "history".into(), 4),
+            ("Unduhan\tCtrl+J".into(), "downloads".into(), 5),
+            ("Cari di halaman\tCtrl+F".into(), "find".into(), 6),
+            ("Zoom masuk".into(), "zoomIn".into(), 7),
+            ("Zoom keluar".into(), "zoomOut".into(), 8),
+            ("Zoom 100%".into(), "zoomReset".into(), 9),
+            ("Bisukan tab\tCtrl+M".into(), "mute".into(), 17),
+            ("Cetak\tCtrl+P".into(), "print".into(), 10),
+            ("Tidurkan tab lain".into(), "sleepOthers".into(), 11),
+            ("Terjemahkan halaman".into(), "translate".into(), 13),
+            ("Ekstensi".into(), "extensions".into(), 15),
+            ("Pengaturan".into(), "settings".into(), 12),
         ]
     };
+    // Item grup tab dinamis sesudah item tetap: buat grup,
+    // masuk grup yang ada, keluar, bubarkan. Id mulai 20.
+    for (i, (label, action)) in group_items.into_iter().enumerate() {
+        items.push((label, action, 20 + i as u32));
+    }
     if close_right > 0 {
-        items.insert(3, (right_label, "closeRight", 19));
+        items.insert(3, (right_label, "closeRight".into(), 19));
     }
     if close_others > 0 {
-        items.insert(3, (others_label, "closeOthers", 18));
+        items.insert(3, (others_label, "closeOthers".into(), 18));
     }
     for (label, _, id) in &items {
         AppendMenuW(menu, MF_STRING, *id as usize, wide(label).as_ptr());
@@ -736,7 +750,55 @@ unsafe fn on_click(hwnd: HWND, x: i32, y: i32) {
                                 })
                                 .count()
                         };
-                        show_menu(hwnd, r.left, r.bottom, snap.lang_en, count(false), count(true))
+                        {
+                            let active_tab = snap.tabs.get(snap.active);
+                            let mut group_items: Vec<(String, String)> = Vec::new();
+                            if let Some(at) = active_tab {
+                                if at.groupable {
+                                    group_items.push((
+                                        if snap.lang_en { "New tab group\tCtrl+Shift+G".into() } else { "Buat grup tab\tCtrl+Shift+G".into() },
+                                        "newGroup".into(),
+                                    ));
+                                    let mut seen: Vec<&str> = Vec::new();
+                                    for t in snap.tabs.iter() {
+                                        if let Some(g) = &t.group {
+                                            if !seen.contains(&g.as_str())
+                                                && at.group.as_deref() != Some(g.as_str())
+                                            {
+                                                seen.push(g.as_str());
+                                                group_items.push((
+                                                    if snap.lang_en {
+                                                        format!("Move tab to {g}")
+                                                    } else {
+                                                        format!("Masukkan tab ke {g}")
+                                                    },
+                                                    format!("joinGroup:{g}"),
+                                                ));
+                                            }
+                                        }
+                                    }
+                                }
+                                if let Some(g) = &at.group {
+                                    group_items.push((
+                                        if snap.lang_en {
+                                            format!("Remove tab from {g}")
+                                        } else {
+                                            format!("Keluarkan tab dari {g}")
+                                        },
+                                        "leaveGroup".into(),
+                                    ));
+                                    group_items.push((
+                                        if snap.lang_en {
+                                            format!("Dissolve {g}")
+                                        } else {
+                                            format!("Bubarkan {g}")
+                                        },
+                                        "dissolveGroup".into(),
+                                    ));
+                                }
+                            }
+                            show_menu(hwnd, r.left, r.bottom, snap.lang_en, count(false), count(true), group_items)
+                        }
                     }
                     _ => {}
                 }
@@ -806,6 +868,7 @@ fn shortcut_for(vk: u32) -> Option<&'static str> {
         (0x4F, true) => Some("bookmarks"),
         (0x4B, true) => Some("duplicate"),
         (0x50, true) => Some("pin"),
+        (0x47, true) => Some("newGroup"),
         (0x54, false) => Some("new"),
         (0x57, false) => Some("close"),
         (0x09, false) => Some("cycle"),
