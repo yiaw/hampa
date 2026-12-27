@@ -1973,6 +1973,284 @@ pub fn export_bookmarks_html(bookmarks: &[(String, String)], add_date: u64) -> S
     out
 }
 
+/// Favicon tab: hanya dari stream GetFavicon WebView2 (ikon yang
+/// sudah diambil mesin web buat halaman itu), nol unduhan
+/// terpisah, nol fetch /favicon.ico, nol parsing HTML. Tab
+/// privat/sekali pakai boleh menampilkan favicon selama tab
+/// hidup, sama seperti judul, tapi tidak pernah disimpan ke
+/// disk, cache profil, sesi, atau riwayat; tutup tab, favicon
+/// ikut dibuang. Tab tidur mempertahankannya di memori struktur
+/// tab saja; sesudah restart kembali penanda netral.
+pub const FAVICON_MAX_BYTES: usize = 64 * 1024;
+pub const FAVICON_MAX_DIM: u32 = 256;
+pub const FAVICON_SIZE: usize = 16;
+pub const FAVICON_CACHE_MAX: usize = 128;
+/// Piksel favicon siap gambar: 16x16 BGRA premultiplied
+/// (format AlphaBlend AC_SRC_ALPHA), 1 KiB per ikon.
+pub type FaviconPixels = std::sync::Arc<[u8; FAVICON_SIZE * FAVICON_SIZE * 4]>;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FaviconFormat {
+    Png,
+    Ico,
+}
+
+/// Format dari magic byte saja; SVG/GIF/WebP/JPEG/HTML dan
+/// magic lain ditolak. ICO kursor (.cur, 00 00 02 00) bukan
+/// favicon dan ikut ditolak.
+pub fn favicon_format(bytes: &[u8]) -> Option<FaviconFormat> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some(FaviconFormat::Png)
+    } else if bytes.starts_with(&[0, 0, 1, 0]) {
+        Some(FaviconFormat::Ico)
+    } else {
+        None
+    }
+}
+
+/// Dimensi PNG dari chunk IHDR pertama; None kalau struktur
+/// awalnya tidak sah. CRC tidak diperiksa di sini, decoder
+/// yang menolak PNG rusak.
+pub fn favicon_png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if favicon_format(bytes) != Some(FaviconFormat::Png) || bytes.len() < 24 {
+        return None;
+    }
+    // Panjang chunk IHDR selalu 13, tipenya tepat sesudah magic.
+    if bytes[8..12] != [0, 0, 0, 13] || &bytes[12..16] != b"IHDR" {
+        return None;
+    }
+    let w = u32::from_be_bytes(bytes[16..20].try_into().ok()?);
+    let h = u32::from_be_bytes(bytes[20..24].try_into().ok()?);
+    (w > 0 && h > 0).then_some((w, h))
+}
+
+/// Entri PNG tertanam terbaik di ICO: dimensi terbesar yang
+/// masih <= 256 (byte dimensi 0 berarti 256), buat hasil
+/// downscale 16x16 paling bersih. Entri BMP/DIB lama tidak
+/// diterima; stream GetFavicon diminta format PNG, jadi ICO
+/// hanya jalur jaga-jaga dan entri PNG-nya yang dipakai.
+pub fn favicon_ico_png_entry(bytes: &[u8]) -> Option<&[u8]> {
+    if favicon_format(bytes) != Some(FaviconFormat::Ico) || bytes.len() < 6 {
+        return None;
+    }
+    let count = u16::from_le_bytes(bytes[4..6].try_into().ok()?) as usize;
+    if count == 0 || count > 64 {
+        return None;
+    }
+    let mut best: Option<(u32, &[u8])> = None;
+    for i in 0..count {
+        let at = 6 + i * 16;
+        let entry = bytes.get(at..at + 16)?;
+        let dim = |b: u8| if b == 0 { 256 } else { b as u32 };
+        let (w, h) = (dim(entry[0]), dim(entry[1]));
+        let size = u32::from_le_bytes(entry[8..12].try_into().ok()?) as usize;
+        let offset = u32::from_le_bytes(entry[12..16].try_into().ok()?) as usize;
+        let data = match bytes.get(offset..offset.checked_add(size)?) {
+            Some(d) => d,
+            None => continue,
+        };
+        if favicon_format(data) != Some(FaviconFormat::Png) {
+            continue;
+        }
+        // Dimensi entri dan IHDR harus sama-sama dalam batas.
+        let Some((pw, ph)) = favicon_png_dimensions(data) else {
+            continue;
+        };
+        if w > FAVICON_MAX_DIM || h > FAVICON_MAX_DIM || pw > FAVICON_MAX_DIM || ph > FAVICON_MAX_DIM
+        {
+            continue;
+        }
+        let score = pw.max(ph);
+        if best.map(|(s, _)| score > s).unwrap_or(true) {
+            best = Some((score, data));
+        }
+    }
+    best.map(|(_, d)| d)
+}
+
+/// Gerbang sebelum decode: ukuran, magic, dan dimensi sumber.
+/// Rusak/terlalu besar/format tak didukung berarti penanda
+/// netral, tab tetap jalan, tidak ada retry unduh sendiri.
+pub fn validate_favicon_bytes(bytes: &[u8]) -> Option<FaviconFormat> {
+    if bytes.is_empty() || bytes.len() > FAVICON_MAX_BYTES {
+        return None;
+    }
+    match favicon_format(bytes)? {
+        FaviconFormat::Png => {
+            let (w, h) = favicon_png_dimensions(bytes)?;
+            (w <= FAVICON_MAX_DIM && h <= FAVICON_MAX_DIM).then_some(FaviconFormat::Png)
+        }
+        FaviconFormat::Ico => favicon_ico_png_entry(bytes).map(|_| FaviconFormat::Ico),
+    }
+}
+
+/// Kunci cache favicon: profil + origin persis (site_origin).
+/// Pemisah NUL tidak mungkin muncul di nama profil maupun
+/// origin, jadi kunci dua profil tidak pernah bertabrakan.
+pub fn favicon_cache_key(profile: &str, origin: &str) -> String {
+    format!("{profile}\0{origin}")
+}
+
+/// Cache favicon memori saja, maks 128 entri, LRU. Hanya tab
+/// normal yang membaca/menulis; privat dan sekali pakai tidak
+/// pernah masuk sini. Dibuang saat penuh (yang paling lama
+/// tidak dipakai), ganti profil (proses baru, cache kosong),
+/// dan tidak pernah menyentuh disk.
+#[derive(Default)]
+pub struct FaviconCache {
+    entries: Vec<(String, FaviconPixels)>,
+}
+
+impl FaviconCache {
+    pub fn get(&mut self, key: &str) -> Option<FaviconPixels> {
+        let pos = self.entries.iter().position(|(k, _)| k == key)?;
+        let entry = self.entries.remove(pos);
+        let pixels = entry.1.clone();
+        self.entries.push(entry);
+        Some(pixels)
+    }
+
+    pub fn put(&mut self, key: String, pixels: FaviconPixels) {
+        if let Some(pos) = self.entries.iter().position(|(k, _)| *k == key) {
+            self.entries.remove(pos);
+        }
+        self.entries.push((key, pixels));
+        while self.entries.len() > FAVICON_CACHE_MAX {
+            self.entries.remove(0);
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+/// Keputusan favicon saat navigasi mulai: origin sama boleh
+/// mempertahankan ikon, origin beda atau bukan http/https
+/// dibersihkan ke penanda netral sampai FaviconChanged origin
+/// baru tiba.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FaviconNav {
+    Keep,
+    Clear,
+}
+
+pub fn favicon_nav_action(current_origin: Option<&str>, new_url: &str) -> FaviconNav {
+    match (current_origin, site_origin(new_url)) {
+        (Some(cur), Some(new)) if cur == new => FaviconNav::Keep,
+        _ => FaviconNav::Clear,
+    }
+}
+
+/// Hasil GetFavicon hanya diterima kalau tokennya lebih baru
+/// dari watermark tab (navigasi beda origin menaikkan
+/// watermark, jadi hasil permintaan lama selalu basi) dan
+/// origin saat meminta masih origin URL tab sekarang.
+pub fn favicon_result_current(
+    token: u64,
+    tab_watermark: u64,
+    request_origin: &str,
+    current_url: &str,
+) -> bool {
+    token > tab_watermark
+        && site_origin(current_url).as_deref() == Some(request_origin)
+}
+
+/// Huruf penanda netral saat tidak ada favicon: huruf/angka
+/// pertama host, kalau tidak ada dari judul, terakhir 'H'.
+pub fn neutral_favicon_letter(title: &str, url: &str) -> char {
+    let host = host_of(url).unwrap_or_default();
+    let host = host.strip_prefix("www.").unwrap_or(&host);
+    host.chars()
+        .chain(title.chars())
+        .find(|c| c.is_alphanumeric())
+        .map(|c| c.to_uppercase().next().unwrap_or(c))
+        .unwrap_or('H')
+}
+
+/// Kecilkan BGRA non-premultiplied (hasil decode) jadi 16x16
+/// BGRA premultiplied siap AlphaBlend, rata-rata kotak dengan
+/// bobot alfa supaya tepi transparan tidak menggelapkan ikon.
+/// Sumber 1..=256 px, stride boleh lebih besar dari w*4 dan
+/// boleh negatif (baris bawah ke atas, Scan0 menunjuk baris
+/// pertama yang digambar). Hanya hasil 16x16 yang disimpan.
+pub fn downscale_bgra_to_16(
+    src: &[u8],
+    w: u32,
+    h: u32,
+    stride: i32,
+) -> Option<[u8; FAVICON_SIZE * FAVICON_SIZE * 4]> {
+    if w == 0 || h == 0 || w > FAVICON_MAX_DIM || h > FAVICON_MAX_DIM {
+        return None;
+    }
+    let row_bytes = (w as usize).checked_mul(4)?;
+    if (stride.unsigned_abs() as usize) < row_bytes {
+        return None;
+    }
+    let need = (stride.unsigned_abs() as usize)
+        .checked_mul(h as usize - 1)?
+        .checked_add(row_bytes)?;
+    if src.len() < need {
+        return None;
+    }
+    let pixel = |x: u32, y: u32| -> [u32; 4] {
+        let at = y as i64 * stride as i64 + x as i64 * 4;
+        // Stride negatif: Scan0 baris teratas, baris berikut di
+        // alamat lebih kecil; pemanggil menyerahkan slice yang
+        // dimulai dari alamat terkecil, jadi geser di sini.
+        let at = if stride < 0 {
+            at + (h as i64 - 1) * stride.unsigned_abs() as i64
+        } else {
+            at
+        } as usize;
+        [
+            src[at] as u32,
+            src[at + 1] as u32,
+            src[at + 2] as u32,
+            src[at + 3] as u32,
+        ]
+    };
+    let mut out = [0u8; FAVICON_SIZE * FAVICON_SIZE * 4];
+    for dy in 0..FAVICON_SIZE as u32 {
+        let y0 = dy * h / FAVICON_SIZE as u32;
+        let y1 = ((dy + 1) * h / FAVICON_SIZE as u32).max(y0 + 1).min(h);
+        for dx in 0..FAVICON_SIZE as u32 {
+            let x0 = dx * w / FAVICON_SIZE as u32;
+            let x1 = ((dx + 1) * w / FAVICON_SIZE as u32).max(x0 + 1).min(w);
+            let (mut b, mut g, mut r, mut a, mut n) = (0u64, 0u64, 0u64, 0u64, 0u64);
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let p = pixel(x, y);
+                    let alpha = p[3] as u64;
+                    b += p[0] as u64 * alpha;
+                    g += p[1] as u64 * alpha;
+                    r += p[2] as u64 * alpha;
+                    a += alpha;
+                    n += 1;
+                }
+            }
+            let at = (dy as usize * FAVICON_SIZE + dx as usize) * 4;
+            if a > 0 && n > 0 {
+                // Premultiplied: kanal * alfa / 255, dirata-rata
+                // per piksel sumber.
+                out[at] = (b / (255 * n)) as u8;
+                out[at + 1] = (g / (255 * n)) as u8;
+                out[at + 2] = (r / (255 * n)) as u8;
+                out[at + 3] = (a / n) as u8;
+            }
+        }
+    }
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3228,5 +3506,161 @@ mod tests {
         ];
         assert!(address_suggestions("contoh", &[], &hist, 8).is_empty());
         assert!(address_suggestions("beranda", &[], &hist, 8).is_empty());
+    }
+
+    fn png_header(w: u32, h: u32) -> Vec<u8> {
+        let mut v = b"\x89PNG\r\n\x1a\n".to_vec();
+        v.extend_from_slice(&13u32.to_be_bytes());
+        v.extend_from_slice(b"IHDR");
+        v.extend_from_slice(&w.to_be_bytes());
+        v.extend_from_slice(&h.to_be_bytes());
+        v.extend_from_slice(&[8, 6, 0, 0, 0]);
+        v
+    }
+
+    #[test]
+    fn favicon_validasi_magic_ukuran_dimensi() {
+        assert_eq!(validate_favicon_bytes(&png_header(16, 16)), Some(FaviconFormat::Png));
+        assert_eq!(validate_favicon_bytes(&png_header(256, 256)), Some(FaviconFormat::Png));
+        // dimensi sumber di atas 256 ditolak
+        assert_eq!(validate_favicon_bytes(&png_header(257, 16)), None);
+        assert_eq!(validate_favicon_bytes(&png_header(16, 0)), None);
+        // format lain ditolak dari magic-nya
+        for bad in [
+            &b"<svg xmlns='x'></svg>"[..],
+            b"GIF89a....",
+            b"RIFF....WEBP",
+            b"\xff\xd8\xff\xe0jpeg",
+            b"<html>404</html>",
+            b"\x00\x00\x02\x00kursor",
+            b"",
+            b"\x89PNG",
+        ] {
+            assert_eq!(validate_favicon_bytes(bad), None, "{bad:?}");
+        }
+        // hard cap 64 KiB
+        let mut big = png_header(16, 16);
+        big.resize(FAVICON_MAX_BYTES, 0);
+        assert_eq!(validate_favicon_bytes(&big), Some(FaviconFormat::Png));
+        big.push(0);
+        assert_eq!(validate_favicon_bytes(&big), None);
+        // IHDR rusak
+        let mut rusak = png_header(16, 16);
+        rusak[12] = b'X';
+        assert_eq!(validate_favicon_bytes(&rusak), None);
+    }
+
+    #[test]
+    fn favicon_ico_entri_png_terbaik() {
+        let kecil = png_header(16, 16);
+        let besar = png_header(64, 64);
+        let mut ico = vec![0, 0, 1, 0, 2, 0];
+        let off1 = 6 + 32;
+        let off2 = off1 + kecil.len();
+        for (dim, size, off) in [(16u8, kecil.len(), off1), (64, besar.len(), off2)] {
+            ico.extend_from_slice(&[dim, dim, 0, 0, 1, 0, 32, 0]);
+            ico.extend_from_slice(&(size as u32).to_le_bytes());
+            ico.extend_from_slice(&(off as u32).to_le_bytes());
+        }
+        ico.extend_from_slice(&kecil);
+        ico.extend_from_slice(&besar);
+        assert_eq!(validate_favicon_bytes(&ico), Some(FaviconFormat::Ico));
+        assert_eq!(favicon_ico_png_entry(&ico), Some(&besar[..]));
+        // ICO entri BMP saja tidak diterima
+        let mut bmp = vec![0, 0, 1, 0, 1, 0, 16, 16, 0, 0, 1, 0, 32, 0];
+        bmp.extend_from_slice(&4u32.to_le_bytes());
+        bmp.extend_from_slice(&22u32.to_le_bytes());
+        bmp.extend_from_slice(&[40, 0, 0, 0]);
+        assert_eq!(validate_favicon_bytes(&bmp), None);
+        // offset di luar berkas tidak panik
+        let mut liar = ico.clone();
+        liar[6 + 12] = 0xff;
+        liar[6 + 16 + 12] = 0xff;
+        assert_eq!(validate_favicon_bytes(&liar), None);
+    }
+
+    #[test]
+    fn favicon_cache_lru_dan_kunci_profil() {
+        let px = |v: u8| std::sync::Arc::new([v; FAVICON_SIZE * FAVICON_SIZE * 4]);
+        let mut cache = FaviconCache::default();
+        assert!(cache.is_empty());
+        for i in 0..FAVICON_CACHE_MAX {
+            cache.put(favicon_cache_key("Utama", &format!("https://s{i}.test")), px(1));
+        }
+        assert_eq!(cache.len(), FAVICON_CACHE_MAX);
+        // sentuh yang tertua: dia jadi paling baru
+        assert!(cache.get(&favicon_cache_key("Utama", "https://s0.test")).is_some());
+        cache.put(favicon_cache_key("Utama", "https://baru.test"), px(2));
+        assert_eq!(cache.len(), FAVICON_CACHE_MAX);
+        assert!(cache.get(&favicon_cache_key("Utama", "https://s0.test")).is_some());
+        assert!(cache.get(&favicon_cache_key("Utama", "https://s1.test")).is_none());
+        // profil lain tidak membaca entri profil ini
+        assert!(cache.get(&favicon_cache_key("Kerja", "https://s0.test")).is_none());
+        // put kunci sama mengganti, bukan menggandakan
+        cache.put(favicon_cache_key("Utama", "https://s0.test"), px(3));
+        assert_eq!(cache.len(), FAVICON_CACHE_MAX);
+        assert_eq!(cache.get(&favicon_cache_key("Utama", "https://s0.test")).unwrap()[0], 3);
+        cache.clear();
+        assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn favicon_navigasi_dan_hasil_basi() {
+        // origin sama dipertahankan, beda dibersihkan
+        assert_eq!(
+            favicon_nav_action(Some("https://a.test"), "https://a.test/lain"),
+            FaviconNav::Keep
+        );
+        assert_eq!(
+            favicon_nav_action(Some("https://a.test"), "https://b.test/"),
+            FaviconNav::Clear
+        );
+        assert_eq!(favicon_nav_action(Some("https://a.test"), HOME_URL), FaviconNav::Clear);
+        assert_eq!(favicon_nav_action(None, "https://a.test/"), FaviconNav::Clear);
+        // token lama sesudah watermark navigasi = basi, walau
+        // origin-nya cocok lagi (A -> B -> A)
+        assert!(favicon_result_current(10, 5, "https://a.test", "https://a.test/x"));
+        assert!(!favicon_result_current(5, 5, "https://a.test", "https://a.test/x"));
+        assert!(!favicon_result_current(10, 5, "https://a.test", "https://b.test/x"));
+        assert!(!favicon_result_current(10, 5, "https://a.test", HOME_URL));
+    }
+
+    #[test]
+    fn favicon_penanda_netral_dan_downscale() {
+        assert_eq!(neutral_favicon_letter("Judul", "https://www.contoh.test/x"), 'C');
+        assert_eq!(neutral_favicon_letter("berita pagi", HOME_URL), 'B');
+        assert_eq!(neutral_favicon_letter("", ""), 'H');
+        // 32x32 merah pekat (BGRA) jadi 16x16 merah pekat
+        let mut src = vec![0u8; 32 * 32 * 4];
+        for p in src.chunks_exact_mut(4) {
+            p.copy_from_slice(&[0, 0, 255, 255]);
+        }
+        let out = downscale_bgra_to_16(&src, 32, 32, 32 * 4).unwrap();
+        assert!(out.chunks_exact(4).all(|p| p == [0, 0, 255, 255]));
+        // setengah transparan: premultiplied, alfa ikut rata-rata
+        let mut src = vec![0u8; 16 * 16 * 4];
+        for p in src.chunks_exact_mut(4) {
+            p.copy_from_slice(&[255, 255, 255, 128]);
+        }
+        let out = downscale_bgra_to_16(&src, 16, 16, 16 * 4).unwrap();
+        assert_eq!(&out[0..4], &[128, 128, 128, 128]);
+        // sumber kecil 1x1 memenuhi semua piksel
+        let out = downscale_bgra_to_16(&[10, 20, 30, 255], 1, 1, 4).unwrap();
+        assert!(out.chunks_exact(4).all(|p| p == [10, 20, 30, 255]));
+        // stride berpadding dan stride negatif
+        let mut padded = vec![0u8; 16 * (16 * 4 + 8)];
+        for y in 0..16 {
+            for x in 0..16 {
+                let at = y * (16 * 4 + 8) + x * 4;
+                padded[at..at + 4].copy_from_slice(&[0, 255, 0, 255]);
+            }
+        }
+        let out = downscale_bgra_to_16(&padded, 16, 16, 16 * 4 + 8).unwrap();
+        assert!(out.chunks_exact(4).all(|p| p == [0, 255, 0, 255]));
+        // masukan tidak sah
+        assert!(downscale_bgra_to_16(&src, 0, 16, 64).is_none());
+        assert!(downscale_bgra_to_16(&src, 257, 16, 64).is_none());
+        assert!(downscale_bgra_to_16(&[0; 8], 16, 16, 64).is_none());
+        assert!(downscale_bgra_to_16(&src, 16, 16, 10).is_none());
     }
 }

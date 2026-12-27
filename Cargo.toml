@@ -21,10 +21,15 @@ serde_json = { version = "1", features = ["raw_value"] }
 tao = "0.38"
 webview2-com = "0.39"
 windows-core = "0.62"
+# Sudah ada di pohon dependensi lewat webview2-com; dipakai
+# langsung hanya buat tipe IStream stream favicon.
+windows = { version = "0.62", default-features = false, features = ["Win32_System_Com_StructuredStorage", "Win32_System_Memory"] }
 wry = { version = "0.58", default-features = false }
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
+    "Win32_Graphics_GdiPlus",
+    "Win32_System_Com",
     "Win32_System_DataExchange",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_LibraryLoader",

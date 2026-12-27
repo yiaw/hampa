@@ -73,6 +73,10 @@ pub struct TabSnap {
     pub left_secs: Option<u64>,
     pub pinned: bool,
     pub muted: bool,
+    /// Favicon 16x16 BGRA premultiplied siap AlphaBlend;
+    /// None berarti penanda netral favicon_letter.
+    pub favicon: Option<hampa::logic::FaviconPixels>,
+    pub favicon_letter: char,
     pub group: Option<String>,
     pub groupable: bool,
     /// Indeks tab asli; snap hanya berisi tab terlihat, grup
@@ -353,6 +357,59 @@ unsafe fn text(hdc: HDC, r: &RECT, txt: &str, color: COLORREF, flags: u32) {
     DrawTextW(hdc, w.as_mut_ptr(), -1, &mut rr, flags);
 }
 
+/// Gambar favicon 16x16 (BGRA premultiplied) di rect ikon tab
+/// lewat DIB section + AlphaBlend. DIB dibuat per gambar dan
+/// langsung dibuang; tidak ada bitmap yang disimpan native.
+unsafe fn draw_favicon(hdc: HDC, r: &RECT, pixels: &[u8; 16 * 16 * 4]) {
+    let mut bmi: BITMAPINFO = std::mem::zeroed();
+    bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+    bmi.bmiHeader.biWidth = 16;
+    bmi.bmiHeader.biHeight = -16; // top-down
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+    let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+    let dib = CreateDIBSection(
+        hdc,
+        &bmi,
+        DIB_RGB_COLORS,
+        &mut bits,
+        std::ptr::null_mut(),
+        0,
+    );
+    if dib.is_null() || bits.is_null() {
+        if !dib.is_null() {
+            DeleteObject(dib as _);
+        }
+        return;
+    }
+    std::ptr::copy_nonoverlapping(pixels.as_ptr(), bits as *mut u8, pixels.len());
+    let src = CreateCompatibleDC(hdc);
+    let old = SelectObject(src, dib as _);
+    let blend = BLENDFUNCTION {
+        BlendOp: AC_SRC_OVER as u8,
+        BlendFlags: 0,
+        SourceConstantAlpha: 255,
+        AlphaFormat: AC_SRC_ALPHA as u8,
+    };
+    AlphaBlend(
+        hdc,
+        r.left,
+        r.top,
+        r.right - r.left,
+        r.bottom - r.top,
+        src,
+        0,
+        0,
+        16,
+        16,
+        blend,
+    );
+    SelectObject(src, old);
+    DeleteDC(src);
+    DeleteObject(dib as _);
+}
+
 fn clock_text(lang_en: bool) -> String {
     unsafe {
         let mut t: windows_sys::Win32::Foundation::SYSTEMTIME = std::mem::zeroed();
@@ -431,9 +488,31 @@ unsafe fn paint(hwnd: HWND, sh: &Shared) {
             label.push_str(&format!(" · {}:{:02}", left / 60, left % 60));
         }
         let color = if i == snap.active { p.fg } else { p.muted };
+        // Slot favicon 16px di kiri judul, judul geser. Label
+        // grup terlipat selalu penanda netral: ikon anggota
+        // pertama menyesatkan buat label banyak tab. Tab
+        // sempit minimum 90px tetap muat ikon + judul.
+        let icon = RECT {
+            left: r.left + s(scale, 10),
+            top: (r.top + r.bottom) / 2 - s(scale, 8),
+            right: r.left + s(scale, 26),
+            bottom: (r.top + r.bottom) / 2 + s(scale, 8),
+        };
+        match (&tab.favicon, tab.collapsed_count) {
+            (Some(pixels), None) => draw_favicon(mem, &icon, pixels),
+            _ => {
+                round_card(mem, &icon, p.field, p.line);
+                let letter = if tab.collapsed_count.is_some() || tab.favicon_letter == '\0' {
+                    "H".to_string()
+                } else {
+                    tab.favicon_letter.to_string()
+                };
+                text(mem, &icon, &letter, p.muted, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
+            }
+        }
         // tab ter-pin tidak bisa ditutup: tidak ada tombol ×
         let tr = RECT {
-            left: r.left + s(scale, 10),
+            left: icon.right + s(scale, 6),
             right: r.right
                 - if tab.pinned || tab.collapsed_count.is_some() {
                     s(scale, 10)

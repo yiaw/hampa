@@ -77,6 +77,14 @@ mod app {
         /// Posisi scroll terakhir, dipulihkan saat tab bangun.
         scroll_y: f64,
         restore_scroll: bool,
+        /// Favicon 16x16 siap gambar + origin-nya, memori saja:
+        /// tidak masuk sesi/riwayat/disk, tab tidur tetap
+        /// membawanya, tutup tab ikut dibuang.
+        favicon: Option<FaviconPixels>,
+        favicon_origin: Option<String>,
+        /// Watermark token favicon: hasil GetFavicon dengan
+        /// token <= ini basi (navigasi beda origin menaikkannya).
+        favicon_watermark: u64,
     }
 
     /// Tab normal yang baru ditutup, buat Ctrl+Shift+T.
@@ -103,6 +111,9 @@ mod app {
         Nav(u64, String),
         Title(u64, String),
         Loaded(u64, String),
+        /// Hasil GetFavicon: (tab, token, origin saat meminta,
+        /// piksel 16x16; None = rusak/ditolak, penanda netral).
+        Favicon(u64, u64, String, Option<FaviconPixels>),
         NewWindow(String),
         DownloadStarted(String, String),
         DownloadDone(String, Option<String>, bool),
@@ -295,6 +306,217 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
         }
     }
 
+    /// Token permintaan favicon monotonik global. Navigasi beda
+    /// origin menaikkan watermark tab ke nilai sekarang, jadi
+    /// hasil permintaan yang sedang terbang selalu basi.
+    static FAVICON_SEQ: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
+
+    fn favicon_next_token() -> u64 {
+        FAVICON_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+    }
+
+    fn favicon_watermark_now() -> u64 {
+        FAVICON_SEQ.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Baca stream favicon dengan hard cap: satu byte di atas
+    /// batas saja sudah ditolak, sisanya tidak dibaca.
+    fn read_favicon_stream(stream: &windows::Win32::System::Com::IStream) -> Option<Vec<u8>> {
+        let mut buf = vec![0u8; FAVICON_MAX_BYTES + 1];
+        let mut total = 0usize;
+        while total < buf.len() {
+            let mut read = 0u32;
+            let hr = unsafe {
+                stream.Read(
+                    buf[total..].as_mut_ptr() as *mut core::ffi::c_void,
+                    (buf.len() - total) as u32,
+                    Some(&mut read),
+                )
+            };
+            if hr.is_err() || read == 0 {
+                break;
+            }
+            total += read as usize;
+        }
+        if total == 0 || total > FAVICON_MAX_BYTES {
+            return None;
+        }
+        buf.truncate(total);
+        Some(buf)
+    }
+
+    /// Decode PNG (atau entri PNG di ICO) jadi 16x16 BGRA
+    /// premultiplied lewat GDI+ bawaan Windows: nol crate
+    /// gambar, nol proses baru. Gagal di langkah mana pun
+    /// berarti penanda netral, bukan retry.
+    fn decode_favicon(bytes: &[u8]) -> Option<FaviconPixels> {
+        use windows::Win32::Foundation::HGLOBAL;
+        use windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
+        use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+        use windows_core::Interface;
+        use windows_sys::Win32::Graphics::GdiPlus::*;
+        let png: &[u8] = match validate_favicon_bytes(bytes)? {
+            FaviconFormat::Png => bytes,
+            FaviconFormat::Ico => favicon_ico_png_entry(bytes)?,
+        };
+        unsafe {
+            // GDI+ dinyalakan sekali, tidak pernah dimatikan:
+            // prosesnya sama dengan shell, umurnya sama.
+            static GDIPLUS: std::sync::Once = std::sync::Once::new();
+            GDIPLUS.call_once(|| {
+                let input = GdiplusStartupInput {
+                    GdiplusVersion: 1,
+                    ..Default::default()
+                };
+                let mut token = 0usize;
+                let _ = GdiplusStartup(&mut token, &input, std::ptr::null_mut());
+            });
+            let hglobal: HGLOBAL = GlobalAlloc(GMEM_MOVEABLE, png.len()).ok()?;
+            let dst = GlobalLock(hglobal);
+            if dst.is_null() {
+                return None;
+            }
+            std::ptr::copy_nonoverlapping(png.as_ptr(), dst as *mut u8, png.len());
+            let _ = GlobalUnlock(hglobal);
+            // fDeleteOnRelease: stream yang membebaskan HGLOBAL;
+            // gagal buat stream, HGLOBAL masih milik kita.
+            let stream = match CreateStreamOnHGlobal(hglobal, true) {
+                std::result::Result::Ok(s) => s,
+                std::result::Result::Err(_) => {
+                    let _ = windows::Win32::Foundation::GlobalFree(Some(hglobal));
+                    return None;
+                }
+            };
+            let mut bitmap: *mut GpBitmap = std::ptr::null_mut();
+            if GdipCreateBitmapFromStream(stream.as_raw(), &mut bitmap) != Ok || bitmap.is_null() {
+                return None;
+            }
+            let result = (|| {
+                let (mut w, mut h) = (0u32, 0u32);
+                if GdipGetImageWidth(bitmap as *mut GpImage, &mut w) != Ok
+                    || GdipGetImageHeight(bitmap as *mut GpImage, &mut h) != Ok
+                    || w == 0
+                    || h == 0
+                    || w > FAVICON_MAX_DIM
+                    || h > FAVICON_MAX_DIM
+                {
+                    return None;
+                }
+                let rect = Rect {
+                    X: 0,
+                    Y: 0,
+                    Width: w as i32,
+                    Height: h as i32,
+                };
+                let mut data = BitmapData::default();
+                // PixelFormat32bppARGB GDI+ (BGRA di memori).
+                const PIXEL_FORMAT_32BPP_ARGB: i32 = 2498570;
+                if GdipBitmapLockBits(
+                    bitmap,
+                    &rect,
+                    ImageLockModeRead as u32,
+                    PIXEL_FORMAT_32BPP_ARGB,
+                    &mut data,
+                ) != Ok
+                {
+                    return None;
+                }
+                let stride = data.Stride;
+                let span = (stride.unsigned_abs() as usize)
+                    .checked_mul(h as usize - 1)?
+                    .checked_add(w as usize * 4)?;
+                let base = if stride < 0 {
+                    (data.Scan0 as *const u8).add((h as usize - 1) * stride.unsigned_abs() as usize)
+                } else {
+                    data.Scan0 as *const u8
+                };
+                let src = std::slice::from_raw_parts(base, span);
+                let pixels = downscale_bgra_to_16(src, w, h, stride);
+                let _ = GdipBitmapUnlockBits(bitmap, &mut data);
+                pixels.map(std::sync::Arc::new)
+            })();
+            let _ = GdipDisposeImage(bitmap as *mut GpImage);
+            result
+        }
+    }
+
+    /// Minta favicon halaman sekarang ke WebView2 (stream ikon
+    /// yang sudah diambil mesin web; bukan unduhan sendiri).
+    /// Format diminta PNG; validasi magic tetap menolak apa pun
+    /// selain PNG/ICO. Hasil basi dibuang di penerima lewat
+    /// token + origin.
+    fn request_favicon(
+        view: &WebView,
+        id: u64,
+        origin: String,
+        proxy: EventLoopProxy<UserEvent>,
+    ) {
+        use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_15;
+        use windows_core::Interface;
+        if let Ok(wv15) = view.webview().cast::<ICoreWebView2_15>() {
+            request_favicon_wv15(&wv15, id, origin, proxy);
+        }
+    }
+
+    /// Daftarkan FaviconChanged satu webview. Origin diambil
+    /// dari Source sender saat event, bukan dari URL tab yang
+    /// bisa sudah bergeser.
+    fn install_favicon(view: &WebView, id: u64, proxy: EventLoopProxy<UserEvent>) {
+        use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_15;
+        use webview2_com::FaviconChangedEventHandler;
+        use windows_core::{Interface, PWSTR};
+        let Ok(wv15) = view.webview().cast::<ICoreWebView2_15>() else {
+            return;
+        };
+        let handler = FaviconChangedEventHandler::create(Box::new(move |sender, _args| {
+            let Some(sender) = sender else { return Ok(()) };
+            let mut uri = PWSTR::null();
+            let url = unsafe {
+                if sender.Source(&mut uri).is_err() {
+                    return Ok(());
+                }
+                uri.to_string().unwrap_or_default()
+            };
+            if let Some(origin) = site_origin(&url) {
+                // Sender adalah webview tab ini; bungkus ulang
+                // secukupnya buat request_favicon lewat cast.
+                if let Ok(wv15) = sender.cast::<ICoreWebView2_15>() {
+                    request_favicon_wv15(&wv15, id, origin, proxy.clone());
+                }
+            }
+            Ok(())
+        }));
+        let mut token: i64 = 0;
+        unsafe {
+            let _ = wv15.add_FaviconChanged(&handler, &mut token);
+        }
+    }
+
+    fn request_favicon_wv15(
+        wv15: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_15,
+        id: u64,
+        origin: String,
+        proxy: EventLoopProxy<UserEvent>,
+    ) {
+        use webview2_com::GetFaviconCompletedHandler;
+        use webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_FAVICON_IMAGE_FORMAT_PNG;
+        let token = favicon_next_token();
+        let handler = GetFaviconCompletedHandler::create(Box::new(move |code, stream| {
+            let pixels = match (code, stream) {
+                (Ok(()), Some(stream)) => {
+                    read_favicon_stream(&stream).and_then(|b| decode_favicon(&b))
+                }
+                _ => None,
+            };
+            let _ = proxy.send_event(UserEvent::Favicon(id, token, origin.clone(), pixels));
+            Ok(())
+        }));
+        unsafe {
+            let _ = wv15.GetFavicon(COREWEBVIEW2_FAVICON_IMAGE_FORMAT_PNG, &handler);
+        }
+    }
+
     /// Adblock subresource: interceptor WebResourceRequested
     /// memblokir script/gambar/fetch/iframe dari domain iklan &
     /// tracker dengan respons 403 kosong, sebelum jaringan.
@@ -424,6 +646,9 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
         /// sekali pakai, sesudah navigasi, dan ganti tab.
         suggestions: Vec<(String, String, bool)>,
         suggestions_tab: Option<u64>,
+        /// Cache favicon memori profil aktif, tab normal saja.
+        favicon_cache: FaviconCache,
+        profile: String,
         proxy: EventLoopProxy<UserEvent>,
         shared_ctx: Option<WebContext>,
         hwnd: isize,
@@ -591,6 +816,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                     if adblock {
                         install_adblock(&view);
                     }
+                    install_favicon(&view, id, self.proxy.clone());
                     (Some(view), ctx_owned, data_dir)
                 }
                 Err(e) => {
@@ -660,6 +886,9 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 busy: false,
                 scroll_y: 0.0,
                 restore_scroll: false,
+                favicon: None,
+                favicon_origin: None,
+                favicon_watermark: 0,
             });
             if activate || self.tabs.len() == 1 {
                 self.active = self.tabs.len() - 1;
@@ -722,6 +951,9 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 busy: false,
                 scroll_y: 0.0,
                 restore_scroll: false,
+                favicon: None,
+                favicon_origin: None,
+                favicon_watermark: 0,
             });
             self.active = at;
             // Duplikat masuk grup terlipat membuka lipatannya,
@@ -1057,6 +1289,9 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 busy: false,
                 scroll_y: 0.0,
                 restore_scroll: false,
+                favicon: None,
+                favicon_origin: None,
+                favicon_watermark: 0,
             });
             self.active = at;
             self.panel = Panel::None;
@@ -1151,6 +1386,9 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 busy: false,
                 scroll_y: 0.0,
                 restore_scroll: false,
+                favicon: None,
+                favicon_origin: None,
+                favicon_watermark: 0,
             });
             self.active = at;
             self.panel = Panel::None;
@@ -1420,6 +1658,9 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 busy: false,
                 scroll_y: 0.0,
                 restore_scroll: false,
+                favicon: None,
+                favicon_origin: None,
+                favicon_watermark: 0,
             });
             self.active = at;
             if let Some(g) = &self.tabs[at].group.clone() {
@@ -1632,10 +1873,14 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             let index = self.active;
             self.panel = Panel::None;
             if url == HOME_URL {
-                // Pulang ke beranda native: renderer dimatikan.
+                // Pulang ke beranda native: renderer dimatikan,
+                // favicon situs lama dibuang ke penanda netral.
                 self.tabs[index].view = None;
                 self.tabs[index].url = HOME_URL.into();
                 self.tabs[index].title = "Tab baru".into();
+                self.tabs[index].favicon = None;
+                self.tabs[index].favicon_origin = None;
+                self.tabs[index].favicon_watermark = favicon_watermark_now();
                 self.layout(w, h);
                 native::focus_addr(false);
                 self.save_session();
@@ -1949,6 +2194,8 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                         },
                         pinned: t.pinned,
                         muted: t.muted,
+                        favicon: t.favicon.clone(),
+                        favicon_letter: neutral_favicon_letter(&t.title, &t.url),
                         group: t.group.clone(),
                         groupable: can_group_tab(t.kind.as_str(), &t.url, t.pinned),
                         }
@@ -2227,6 +2474,8 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             collapsed_groups: Vec::new(),
             suggestions: Vec::new(),
             suggestions_tab: None,
+            favicon_cache: FaviconCache::default(),
+            profile: profile_name(),
             proxy: proxy.clone(),
             shared_ctx: None,
             hwnd,
@@ -2432,6 +2681,36 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             }
             UserEvent::Nav(id, url) => {
                 let mut save_lru = false;
+                // Favicon: origin beda dibersihkan ke penanda
+                // netral saat navigasi mulai (hasil terbang jadi
+                // basi lewat watermark); tab normal boleh langsung
+                // memakai cache memori profilnya, privat/sekali
+                // pakai tidak pernah membaca cache.
+                let favicon_origin = site_origin(&url);
+                let mut favicon_key = None;
+                if let Some(tab) = app.tabs.iter_mut().find(|t| t.id == id) {
+                    if favicon_nav_action(tab.favicon_origin.as_deref(), &url)
+                        == FaviconNav::Clear
+                    {
+                        tab.favicon = None;
+                        tab.favicon_origin = None;
+                        tab.favicon_watermark = favicon_watermark_now();
+                        if tab.kind == Kind::Normal {
+                            if let Some(origin) = &favicon_origin {
+                                favicon_key =
+                                    Some(favicon_cache_key(&app.profile, origin));
+                            }
+                        }
+                    }
+                }
+                if let Some(key) = favicon_key {
+                    if let Some(pixels) = app.favicon_cache.get(&key) {
+                        if let Some(tab) = app.tabs.iter_mut().find(|t| t.id == id) {
+                            tab.favicon = Some(pixels);
+                            tab.favicon_origin = favicon_origin.clone();
+                        }
+                    }
+                }
                 if let Some(tab) = app.tabs.iter_mut().find(|t| t.id == id) {
                     if !url.starts_with("about:") && !url.starts_with("data:") {
                         tab.url = canonical_url(&url);
@@ -2500,7 +2779,44 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                         app.store.save_history();
                     }
                 }
+                // Jaga-jaga halaman dari cache yang tidak
+                // memicu FaviconChanged: minta sekali sesudah
+                // muat selesai. Token+origin membuang yang basi.
+                if let Some(origin) = site_origin(&url) {
+                    if let Some(view) = app
+                        .tabs
+                        .iter()
+                        .find(|t| t.id == id)
+                        .and_then(|t| t.view.as_ref())
+                    {
+                        request_favicon(view, id, origin, app.proxy.clone());
+                    }
+                }
                 app.save_session();
+            }
+            UserEvent::Favicon(id, token, origin, pixels) => {
+                let mut cache_put = None;
+                if let Some(tab) = app.tabs.iter_mut().find(|t| t.id == id) {
+                    if favicon_result_current(token, tab.favicon_watermark, &origin, &tab.url) {
+                        tab.favicon_watermark = token;
+                        tab.favicon_origin = Some(origin.clone());
+                        tab.favicon = pixels.clone();
+                        // Hanya tab normal yang masuk cache memori
+                        // profil; privat/sekali pakai hidup di tab
+                        // ini saja dan dibuang saat tab ditutup.
+                        if tab.kind == Kind::Normal {
+                            if let Some(pixels) = pixels {
+                                cache_put = Some((
+                                    favicon_cache_key(&app.profile, &origin),
+                                    pixels,
+                                ));
+                            }
+                        }
+                    }
+                }
+                if let Some((key, pixels)) = cache_put {
+                    app.favicon_cache.put(key, pixels);
+                }
             }
             UserEvent::NewWindow(url) => {
                 let url = normalize_input_with(&url, &app.store.settings.search_engine);
