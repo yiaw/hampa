@@ -210,8 +210,9 @@ mod app {
     fn shortcut_script(id: u64) -> String {
         format!(
             r#"(function(){{if(window.__hampaKeys)return;window.__hampaKeys=1;
-document.addEventListener('keydown',function(e){{var k=(e.key||'').toLowerCase();var c=null;
-if(e.ctrlKey&&e.shiftKey&&k==='e')c='newSekaliPakai';else if(e.ctrlKey&&e.shiftKey&&k==='n')c='newPriv';
+document.addEventListener('keydown',function(e){{var k=(e.key||'').toLowerCase();var c=null;var t=e.target;var ed=t&&(t.tagName==='INPUT'||t.tagName==='TEXTAREA'||t.tagName==='SELECT'||t.isContentEditable);
+if(e.altKey&&!e.ctrlKey&&!e.shiftKey&&!e.metaKey&&!(e.getModifierState&&e.getModifierState('AltGraph'))&&!ed&&(k==='arrowleft'||k==='arrowright'))c=k==='arrowleft'?'back':'forward';
+else if(e.ctrlKey&&e.shiftKey&&k==='e')c='newSekaliPakai';else if(e.ctrlKey&&e.shiftKey&&k==='n')c='newPriv';
 else if(e.ctrlKey&&e.shiftKey&&k==='t')c='reopen';else if(e.ctrlKey&&e.shiftKey&&k==='k')c='duplicate';else if(e.ctrlKey&&e.shiftKey&&k==='o')c='bookmarks';else if(e.ctrlKey&&e.shiftKey&&k==='d')c='bookmarkAll';else if(e.ctrlKey&&e.shiftKey&&k==='p')c='pin';else if(e.ctrlKey&&e.shiftKey&&k==='g')c='newGroup';else if(e.ctrlKey&&e.shiftKey&&k==='l')c='toggleCollapse';else if(e.ctrlKey&&e.shiftKey&&k==='pageup')c='moveLeft';else if(e.ctrlKey&&e.shiftKey&&k==='pagedown')c='moveRight';
 else if(e.ctrlKey&&e.shiftKey&&k==='r')c='hardReload';else if(e.ctrlKey&&k==='r')c='reload';else if(k==='f5')c=e.ctrlKey?'hardReload':'reload';
 else if(e.ctrlKey&&k==='t')c='new';else if(e.ctrlKey&&k==='w')c='close';
@@ -918,6 +919,24 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 unsafe {
                     let _ = view.webview().Stop();
                 }
+            }
+        }
+
+        /// Mundur/maju riwayat tab aktif (Alt+Left/Alt+Right
+        /// dan tombol toolbar, satu jalur yang sama,
+        /// Athena/Hel/Skadi): hanya tab aktif yang webview-nya
+        /// hidup, beranda native diam tanpa WebView2 baru, tab
+        /// tidur latar tidak dibangunkan, nol proses baru. Di
+        /// ujung riwayat go_back/go_forward gagal diam-diam.
+        /// Privat dan sekali pakai bergerak di riwayatnya
+        /// sendiri; pintasan ini tidak menulis sesi/riwayat.
+        fn history_nav_active(&mut self, back: bool) {
+            let Some(tab) = self.tabs.get(self.active) else { return };
+            if !can_history_nav_tab(&tab.url, tab.view.is_some()) {
+                return;
+            }
+            if let Some(view) = &tab.view {
+                let _ = if back { view.go_back() } else { view.go_forward() };
             }
         }
 
@@ -2219,16 +2238,8 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             Action::Activate(i) => app.activate(window, i, w, h),
             Action::Close(i) => app.close_tab(window, i, w, h),
             Action::NewTab => app.new_tab(window, Kind::Normal, HOME_URL, w, h, true),
-            Action::Back => {
-                if let Some(view) = app.tabs.get(app.active).and_then(|t| t.view.as_ref()) {
-                    let _ = view.go_back();
-                }
-            }
-            Action::Forward => {
-                if let Some(view) = app.tabs.get(app.active).and_then(|t| t.view.as_ref()) {
-                    let _ = view.go_forward();
-                }
-            }
+            Action::Back => app.history_nav_active(true),
+            Action::Forward => app.history_nav_active(false),
             Action::Reload => app.reload_active(false),
             Action::Home => app.navigate_active(window, HOME_URL, w, h),
             Action::Star => app.toggle_bookmark_active(),
@@ -2327,6 +2338,8 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                     app.stop_active();
                 }
             }
+            "back" => app.history_nav_active(true),
+            "forward" => app.history_nav_active(false),
             "reload" => app.reload_active(false),
             "hardReload" => app.reload_active(true),
             "close" => {

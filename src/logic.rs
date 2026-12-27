@@ -1066,6 +1066,86 @@ pub fn can_stop_tab(url: &str, has_view: bool) -> bool {
     can_reload_tab(url, has_view)
 }
 
+/// Pintasan riwayat Alt+Left/Alt+Right (Athena/Hel/Skadi):
+/// modifier harus persis Alt saja. Ctrl+Alt (termasuk AltGr,
+/// yang di Windows terbaca Ctrl+Alt) dan Alt+Shift tidak
+/// menavigasi. Di editor teks (kolom alamat, ganti nama grup,
+/// kolom cari, kolom teks halaman) Alt+panah tetap gerakan
+/// kursor per kata, bukan navigasi, jadi di sini ditolak.
+/// key huruf kecil gaya KeyboardEvent.key ("arrowleft").
+pub fn history_nav_shortcut(
+    key: &str,
+    alt: bool,
+    ctrl: bool,
+    shift: bool,
+    meta: bool,
+    in_text_editor: bool,
+) -> Option<&'static str> {
+    if in_text_editor || !alt || ctrl || shift || meta {
+        return None;
+    }
+    match key {
+        "arrowleft" => Some("back"),
+        "arrowright" => Some("forward"),
+        _ => None,
+    }
+}
+
+/// Tab yang boleh mundur/maju riwayat (Alt+Left/Alt+Right dan
+/// tombol toolbar, jalur yang sama): hanya tab aktif yang
+/// webview-nya hidup dan bukan beranda native, jadi beranda
+/// diam tanpa membuat WebView2 baru dan tab tidur latar tidak
+/// dibangunkan. Di ujung riwayat go_back/go_forward gagal
+/// diam-diam. Privat dan sekali pakai bergerak di riwayatnya
+/// sendiri, tidak ditulis ke sesi/riwayat.
+pub fn can_history_nav_tab(url: &str, has_view: bool) -> bool {
+    can_reload_tab(url, has_view)
+}
+
+/// Tujuan kursor lompat per kata di editor teks (Alt+Left/
+/// Alt+Right di kolom alamat/ganti nama grup/cari): kiri ke
+/// awal kata sebelumnya, kanan ke awal kata berikutnya. Kata
+/// = alfanumerik dan garis bawah; sisanya pemisah. caret dan
+/// hasil indeks char, dijepit ke rentang teks.
+pub fn word_jump_target(chars: &[char], caret: usize, forward: bool) -> usize {
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    let mut i = caret.min(chars.len());
+    if forward {
+        while i < chars.len() && is_word(chars[i]) {
+            i += 1;
+        }
+        while i < chars.len() && !is_word(chars[i]) {
+            i += 1;
+        }
+    } else {
+        while i > 0 && !is_word(chars[i - 1]) {
+            i -= 1;
+        }
+        while i > 0 && is_word(chars[i - 1]) {
+            i -= 1;
+        }
+    }
+    i
+}
+
+/// Indeks char dari offset UTF-16 (satuan seleksi EDIT Win32);
+/// offset di tengah pasangan surrogate dibulatkan ke char-nya.
+pub fn char_index_for_utf16(chars: &[char], utf16_offset: usize) -> usize {
+    let mut acc = 0;
+    for (i, c) in chars.iter().enumerate() {
+        if acc >= utf16_offset {
+            return i;
+        }
+        acc += c.len_utf16();
+    }
+    chars.len()
+}
+
+/// Offset UTF-16 dari indeks char (kebalikan di atas).
+pub fn utf16_offset_for_char(chars: &[char], char_index: usize) -> usize {
+    chars.iter().take(char_index).map(|c| c.len_utf16()).sum()
+}
+
 /// Target tutup massal (tutup tab lain / tutup tab di kanan)
 /// dari tab jangkar: hanya tab sejenis dengan jangkar (aksi
 /// massal tidak menyeberang batas privat/sekali-pakai, Baldur),
@@ -2310,5 +2390,66 @@ mod tests {
         assert!(can_stop_tab("https://contoh.id/", true));
         assert!(!can_stop_tab(HOME_URL, true));
         assert!(!can_stop_tab("https://contoh.id/", false));
+    }
+    #[test]
+    fn alt_panah_riwayat_modifier_persis_alt() {
+        // Alt saja: mundur/maju
+        assert_eq!(history_nav_shortcut("arrowleft", true, false, false, false, false), Some("back"));
+        assert_eq!(history_nav_shortcut("arrowright", true, false, false, false, false), Some("forward"));
+        // tanpa Alt, Ctrl+Alt (termasuk AltGr), Alt+Shift,
+        // Alt+Meta: tidak menavigasi
+        assert_eq!(history_nav_shortcut("arrowleft", false, false, false, false, false), None);
+        assert_eq!(history_nav_shortcut("arrowleft", true, true, false, false, false), None);
+        assert_eq!(history_nav_shortcut("arrowright", true, false, true, false, false), None);
+        assert_eq!(history_nav_shortcut("arrowright", true, false, false, true, false), None);
+        // di editor teks Alt+panah milik kursor, bukan riwayat
+        assert_eq!(history_nav_shortcut("arrowleft", true, false, false, false, true), None);
+        assert_eq!(history_nav_shortcut("arrowright", true, false, false, false, true), None);
+        // tombol lain bukan pintasan riwayat
+        assert_eq!(history_nav_shortcut("arrowup", true, false, false, false, false), None);
+        assert_eq!(history_nav_shortcut("a", true, false, false, false, false), None);
+    }
+    #[test]
+    fn riwayat_hanya_tab_hidup_bukan_beranda() {
+        assert!(can_history_nav_tab("https://contoh.id/", true));
+        assert!(!can_history_nav_tab(HOME_URL, true));
+        assert!(!can_history_nav_tab(HOME_URL, false));
+        // tab tidur (tanpa webview) tidak dibangunkan
+        assert!(!can_history_nav_tab("https://contoh.id/", false));
+        assert!(!can_history_nav_tab("", true));
+    }
+    #[test]
+    fn lompat_kata_editor_teks() {
+        let t: Vec<char> = "foo bar baz".chars().collect();
+        assert_eq!(word_jump_target(&t, 11, false), 8);
+        assert_eq!(word_jump_target(&t, 8, false), 4);
+        assert_eq!(word_jump_target(&t, 5, false), 4);
+        assert_eq!(word_jump_target(&t, 0, false), 0);
+        assert_eq!(word_jump_target(&t, 0, true), 4);
+        assert_eq!(word_jump_target(&t, 5, true), 8);
+        assert_eq!(word_jump_target(&t, 11, true), 11);
+        // URL: pemisah dilewati, mendarat di awal kata
+        let u: Vec<char> = "https://example.com/path".chars().collect();
+        assert_eq!(word_jump_target(&u, 0, true), 8);
+        assert_eq!(word_jump_target(&u, 24, false), 20);
+        assert_eq!(word_jump_target(&u, 20, false), 16);
+        // caret di luar rentang dijepit, teks kosong aman
+        assert_eq!(word_jump_target(&t, 99, false), 8);
+        assert_eq!(word_jump_target(&[], 0, true), 0);
+        assert_eq!(word_jump_target(&[], 3, false), 0);
+    }
+    #[test]
+    fn konversi_utf16_indeks_char() {
+        let t: Vec<char> = "aé😀b".chars().collect();
+        assert_eq!(utf16_offset_for_char(&t, 0), 0);
+        assert_eq!(utf16_offset_for_char(&t, 2), 2);
+        assert_eq!(utf16_offset_for_char(&t, 3), 4);
+        assert_eq!(utf16_offset_for_char(&t, 4), 5);
+        assert_eq!(char_index_for_utf16(&t, 0), 0);
+        assert_eq!(char_index_for_utf16(&t, 2), 2);
+        // offset di tengah pasangan surrogate -> char itu
+        assert_eq!(char_index_for_utf16(&t, 3), 3);
+        assert_eq!(char_index_for_utf16(&t, 5), 4);
+        assert_eq!(char_index_for_utf16(&t, 99), 4);
     }
 }

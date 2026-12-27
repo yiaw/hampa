@@ -10,7 +10,9 @@ use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPAR
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::SystemInformation::GetLocalTime;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetFocus, GetKeyState, SetFocus, VK_CONTROL, VK_SHIFT};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    GetFocus, GetKeyState, SetFocus, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 pub const CHROME_H: i32 = 88;
@@ -925,9 +927,34 @@ fn ctrl_down() -> bool {
 fn shift_down() -> bool {
     unsafe { GetKeyState(VK_SHIFT as i32) < 0 }
 }
+fn alt_down() -> bool {
+    unsafe { GetKeyState(VK_MENU as i32) < 0 }
+}
+fn meta_down() -> bool {
+    unsafe { GetKeyState(VK_LWIN as i32) < 0 || GetKeyState(VK_RWIN as i32) < 0 }
+}
 
 fn shortcut_for(vk: u32) -> Option<&'static str> {
     let (ctrl, shift) = (ctrl_down(), shift_down());
+    // Alt+Left/Alt+Right mundur/maju riwayat tab aktif,
+    // modifier persis Alt (Ctrl+Alt/AltGr dan Alt+Shift
+    // tidak). Dipanggil dari chrome native saja; editor teks
+    // menangani Alt+panah sendiri sebagai lompat kata.
+    let key = match vk {
+        0x25 => "arrowleft",  // VK_LEFT
+        0x27 => "arrowright", // VK_RIGHT
+        _ => "",
+    };
+    if let Some(action) = hampa::logic::history_nav_shortcut(
+        key,
+        alt_down(),
+        ctrl,
+        shift,
+        meta_down(),
+        false,
+    ) {
+        return Some(action);
+    }
     if !ctrl {
         return match vk {
             0x7A => Some("fullscreen"), // F11
@@ -1032,6 +1059,17 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             on_click(hwnd, x, y);
             0
         }
+        WM_SYSKEYDOWN => {
+            // Kombinasi Alt datang sebagai WM_SYSKEYDOWN, bukan
+            // WM_KEYDOWN. Hanya Alt+Left/Alt+Right yang diambil
+            // (riwayat); Alt lain (Alt+F4, Alt+Space, dst)
+            // diteruskan apa adanya ke proc lama.
+            if let Some(action @ ("back" | "forward")) = shortcut_for(wparam as u32) {
+                push_action(Action::Shortcut(action.to_string()));
+                return 0;
+            }
+            CallWindowProcW(std::mem::transmute(old), hwnd, msg, wparam, lparam)
+        }
         WM_KEYDOWN => {
             if wparam as u32 == 0x1B {
                 // Esc: panel dulu, baru hentikan muatan
@@ -1067,6 +1105,35 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
 
 unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let old = SHARED.with(|cell| cell.borrow().as_ref().map(|sh| sh.old_edit_proc).unwrap_or(0));
+    if msg == WM_SYSKEYDOWN && matches!(wparam as u32, 0x25 | 0x27) {
+        // Di editor teks (kolom alamat, ganti nama grup, kolom
+        // cari — satu kontrol EDIT yang sama) Alt+Left/
+        // Alt+Right tetap gerakan kursor per kata, bukan
+        // navigasi riwayat. Modifier persis Alt; Ctrl+Alt dan
+        // Alt+Shift diteruskan ke proc lama apa adanya.
+        if alt_down() && !ctrl_down() && !shift_down() && !meta_down() {
+            let forward = wparam as u32 == 0x27;
+            let mut buf = [0u16; 4096];
+            let n = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+            let text = String::from_utf16_lossy(&buf[..n.max(0) as usize]);
+            let chars: Vec<char> = text.chars().collect();
+            let (mut sel_start, mut sel_end) = (0u32, 0u32);
+            // EM_GETSEL: seleksi dalam satuan UTF-16.
+            SendMessageW(
+                hwnd,
+                0x00B0,
+                &mut sel_start as *mut u32 as WPARAM,
+                &mut sel_end as *mut u32 as LPARAM,
+            );
+            let caret_utf16 = if forward { sel_end } else { sel_start } as usize;
+            let caret = hampa::logic::char_index_for_utf16(&chars, caret_utf16);
+            let target = hampa::logic::word_jump_target(&chars, caret, forward);
+            let target_utf16 = hampa::logic::utf16_offset_for_char(&chars, target) as isize;
+            // EM_SETSEL: seleksi diciutkan ke kursor tujuan.
+            SendMessageW(hwnd, 0x00B1, target_utf16 as WPARAM, target_utf16 as LPARAM);
+            return 0;
+        }
+    }
     if msg == WM_KEYDOWN {
         match wparam as u32 {
             0x0D => {
