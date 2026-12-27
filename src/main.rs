@@ -214,7 +214,7 @@ document.addEventListener('keydown',function(e){{var k=(e.key||'').toLowerCase()
 var sel=false;try{{if(ed){{if(typeof t.selectionStart==='number'&&typeof t.selectionEnd==='number')sel=t.selectionStart!==t.selectionEnd;else{{var gs=window.getSelection&&window.getSelection();sel=!!(gs&&gs.toString());}}}}}}catch(_){{sel=false;}}
 if(e.altKey&&!e.ctrlKey&&!e.shiftKey&&!e.metaKey&&!(e.getModifierState&&e.getModifierState('AltGraph'))&&!ed&&(k==='arrowleft'||k==='arrowright'))c=k==='arrowleft'?'back':'forward';
 else if(e.ctrlKey&&e.shiftKey&&k==='e')c='newSekaliPakai';else if(e.ctrlKey&&e.shiftKey&&k==='n')c='newPriv';
-else if(e.ctrlKey&&e.shiftKey&&k==='t')c='reopen';else if(e.ctrlKey&&e.shiftKey&&k==='c'&&!sel)c='copyAddress';else if(e.ctrlKey&&e.shiftKey&&k==='v'&&!ed)c='pasteGo';else if(e.ctrlKey&&e.shiftKey&&k==='k')c='duplicate';else if(e.ctrlKey&&e.shiftKey&&k==='o')c='bookmarks';else if(e.ctrlKey&&e.shiftKey&&k==='d')c='bookmarkAll';else if(e.ctrlKey&&e.shiftKey&&k==='p')c='pin';else if(e.ctrlKey&&e.shiftKey&&k==='g')c='newGroup';else if(e.ctrlKey&&e.shiftKey&&k==='l')c='toggleCollapse';else if(e.ctrlKey&&e.shiftKey&&k==='pageup')c='moveLeft';else if(e.ctrlKey&&e.shiftKey&&k==='pagedown')c='moveRight';
+else if(e.ctrlKey&&e.shiftKey&&k==='t')c='reopen';else if(e.ctrlKey&&e.shiftKey&&k==='c'&&!sel)c='copyAddress';else if(e.ctrlKey&&e.shiftKey&&k==='v'&&!ed)c='pasteGo';else if(e.ctrlKey&&!e.shiftKey&&!e.altKey&&!e.metaKey&&k==='u'&&!ed)c='viewSource';else if(e.ctrlKey&&e.shiftKey&&k==='k')c='duplicate';else if(e.ctrlKey&&e.shiftKey&&k==='o')c='bookmarks';else if(e.ctrlKey&&e.shiftKey&&k==='d')c='bookmarkAll';else if(e.ctrlKey&&e.shiftKey&&k==='p')c='pin';else if(e.ctrlKey&&e.shiftKey&&k==='g')c='newGroup';else if(e.ctrlKey&&e.shiftKey&&k==='l')c='toggleCollapse';else if(e.ctrlKey&&e.shiftKey&&k==='pageup')c='moveLeft';else if(e.ctrlKey&&e.shiftKey&&k==='pagedown')c='moveRight';
 else if(e.ctrlKey&&!e.shiftKey&&!e.altKey&&!e.metaKey&&k==='pageup')c='cyclePrev';else if(e.ctrlKey&&!e.shiftKey&&!e.altKey&&!e.metaKey&&k==='pagedown')c='cycle';
 else if(e.ctrlKey&&e.shiftKey&&k==='r')c='hardReload';else if(e.ctrlKey&&k==='r')c='reload';else if(k==='f5')c=e.ctrlKey?'hardReload':'reload';
 else if(e.ctrlKey&&k==='t')c='new';else if(e.ctrlKey&&k==='w')c='close';
@@ -515,6 +515,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                     }
                     url.starts_with("http://")
                         || url.starts_with("https://")
+                        || is_view_source_url(&url)
                         || url.starts_with("about:")
                         || url.starts_with("file:")
                         || url.starts_with("data:")
@@ -1070,6 +1071,88 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             }
         }
 
+        /// Lihat sumber halaman (Ctrl+U/menu): tab baru tepat
+        /// sesudah tab aktif berisi view-source:<url committed
+        /// tab aktif>. Hanya http/https committed yang boleh;
+        /// beranda, about:blank, URL internal, data:,
+        /// javascript:, file:, blob:, vbscript:, dan yang sudah
+        /// view-source: ditolak dengan toast singkat, tab tidak
+        /// berubah, beranda tidak memulai WebView2 baru. Jenis
+        /// mengikuti tab aktif: privat tetap privat, sekali
+        /// pakai dapat folder barunya sendiri lewat make_view,
+        /// pin tidak ikut ter-pin, grup mengikuti paste_go_insert
+        /// (grup terlipat tab sumber di luar grup). Muat sumber
+        /// tidak dicatat kunjungan baru (skip_history_once,
+        /// pola duplikat tab); privat/sekali pakai memang tidak
+        /// tercatat. Tab tidur tidak dibangunkan, nol proses
+        /// baru di luar renderer tab sumber itu sendiri, URL
+        /// sangat panjang tidak dipotong.
+        fn view_source_active(&mut self, window: &tao::window::Window, w: f64, h: f64) {
+            let Some(src) = self.tabs.get(self.active) else { return };
+            // URL committed persis (sesudah redirect), bukan
+            // draft kolom alamat; tab tidur memakai URL
+            // tersimpannya tanpa dibangunkan (pola salin alamat).
+            let candidate = src
+                .view
+                .as_ref()
+                .and_then(|view| view.url().ok())
+                .unwrap_or_else(|| src.url.clone());
+            let Some(url) = view_source_target(&candidate) else {
+                native::show_toast(
+                    self.hwnd,
+                    if self.store.settings.lang == "en" {
+                        "Source unavailable"
+                    } else {
+                        "Sumber tidak tersedia"
+                    },
+                );
+                return;
+            };
+            let (kind, zoom_src, muted) = (src.kind, src.zoom, src.muted);
+            let pinned: Vec<bool> = self.tabs.iter().map(|t| t.pinned).collect();
+            let groups: Vec<Option<String>> =
+                self.tabs.iter().map(|t| t.group.clone()).collect();
+            let (at, group) =
+                paste_go_insert(self.active, &pinned, &groups, &self.collapsed_groups);
+            // Tab sumber mewarisi zoom tab asalnya; origin
+            // view-source: tidak punya entri zoom tersimpan.
+            let zoom = self.zoom_for_tab(kind, &url, zoom_src, true);
+            let id = self.next_id;
+            self.next_id += 1;
+            let (view, ctx, data_dir) = self.make_view(window, id, kind, &url, w, h);
+            if let Some(view) = &view {
+                let _ = view.zoom(zoom);
+                apply_mute(view, muted);
+            }
+            let title = host_of(&url).unwrap_or_else(|| url.clone());
+            self.tabs.insert(at, Tab {
+                id,
+                kind,
+                title,
+                url,
+                view,
+                ctx,
+                data_dir,
+                created: now_unix(),
+                last_active: Instant::now(),
+                zoom,
+                skip_history_once: true,
+                pinned: false,
+                group,
+                muted,
+                busy: false,
+                scroll_y: 0.0,
+                restore_scroll: false,
+            });
+            self.active = at;
+            self.panel = Panel::None;
+            self.layout(w, h);
+            if let Some(view) = &self.tabs[at].view {
+                let _ = view.focus();
+            }
+            self.save_session();
+        }
+
         fn toggle_mute_active(&mut self) {
             let Some(tab) = self.tabs.get_mut(self.active) else { return };
             if tab.url == HOME_URL {
@@ -1465,6 +1548,20 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
         }
 
         fn navigate_active(&mut self, window: &tao::window::Window, input: &str, w: f64, h: f64) {
+            // view-source: skema selain http/https yang diketik
+            // manual ditolak di tempat: toast singkat, tab dan
+            // draft kolom alamat tidak berubah, bukan pencarian.
+            if matches!(typed_view_source(input), Some(ViewSourceInput::Rejected)) {
+                native::show_toast(
+                    self.hwnd,
+                    if self.store.settings.lang == "en" {
+                        "Source unavailable"
+                    } else {
+                        "Sumber tidak tersedia"
+                    },
+                );
+                return;
+            }
             let url = normalize_input_with(input, &self.store.settings.search_engine);
             let index = self.active;
             self.panel = Panel::None;
@@ -2472,6 +2569,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             "forward" => app.history_nav_active(false),
             "copyAddress" => app.copy_address_active(),
             "pasteGo" => app.paste_go_active(window, w, h),
+            "viewSource" => app.view_source_active(window, w, h),
             "reload" => app.reload_active(false),
             "hardReload" => app.reload_active(true),
             "close" => {

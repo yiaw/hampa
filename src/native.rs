@@ -690,6 +690,7 @@ unsafe fn show_menu(hwnd: HWND, x: i32, y: i32, lang_en: bool, close_others: usi
             ("Stop loading\tEsc".into(), "stop".into(), 25),
             ("Copy address\tCtrl+Shift+C".into(), "copyAddress".into(), 26),
             ("Paste and go\tCtrl+Shift+V".into(), "pasteGo".into(), 29),
+            ("View source\tCtrl+U".into(), "viewSource".into(), 20),
             ("Mute tab\tCtrl+M".into(), "mute".into(), 17),
             ("Previous tab\tCtrl+PageUp".into(), "cyclePrev".into(), 27),
             ("Next tab\tCtrl+PageDown".into(), "cycle".into(), 28),
@@ -719,6 +720,7 @@ unsafe fn show_menu(hwnd: HWND, x: i32, y: i32, lang_en: bool, close_others: usi
             ("Hentikan muatan\tEsc".into(), "stop".into(), 25),
             ("Salin alamat\tCtrl+Shift+C".into(), "copyAddress".into(), 26),
             ("Tempel dan jalan\tCtrl+Shift+V".into(), "pasteGo".into(), 29),
+            ("Lihat sumber\tCtrl+U".into(), "viewSource".into(), 20),
             ("Bisukan tab\tCtrl+M".into(), "mute".into(), 17),
             ("Tab sebelumnya\tCtrl+PageUp".into(), "cyclePrev".into(), 27),
             ("Tab berikutnya\tCtrl+PageDown".into(), "cycle".into(), 28),
@@ -1004,7 +1006,8 @@ fn shortcut_for(vk: u32) -> Option<&'static str> {
     }
     // Ctrl+Alt/Meta+PageUp/PageDown tidak ikut pindah tab
     // (Athena 27 Des 16.01), kombinasi itu punya sistem.
-    if (vk == 0x21 || vk == 0x22) && (alt_down() || meta_down()) {
+    // Ctrl+Alt/Meta+U juga bukan lihat sumber, persis Ctrl+U.
+    if (vk == 0x21 || vk == 0x22 || vk == 0x55) && (alt_down() || meta_down()) {
         return None;
     }
     match (vk, shift) {
@@ -1016,6 +1019,7 @@ fn shortcut_for(vk: u32) -> Option<&'static str> {
         (0x4F, true) => Some("bookmarks"),
         (0x43, true) => Some("copyAddress"), // Ctrl+Shift+C
         (0x56, true) => Some("pasteGo"),     // Ctrl+Shift+V
+        (0x55, false) => Some("viewSource"), // Ctrl+U
         (0x4B, true) => Some("duplicate"),
         (0x50, true) => Some("pin"),
         (0x47, true) => Some("newGroup"),
@@ -1280,7 +1284,12 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
                                         return 0;
                                     }
                                 }
-                                if action != "addr" {
+                                // Editor fokus (kolom alamat,
+                                // ganti nama grup, kolom cari):
+                                // Ctrl+U tidak direbut jadi lihat
+                                // sumber, jatuh ke proc lama apa
+                                // adanya. Menu tetap jalan.
+                                if action != "addr" && action != "viewSource" {
                                     push_action(Action::Shortcut(action.to_string()));
                                     return 0;
                                 }

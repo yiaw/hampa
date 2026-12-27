@@ -74,14 +74,23 @@ pub fn normalize_input_with(input: &str, engine: &str) -> String {
     if s.starts_with("http://") || s.starts_with("https://") {
         return s.to_string();
     }
+    // view-source: yang diketik manual hanya diteruskan kalau
+    // isinya http/https. Skema lain di dalamnya ditolak, bukan
+    // jadi pencarian: address bar menolaknya lebih dulu dengan
+    // toast (navigate_active), jalur lain jatuh ke beranda.
+    match typed_view_source(s) {
+        Some(ViewSourceInput::Open(url)) => return url,
+        Some(ViewSourceInput::Rejected) => return HOME_URL.to_string(),
+        None => {}
+    }
     // about: cuma about:blank yang diteruskan; about: lain tidak ada
     // halamannya di Hampa (pengaturan panel native), jadi pencarian
     // daripada halaman error WebView (audit Idun).
     if s.eq_ignore_ascii_case("about:blank") {
         return s.to_string();
     }
-    // Skema lain yang diketik (javascript:, data:, file:, view-source:,
-    // dan sejenisnya) tidak diteruskan ke WebView: jadi pencarian.
+    // Skema lain yang diketik (javascript:, data:, file:, dan
+    // sejenisnya) tidak diteruskan ke WebView: jadi pencarian.
     // Pengecualian bentuk host:port di bawah, titik dua di situ bukan skema.
     if let Some(scheme) = typed_scheme(s) {
         let _ = scheme;
@@ -146,6 +155,63 @@ pub fn paste_go_target(text: &str, engine: &str) -> PasteGo {
         url: normalize_input_with(&cut, engine),
         truncated: true,
     }
+}
+
+/// Potong awalan ASCII tanpa peduli huruf besar/kecil; sisa
+/// dikembalikan persis apa adanya.
+fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    s.get(..prefix.len())
+        .filter(|p| p.eq_ignore_ascii_case(prefix))
+        .map(|_| &s[prefix.len()..])
+}
+
+/// URL http/https utuh: skema boleh huruf besar, sesudahnya
+/// wajib ada isi dan tidak boleh ada spasi/karakter kontrol.
+fn is_http_url(s: &str) -> bool {
+    let rest = strip_prefix_ci(s, "https://").or_else(|| strip_prefix_ci(s, "http://"));
+    matches!(rest, Some(r) if !r.is_empty()
+        && !r.chars().any(|c| c.is_whitespace() || c.is_control()))
+}
+
+/// Alamat tab sumber buat Ctrl+U/menu "Lihat sumber" dari URL
+/// committed tab aktif: hanya http/https yang boleh, hasilnya
+/// view-source:<url persis, tidak dipotong walau sangat
+/// panjang>. Beranda, about:blank, URL internal, data:,
+/// javascript:, file:, blob:, vbscript:, dan yang sudah
+/// view-source: menghasilkan None, pemanggil menampilkan
+/// toast dan tab tidak berubah.
+pub fn view_source_target(committed: &str) -> Option<String> {
+    let s = committed.trim();
+    is_http_url(s).then(|| format!("view-source:{s}"))
+}
+
+/// Hasil klasifikasi input view-source: yang diketik manual di
+/// address bar.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ViewSourceInput {
+    /// view-source:http:// atau view-source:https://, diteruskan
+    /// sebagai alamat (awalan dinormalkan huruf kecil, isi
+    /// persis seperti diketik).
+    Open(String),
+    /// view-source: skema lain: ditolak, bukan jadi pencarian.
+    Rejected,
+}
+
+/// Klasifikasi input yang diawali view-source: (huruf besar
+/// boleh). Input tanpa awalan itu None, bukan urusan fungsi ini.
+pub fn typed_view_source(input: &str) -> Option<ViewSourceInput> {
+    let inner = strip_prefix_ci(input.trim(), "view-source:")?;
+    Some(if is_http_url(inner) {
+        ViewSourceInput::Open(format!("view-source:{inner}"))
+    } else {
+        ViewSourceInput::Rejected
+    })
+}
+
+/// URL view-source: yang boleh dinavigasikan WebView (handler
+/// navigasi): hanya yang isinya http/https.
+pub fn is_view_source_url(url: &str) -> bool {
+    matches!(typed_view_source(url), Some(ViewSourceInput::Open(_)))
 }
 
 /// Skema eksplisit di awal input, mis. "javascript:..." -> Some.
@@ -1772,9 +1838,11 @@ mod tests {
                   "example.com:99999", "example.com:abc"] {
             assert_eq!(normalize_input(q), cari(q), "{q}");
         }
-        // skema berbahaya/asing tidak diteruskan ke WebView
+        // skema berbahaya/asing tidak diteruskan ke WebView;
+        // view-source:http/https pengecualian (lihat tes
+        // lihat_sumber_diketik_manual_di_address_bar)
         for q in ["javascript:alert(document.domain)", "data:text/html,halo",
-                  "file:///C:/rahasia.txt", "view-source:https://example.com"] {
+                  "file:///C:/rahasia.txt"] {
             assert_eq!(normalize_input(q), cari(q), "{q}");
         }
         // host beneran tetap dibuka, skema sesuai jenisnya
@@ -2092,6 +2160,113 @@ mod tests {
             ),
             (3, None)
         );
+    }
+
+    #[test]
+    fn lihat_sumber_hanya_http_https_committed() {
+        // http/https lolos persis, query/fragment utuh
+        assert_eq!(
+            view_source_target("https://contoh.id/a?b=1#c"),
+            Some("view-source:https://contoh.id/a?b=1#c".into())
+        );
+        assert_eq!(
+            view_source_target("http://localhost:8080/x"),
+            Some("view-source:http://localhost:8080/x".into())
+        );
+        // huruf besar skema boleh, isi tidak diubah
+        assert_eq!(
+            view_source_target("HTTPS://Contoh.ID/Path"),
+            Some("view-source:HTTPS://Contoh.ID/Path".into())
+        );
+        // spasi pinggir dibuang
+        assert_eq!(
+            view_source_target("  https://contoh.id/  "),
+            Some("view-source:https://contoh.id/".into())
+        );
+        // URL sangat panjang tidak dipotong diam-diam
+        let panjang = format!("https://contoh.id/{}", "a".repeat(5000));
+        assert_eq!(
+            view_source_target(&panjang),
+            Some(format!("view-source:{panjang}"))
+        );
+        // selain http/https committed ditolak semua
+        for url in [
+            HOME_URL,
+            "hampa://pengaturan",
+            "about:blank",
+            "about:config",
+            "data:text/html,halo",
+            "javascript:alert(1)",
+            "file:///C:/dokumen/a.html",
+            "blob:https://contoh.id/abc",
+            "vbscript:msgbox",
+            // sudah view-source: tidak bersarang
+            "view-source:https://contoh.id/",
+            "VIEW-SOURCE:https://contoh.id/",
+            "",
+            "https://",
+            "http://",
+            "https://exa mple.id/",
+            "contoh.id/belum-enter",
+        ] {
+            assert_eq!(view_source_target(url), None, "{url}");
+        }
+    }
+
+    #[test]
+    fn lihat_sumber_diketik_manual_di_address_bar() {
+        // view-source:http/https diteruskan sebagai alamat
+        assert_eq!(
+            typed_view_source("view-source:https://contoh.id/a"),
+            Some(ViewSourceInput::Open(
+                "view-source:https://contoh.id/a".into()
+            ))
+        );
+        assert_eq!(
+            typed_view_source("  view-source:http://localhost:8080/x  "),
+            Some(ViewSourceInput::Open(
+                "view-source:http://localhost:8080/x".into()
+            ))
+        );
+        // huruf besar boleh, awalan dinormalkan, isi persis
+        assert_eq!(
+            typed_view_source("VIEW-SOURCE:HTTPS://Contoh.ID/"),
+            Some(ViewSourceInput::Open(
+                "view-source:HTTPS://Contoh.ID/".into()
+            ))
+        );
+        // view-source: skema lain ditolak, bukan pencarian
+        for input in [
+            "view-source:file:///C:/rahasia.txt",
+            "view-source:javascript:alert(1)",
+            "view-source:data:text/html,halo",
+            "view-source:about:blank",
+            "view-source:blob:https://contoh.id/abc",
+            "view-source:view-source:https://contoh.id/",
+            "view-source:",
+            "view-source:https://",
+            "view-source: https://contoh.id/",
+        ] {
+            assert_eq!(
+                typed_view_source(input),
+                Some(ViewSourceInput::Rejected),
+                "{input}"
+            );
+            // klasifikasi address bar tidak mengubahnya jadi pencarian
+            assert_eq!(normalize_input(input), HOME_URL, "{input}");
+        }
+        assert_eq!(
+            normalize_input("view-source:https://contoh.id/a"),
+            "view-source:https://contoh.id/a"
+        );
+        // bukan input view-source: bukan urusan fungsi ini
+        assert_eq!(typed_view_source("https://contoh.id/"), None);
+        assert_eq!(typed_view_source("kopi susu"), None);
+        // gerbang navigasi WebView sama persis
+        assert!(is_view_source_url("view-source:https://contoh.id/"));
+        assert!(is_view_source_url("view-source:http://contoh.id/"));
+        assert!(!is_view_source_url("view-source:file:///C:/x"));
+        assert!(!is_view_source_url("https://contoh.id/"));
     }
 
     #[test]
