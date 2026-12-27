@@ -689,6 +689,8 @@ unsafe fn show_menu(hwnd: HWND, x: i32, y: i32, lang_en: bool, close_others: usi
             ("Stop loading\tEsc".into(), "stop".into(), 25),
             ("Copy address\tCtrl+Shift+C".into(), "copyAddress".into(), 26),
             ("Mute tab\tCtrl+M".into(), "mute".into(), 17),
+            ("Previous tab\tCtrl+PageUp".into(), "cyclePrev".into(), 27),
+            ("Next tab\tCtrl+PageDown".into(), "cycle".into(), 28),
             ("Move tab left\tCtrl+Shift+PageUp".into(), "moveLeft".into(), 21),
             ("Move tab right\tCtrl+Shift+PageDown".into(), "moveRight".into(), 22),
             ("Print\tCtrl+P".into(), "print".into(), 10),
@@ -715,6 +717,8 @@ unsafe fn show_menu(hwnd: HWND, x: i32, y: i32, lang_en: bool, close_others: usi
             ("Hentikan muatan\tEsc".into(), "stop".into(), 25),
             ("Salin alamat\tCtrl+Shift+C".into(), "copyAddress".into(), 26),
             ("Bisukan tab\tCtrl+M".into(), "mute".into(), 17),
+            ("Tab sebelumnya\tCtrl+PageUp".into(), "cyclePrev".into(), 27),
+            ("Tab berikutnya\tCtrl+PageDown".into(), "cycle".into(), 28),
             ("Geser tab ke kiri\tCtrl+Shift+PageUp".into(), "moveLeft".into(), 21),
             ("Geser tab ke kanan\tCtrl+Shift+PageDown".into(), "moveRight".into(), 22),
             ("Cetak\tCtrl+P".into(), "print".into(), 10),
@@ -995,7 +999,14 @@ fn shortcut_for(vk: u32) -> Option<&'static str> {
             _ => None,
         };
     }
+    // Ctrl+Alt/Meta+PageUp/PageDown tidak ikut pindah tab
+    // (Athena 27 Des 16.01), kombinasi itu punya sistem.
+    if (vk == 0x21 || vk == 0x22) && (alt_down() || meta_down()) {
+        return None;
+    }
     match (vk, shift) {
+        (0x21, false) => Some("cyclePrev"), // Ctrl+PageUp
+        (0x22, false) => Some("cycle"),     // Ctrl+PageDown
         (0x45, true) => Some("newSekaliPakai"),
         (0x4E, true) => Some("newPriv"),
         (0x54, true) => Some("reopen"),

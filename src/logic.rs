@@ -2264,6 +2264,11 @@ mod tests {
         assert_eq!(next_visible_index(&groups, &lipat, 1, 1), Some(4));
         assert_eq!(next_visible_index(&groups, &lipat, 4, -1), Some(1));
         assert_eq!(next_visible_index(&groups, &lipat, 6, 1), Some(0));
+        // Ctrl+PageUp/PageDown (Athena 27 Des 16.01): memutar
+        // dua arah di ujung, tab tunggal diam di tempat.
+        assert_eq!(next_visible_index(&groups, &lipat, 0, -1), Some(6));
+        assert_eq!(next_visible_index(&[None], &[], 0, 1), Some(0));
+        assert_eq!(next_visible_index(&[None], &[], 0, -1), Some(0));
         assert_eq!(next_visible_index(&[], &lipat, 0, 1), None);
     }
 
