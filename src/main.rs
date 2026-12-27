@@ -993,6 +993,45 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             }
         }
 
+        /// Tutup semua tab grup tab aktif (menu), termasuk
+        /// anggota terlipat. Target dibuang kanan ke kiri tanpa
+        /// mengaktifkan apa pun di tengah, jadi tab tidur tidak
+        /// bangun dan nol proses baru; anggota masuk tumpukan
+        /// pulihkan dan pulih sebagai tab biasa karena grupnya
+        /// sudah hilang (Athena, beda usul Freya menghidupkan
+        /// nama grup). Fokus tab luar grup terdekat kanan lalu
+        /// kiri; tidak ada tab lain: beranda native baru tanpa
+        /// WebView2.
+        fn close_group_active(&mut self, window: &tao::window::Window, w: f64, h: f64) {
+            let Some(nama) = self
+                .tabs
+                .get(self.active)
+                .and_then(|t| t.group.clone())
+            else {
+                return;
+            };
+            let groups: Vec<Option<String>> =
+                self.tabs.iter().map(|t| t.group.clone()).collect();
+            let (targets, fokus) = close_group_plan(&groups, self.active, &nama);
+            if targets.is_empty() {
+                return;
+            }
+            let fokus_id = fokus.and_then(|i| self.tabs.get(i)).map(|t| t.id);
+            for index in targets {
+                self.remove_tab_at(index);
+            }
+            self.prune_collapsed();
+            if self.tabs.is_empty() {
+                self.new_tab(window, Kind::Normal, HOME_URL, w, h, true);
+                return;
+            }
+            let pos = fokus_id
+                .and_then(|id| self.tabs.iter().position(|t| t.id == id))
+                .unwrap_or_else(|| self.active.min(self.tabs.len() - 1));
+            self.activate(window, pos, w, h);
+            self.save_session();
+        }
+
         /// Bersihkan keadaan lipat grup yang sudah tidak punya
         /// anggota (bubarkan/keluar/tutup anggota terakhir).
         fn prune_collapsed(&mut self) {
@@ -2191,6 +2230,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             "newGroup" => app.new_group_active(w, h),
             "leaveGroup" => app.leave_group_active(w, h),
             "dissolveGroup" => app.dissolve_group_active(w, h),
+            "closeGroup" => app.close_group_active(window, w, h),
             "toggleCollapse" => app.toggle_collapse_active(window, w, h),
             "mute" => app.toggle_mute_active(),
             "close" => {

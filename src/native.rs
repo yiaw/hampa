@@ -840,6 +840,14 @@ unsafe fn on_click(hwnd: HWND, x: i32, y: i32) {
                                     ));
                                     group_items.push((
                                         if snap.lang_en {
+                                            format!("Close all tabs in {g}")
+                                        } else {
+                                            format!("Tutup semua tab {g}")
+                                        },
+                                        "closeGroup".into(),
+                                    ));
+                                    group_items.push((
+                                        if snap.lang_en {
                                             format!("Dissolve {g}")
                                         } else {
                                             format!("Bubarkan {g}")

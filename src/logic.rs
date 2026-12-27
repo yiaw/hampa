@@ -1235,6 +1235,53 @@ pub fn sanitize_collapsed_groups(
     hasil
 }
 
+/// Tutup semua tab dalam grup bernama (Athena/Freya/Hodr
+/// 27 Des 10.01): target anggota grup itu saja, urutan kanan
+/// ke kiri supaya tumpukan pulihkan memulihkan anggota paling
+/// kiri lebih dulu dan indeks tidak bergeser. Anggota
+/// terlipat ikut tertutup, itu maksud perintahnya. Fokus
+/// sesudahnya: tab aktif di luar grup tetap; tab aktif di
+/// dalam grup pindah ke tab luar grup terdekat di kanan grup,
+/// kalau tidak ada di kiri; tidak ada tab luar grup sama
+/// sekali None, pemanggil membuka beranda native. Nol proses
+/// atau renderer baru, tab tidur anggota tidak dibangunkan
+/// cuma buat ditutup.
+pub fn close_group_plan(
+    groups: &[Option<String>],
+    active: usize,
+    nama: &str,
+) -> (Vec<usize>, Option<usize>) {
+    let targets: Vec<usize> = groups
+        .iter()
+        .enumerate()
+        .rev()
+        .filter(|(_, g)| g.as_deref() == Some(nama))
+        .map(|(i, _)| i)
+        .collect();
+    if targets.is_empty() {
+        return (targets, Some(active).filter(|a| *a < groups.len()));
+    }
+    if active < groups.len() && groups[active].as_deref() != Some(nama) {
+        return (targets, Some(active));
+    }
+    let kanan = groups
+        .iter()
+        .enumerate()
+        .skip(active.saturating_add(1))
+        .find(|(_, g)| g.as_deref() != Some(nama))
+        .map(|(i, _)| i);
+    let fokus = kanan.or_else(|| {
+        groups
+            .iter()
+            .enumerate()
+            .take(active.min(groups.len()))
+            .rev()
+            .find(|(_, g)| g.as_deref() != Some(nama))
+            .map(|(i, _)| i)
+    });
+    (targets, fokus)
+}
+
 /// Tab terlihat berikutnya buat Ctrl+Tab: anggota tersembunyi
 /// grup terlipat dilewati (Athena). Active yang tersembunyi
 /// mulai dari label grupnya.
@@ -2116,5 +2163,29 @@ mod tests {
         // nama otomatis berikutnya bebas memakai nama lama yang
         // sudah ditinggalkan, dan tidak bentrok nama hasil rename
         assert_eq!(new_group_name(&baru), Some("Grup 1".to_string()));
+        // tutup grup: target kanan ke kiri, fokus kanan lalu
+        // kiri, aktif di luar grup tetap, semua anggota None
+        let groups = vec![
+            g(None),
+            g(Some("Kerja")),
+            g(Some("Kerja")),
+            g(None),
+            g(Some("Kuliah")),
+        ];
+        assert_eq!(
+            close_group_plan(&groups, 1, "Kerja"),
+            (vec![2, 1], Some(3))
+        );
+        assert_eq!(
+            close_group_plan(&groups, 0, "Kerja"),
+            (vec![2, 1], Some(0))
+        );
+        assert_eq!(
+            close_group_plan(&groups, 4, "Kuliah"),
+            (vec![4], Some(3))
+        );
+        let semua = vec![g(Some("Kerja")), g(Some("Kerja"))];
+        assert_eq!(close_group_plan(&semua, 0, "Kerja"), (vec![1, 0], None));
+        assert_eq!(close_group_plan(&groups, 0, "Hantu"), (vec![], Some(0)));
     }
 }
