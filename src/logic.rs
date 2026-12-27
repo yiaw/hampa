@@ -1304,6 +1304,64 @@ pub fn next_visible_index(
     Some(tampil[(posisi as i64 + dir).rem_euclid(n) as usize])
 }
 
+
+/// Tujuan geser tab aktif satu langkah kiri/kanan
+/// (Ctrl+Shift+PageUp/PageDown, Athena/Baldur/Skadi
+/// 27 Des 11.01): indeks akhir tab aktif sesudah digeser,
+/// None berarti diam di tepi atau batas wilayahnya, tidak
+/// memutar. Tab tersemat hanya bertukar di dalam kelompok
+/// pin, tab bergrup hanya di dalam grupnya, tab lain
+/// (normal, privat, sekali pakai, beranda) bertukar dengan
+/// tetangga tak tersemat tak bergrup dan melompati satu
+/// blok grup bersebelahan utuh (terlipat atau terbuka)
+/// tanpa bergabung dan tanpa membuka lipatan, supaya
+/// anggota grup tetap bersebelahan. Nol proses/renderer
+/// baru, tab tidur tidak dibangunkan cuma buat digeser.
+pub fn move_tab_target(
+    pinned: &[bool],
+    groups: &[Option<String>],
+    active: usize,
+    dir: i64,
+) -> Option<usize> {
+    if active >= pinned.len() || active >= groups.len() || dir == 0 {
+        return None;
+    }
+    let step: i64 = if dir < 0 { -1 } else { 1 };
+    let neighbor = active as i64 + step;
+    if neighbor < 0 || neighbor as usize >= pinned.len() {
+        return None;
+    }
+    let neighbor = neighbor as usize;
+    if pinned[active] {
+        return pinned[neighbor].then_some(neighbor);
+    }
+    if let Some(grup) = &groups[active] {
+        return (groups[neighbor].as_deref() == Some(grup.as_str())).then_some(neighbor);
+    }
+    if pinned[neighbor] {
+        return None;
+    }
+    if let Some(grup) = &groups[neighbor] {
+        // Lompati blok grup bersebelahan utuh ke sisi lain.
+        let mut far = neighbor;
+        loop {
+            let next = far as i64 + step;
+            if next < 0 || next as usize >= groups.len() {
+                break;
+            }
+            if groups[next as usize].as_deref() != Some(grup.as_str()) {
+                break;
+            }
+            far = next as usize;
+        }
+        // Indeks akhir sesudah tab aktif dicabut: bergerak
+        // kanan mendarat di posisi anggota terakhir blok,
+        // bergerak kiri di posisi anggota pertama blok.
+        return Some(far);
+    }
+    Some(neighbor)
+}
+
 pub fn ram_ratio(ram_mb: u64, ram_limit_mb: u64) -> f64 {
     if ram_limit_mb == 0 {
         return 0.0;
@@ -2091,6 +2149,40 @@ mod tests {
         assert_eq!(next_visible_index(&groups, &lipat, 4, -1), Some(1));
         assert_eq!(next_visible_index(&groups, &lipat, 6, 1), Some(0));
         assert_eq!(next_visible_index(&[], &lipat, 0, 1), None);
+    }
+
+
+    #[test]
+    fn geser_tab_aturan() {
+        let g = |n: Option<&str>| n.map(|x| x.to_string());
+        // normal bertukar tetangga, tepi diam tidak memutar
+        let p = vec![false, false, false];
+        let gr = vec![g(None), g(None), g(None)];
+        assert_eq!(move_tab_target(&p, &gr, 1, -1), Some(0));
+        assert_eq!(move_tab_target(&p, &gr, 1, 1), Some(2));
+        assert_eq!(move_tab_target(&p, &gr, 0, -1), None);
+        assert_eq!(move_tab_target(&p, &gr, 2, 1), None);
+        assert_eq!(move_tab_target(&p, &gr, 5, 1), None);
+        assert_eq!(move_tab_target(&p, &gr, 1, 0), None);
+        // tersemat hanya di dalam kelompok pin, tab biasa
+        // tidak bisa masuk kelompok pin
+        let p = vec![true, true, false, false];
+        let gr = vec![g(None), g(None), g(None), g(None)];
+        assert_eq!(move_tab_target(&p, &gr, 0, 1), Some(1));
+        assert_eq!(move_tab_target(&p, &gr, 1, 1), None);
+        assert_eq!(move_tab_target(&p, &gr, 2, -1), None);
+        assert_eq!(move_tab_target(&p, &gr, 2, 1), Some(3));
+        // bergrup hanya di dalam grupnya
+        let p = vec![false; 5];
+        let gr = vec![g(None), g(Some("Grup 1")), g(Some("Grup 1")), g(Some("Grup 1")), g(None)];
+        assert_eq!(move_tab_target(&p, &gr, 2, -1), Some(1));
+        assert_eq!(move_tab_target(&p, &gr, 2, 1), Some(3));
+        assert_eq!(move_tab_target(&p, &gr, 1, -1), None);
+        assert_eq!(move_tab_target(&p, &gr, 3, 1), None);
+        // tab biasa melompati blok grup utuh dua arah tanpa
+        // bergabung; indeks akhir di seberang blok
+        assert_eq!(move_tab_target(&p, &gr, 0, 1), Some(3));
+        assert_eq!(move_tab_target(&p, &gr, 4, -1), Some(1));
     }
 
     #[test]

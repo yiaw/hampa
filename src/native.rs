@@ -652,6 +652,8 @@ unsafe fn show_menu(hwnd: HWND, x: i32, y: i32, lang_en: bool, close_others: usi
             ("Zoom out".into(), "zoomOut".into(), 8),
             ("Zoom 100%".into(), "zoomReset".into(), 9),
             ("Mute tab\tCtrl+M".into(), "mute".into(), 17),
+            ("Move tab left\tCtrl+Shift+PageUp".into(), "moveLeft".into(), 21),
+            ("Move tab right\tCtrl+Shift+PageDown".into(), "moveRight".into(), 22),
             ("Print\tCtrl+P".into(), "print".into(), 10),
             ("Sleep other tabs".into(), "sleepOthers".into(), 11),
             ("Translate page".into(), "translate".into(), 13),
@@ -672,6 +674,8 @@ unsafe fn show_menu(hwnd: HWND, x: i32, y: i32, lang_en: bool, close_others: usi
             ("Zoom keluar".into(), "zoomOut".into(), 8),
             ("Zoom 100%".into(), "zoomReset".into(), 9),
             ("Bisukan tab\tCtrl+M".into(), "mute".into(), 17),
+            ("Geser tab ke kiri\tCtrl+Shift+PageUp".into(), "moveLeft".into(), 21),
+            ("Geser tab ke kanan\tCtrl+Shift+PageDown".into(), "moveRight".into(), 22),
             ("Cetak\tCtrl+P".into(), "print".into(), 10),
             ("Tidurkan tab lain".into(), "sleepOthers".into(), 11),
             ("Terjemahkan halaman".into(), "translate".into(), 13),
@@ -680,9 +684,10 @@ unsafe fn show_menu(hwnd: HWND, x: i32, y: i32, lang_en: bool, close_others: usi
         ]
     };
     // Item grup tab dinamis sesudah item tetap: buat grup,
-    // masuk grup yang ada, keluar, bubarkan. Id mulai 20.
+    // masuk grup yang ada, keluar, bubarkan. Id mulai 30
+    // (21/22 dipakai geser tab).
     for (i, (label, action)) in group_items.into_iter().enumerate() {
-        items.push((label, action, 20 + i as u32));
+        items.push((label, action, 30 + i as u32));
     }
     if close_right > 0 {
         items.insert(3, (right_label, "closeRight".into(), 19));
@@ -929,6 +934,8 @@ fn shortcut_for(vk: u32) -> Option<&'static str> {
         (0x50, true) => Some("pin"),
         (0x47, true) => Some("newGroup"),
         (0x4C, true) => Some("toggleCollapse"),
+        (0x21, true) => Some("moveLeft"), // VK_PRIOR PageUp
+        (0x22, true) => Some("moveRight"), // VK_NEXT PageDown
         (0x54, false) => Some("new"),
         (0x57, false) => Some("close"),
         (0x09, false) => Some("cycle"),

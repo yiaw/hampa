@@ -212,7 +212,7 @@ mod app {
             r#"(function(){{if(window.__hampaKeys)return;window.__hampaKeys=1;
 document.addEventListener('keydown',function(e){{var k=(e.key||'').toLowerCase();var c=null;
 if(e.ctrlKey&&e.shiftKey&&k==='e')c='newSekaliPakai';else if(e.ctrlKey&&e.shiftKey&&k==='n')c='newPriv';
-else if(e.ctrlKey&&e.shiftKey&&k==='t')c='reopen';else if(e.ctrlKey&&e.shiftKey&&k==='k')c='duplicate';else if(e.ctrlKey&&e.shiftKey&&k==='o')c='bookmarks';else if(e.ctrlKey&&e.shiftKey&&k==='d')c='bookmarkAll';else if(e.ctrlKey&&e.shiftKey&&k==='p')c='pin';else if(e.ctrlKey&&e.shiftKey&&k==='g')c='newGroup';else if(e.ctrlKey&&e.shiftKey&&k==='l')c='toggleCollapse';
+else if(e.ctrlKey&&e.shiftKey&&k==='t')c='reopen';else if(e.ctrlKey&&e.shiftKey&&k==='k')c='duplicate';else if(e.ctrlKey&&e.shiftKey&&k==='o')c='bookmarks';else if(e.ctrlKey&&e.shiftKey&&k==='d')c='bookmarkAll';else if(e.ctrlKey&&e.shiftKey&&k==='p')c='pin';else if(e.ctrlKey&&e.shiftKey&&k==='g')c='newGroup';else if(e.ctrlKey&&e.shiftKey&&k==='l')c='toggleCollapse';else if(e.ctrlKey&&e.shiftKey&&k==='pageup')c='moveLeft';else if(e.ctrlKey&&e.shiftKey&&k==='pagedown')c='moveRight';
 else if(e.ctrlKey&&k==='t')c='new';else if(e.ctrlKey&&k==='w')c='close';
 else if(e.ctrlKey&&k==='tab')c=e.shiftKey?'cyclePrev':'cycle';
 else if(e.ctrlKey&&k==='l')c='addr';else if(e.ctrlKey&&k==='d')c='bookmark';
@@ -826,6 +826,30 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 tab.group = None;
             }
             self.tabs.insert(at, tab);
+            self.active = at;
+            self.layout(w, h);
+            self.save_session();
+        }
+
+
+        /// Geser tab aktif satu langkah (Ctrl+Shift+PageUp/
+        /// PageDown dan menu): hanya urutan vec yang berubah,
+        /// tab tidak dimuat ulang, tab tidur tidak bangun,
+        /// nol proses/renderer baru (Athena/Skadi). Batas pin
+        /// dan grup di move_tab_target; urutan baru masuk sesi
+        /// lewat save_session seperti pin/grup.
+        fn move_active_tab(&mut self, dir: i64, w: f64, h: f64) {
+            let pinned: Vec<bool> = self.tabs.iter().map(|t| t.pinned).collect();
+            let groups: Vec<Option<String>> =
+                self.tabs.iter().map(|t| t.group.clone()).collect();
+            let Some(at) = move_tab_target(&pinned, &groups, self.active, dir) else {
+                return;
+            };
+            if at == self.active {
+                return;
+            }
+            let tab = self.tabs.remove(self.active);
+            self.tabs.insert(at.min(self.tabs.len()), tab);
             self.active = at;
             self.layout(w, h);
             self.save_session();
@@ -2232,6 +2256,8 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             "dissolveGroup" => app.dissolve_group_active(w, h),
             "closeGroup" => app.close_group_active(window, w, h),
             "toggleCollapse" => app.toggle_collapse_active(window, w, h),
+            "moveLeft" => app.move_active_tab(-1, w, h),
+            "moveRight" => app.move_active_tab(1, w, h),
             "mute" => app.toggle_mute_active(),
             "close" => {
                 let i = app.active;
