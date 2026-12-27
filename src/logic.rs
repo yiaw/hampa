@@ -185,6 +185,37 @@ pub fn view_source_target(committed: &str) -> Option<String> {
     is_http_url(s).then(|| format!("view-source:{s}"))
 }
 
+/// Batas daftar bacaan per profil: entri, judul, dan URL.
+pub const MAX_READING_ENTRIES: usize = 500;
+pub const MAX_READING_TITLE_CHARS: usize = 300;
+pub const MAX_READING_URL_CHARS: usize = 2048;
+
+/// URL yang boleh masuk/dibuka dari daftar bacaan: hanya
+/// http/https committed dengan host sah, tanpa kredensial
+/// di authority, tanpa spasi/karakter kontrol/backslash,
+/// maks 2.048 karakter. Skema lain (javascript:, data:,
+/// blob:, file:, about:, view-source:, internal) ditolak.
+/// Dipakai saat menambah dan divalidasi ulang saat dibuka,
+/// jadi entri hasil edit tangan tidak bisa menyelundupkan
+/// skema berbahaya lewat berkas simpanan.
+pub fn reading_list_url_ok(url: &str) -> bool {
+    if url.chars().count() > MAX_READING_URL_CHARS
+        || url.chars().any(|c| c.is_whitespace() || c.is_control() || c == '\\')
+    {
+        return false;
+    }
+    let Some((_, rest)) = url.split_once("://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    // Kredensial (user:pass@host) tidak pernah disimpan:
+    // daftar bacaan berkas polos, bukan brankas kata sandi.
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    site_origin(url).is_some()
+}
+
 /// Hasil klasifikasi input view-source: yang diketik manual di
 /// address bar.
 #[derive(Debug, PartialEq, Eq)]

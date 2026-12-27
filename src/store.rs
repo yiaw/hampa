@@ -1,5 +1,8 @@
 //! Penyimpanan JSON lokal: settings, bookmark, riwayat, sesi.
-use crate::logic::{export_bookmarks_html, parse_bookmark_import, parse_settings, Settings};
+use crate::logic::{
+    clean_untrusted_text, export_bookmarks_html, host_of, parse_bookmark_import, parse_settings,
+    reading_list_url_ok, Settings, MAX_READING_ENTRIES, MAX_READING_TITLE_CHARS,
+};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -7,6 +10,85 @@ use std::path::{Path, PathBuf};
 pub struct Bookmark {
     pub title: String,
     pub url: String,
+}
+
+/// Satu entri daftar bacaan profil ini: judul, URL, waktu
+/// tambah, status sudah dibaca (manual). Tanpa isi
+/// halaman, snapshot, atau favicon unduhan, jadi berkasnya
+/// kecil dan tidak ada proses/renderer baru buat panelnya.
+/// Field hilang di berkas lama/edit tangan: judul kosong
+/// jadi host, waktu 0, belum dibaca.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ReadingEntry {
+    #[serde(default)]
+    pub title: String,
+    pub url: String,
+    #[serde(default)]
+    pub added_unix: u64,
+    #[serde(default)]
+    pub read: bool,
+}
+
+/// Hasil menambah ke daftar bacaan, buat label jujur di UI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddReading {
+    Added,
+    /// URL sama persis sudah ada: entri lama pindah ke
+    /// atas, judul diperbarui, status kembali belum dibaca.
+    Updated,
+    /// Penuh 500 dan semua belum dibaca: ditolak, tidak
+    /// ada entri belum-dibaca yang dibuang diam-diam.
+    FullUnread,
+    /// URL bukan http/https sah tanpa kredensial.
+    Rejected,
+}
+
+/// Judul daftar bacaan yang aman disimpan/ditampilkan:
+/// teks polos terpotong 300 karakter, kontrol diratakan.
+/// Masukan dipotong dulu supaya judul halaman raksasa
+/// tidak dipindai tanpa batas. Kosong jadi host URL.
+fn clean_reading_title(title: &str, url: &str) -> String {
+    let head: String = title.chars().take(2000).collect();
+    let clean = clean_untrusted_text(&head, MAX_READING_TITLE_CHARS);
+    if clean.is_empty() {
+        host_of(url).unwrap_or_else(|| url.to_string())
+    } else {
+        clean
+    }
+}
+
+/// Muat daftar bacaan toleran per entri: berkas belum ada
+/// (profil lama) atau bukan daftar JSON berarti kosong;
+/// entri rusak, URL tidak sah/berkredensial, dan duplikat
+/// URL persis dilewati satu-satu tanpa menggagalkan
+/// sisanya. Judul dibersihkan/dipotong ulang, urutan
+/// tersimpan (terbaru dulu) dipertahankan, maks 500.
+fn load_reading_list(path: &Path) -> Vec<ReadingEntry> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let Ok(entries) =
+        serde_json::from_str::<Vec<&serde_json::value::RawValue>>(&text)
+    else {
+        return Vec::new();
+    };
+    let mut out: Vec<ReadingEntry> = Vec::new();
+    for raw in entries {
+        if out.len() >= MAX_READING_ENTRIES {
+            break;
+        }
+        let Ok(mut entry) = serde_json::from_str::<ReadingEntry>(raw.get()) else {
+            continue;
+        };
+        if !reading_list_url_ok(&entry.url)
+            || out.iter().any(|e| e.url == entry.url)
+        {
+            continue;
+        }
+        entry.title = clean_reading_title(&entry.title, &entry.url);
+        out.push(entry);
+    }
+    out
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -75,6 +157,8 @@ pub struct Store {
     pub settings: Settings,
     pub bookmarks: Vec<Bookmark>,
     pub history: Vec<HistoryEntry>,
+    /// Daftar bacaan profil ini, terbaru dulu.
+    pub reading_list: Vec<ReadingEntry>,
     pub session: Session,
     pub startup: StartupInfo,
     /// Waktu cadangan sesi terakhir diputar (unix). Di awal
@@ -251,6 +335,7 @@ impl Store {
             settings,
             bookmarks: read_json(&dir.join("bookmarks.json")),
             history: read_json(&dir.join("history.json")),
+            reading_list: load_reading_list(&dir.join("reading-list.json")),
             session,
             startup: StartupInfo {
                 crashed,
@@ -270,6 +355,9 @@ impl Store {
     }
     pub fn save_history(&self) {
         write_json(&self.dir.join("history.json"), &self.history);
+    }
+    pub fn save_reading_list(&self) {
+        write_json(&self.dir.join("reading-list.json"), &self.reading_list);
     }
     pub fn save_session(&mut self) {
         self.save_session_at(now_unix(), false);
@@ -466,6 +554,75 @@ impl Store {
         }
     }
 
+    /// Tambah halaman ke daftar bacaan profil ini (terbaru
+    /// di atas). Hanya http/https sah tanpa kredensial;
+    /// pemanggil menyaring tab privat/sekali pakai/beranda
+    /// sebelum sampai sini. URL sama persis tidak dobel:
+    /// entri lama pindah ke atas, judul diperbarui, status
+    /// kembali belum dibaca, waktu tambah diperbarui.
+    /// Penuh 500: entri sudah-dibaca tertua dibuang;
+    /// semua belum dibaca berarti ditolak jujur.
+    pub fn add_reading(&mut self, title: &str, url: &str, at_unix: u64) -> AddReading {
+        if !reading_list_url_ok(url) {
+            return AddReading::Rejected;
+        }
+        let entry = ReadingEntry {
+            title: clean_reading_title(title, url),
+            url: url.to_string(),
+            added_unix: at_unix,
+            read: false,
+        };
+        let result = if let Some(pos) = self.reading_list.iter().position(|e| e.url == url) {
+            self.reading_list.remove(pos);
+            self.reading_list.insert(0, entry);
+            AddReading::Updated
+        } else if self.reading_list.len() >= MAX_READING_ENTRIES {
+            // Terbaru dulu, jadi sudah-dibaca tertua adalah
+            // yang paling belakang di antara yang sudah dibaca.
+            match self.reading_list.iter().rposition(|e| e.read) {
+                Some(oldest_read) => {
+                    self.reading_list.remove(oldest_read);
+                    self.reading_list.insert(0, entry);
+                    AddReading::Added
+                }
+                None => return AddReading::FullUnread,
+            }
+        } else {
+            self.reading_list.insert(0, entry);
+            AddReading::Added
+        };
+        if !self.dir.as_os_str().is_empty() {
+            self.save_reading_list();
+        }
+        result
+    }
+
+    /// Tandai entri sudah/belum dibaca, manual dari panel
+    /// saja: membuka entri tidak pernah mengubah status.
+    /// Kunci URL persis; false bila entri sudah tidak ada.
+    pub fn set_reading_read(&mut self, url: &str, read: bool) -> bool {
+        let Some(entry) = self.reading_list.iter_mut().find(|e| e.url == url) else {
+            return false;
+        };
+        entry.read = read;
+        if !self.dir.as_os_str().is_empty() {
+            self.save_reading_list();
+        }
+        true
+    }
+
+    /// Hapus satu entri daftar bacaan (kunci URL persis).
+    pub fn remove_reading(&mut self, url: &str) -> bool {
+        let Some(pos) = self.reading_list.iter().position(|e| e.url == url) else {
+            return false;
+        };
+        self.reading_list.remove(pos);
+        if !self.dir.as_os_str().is_empty() {
+            self.save_reading_list();
+        }
+        true
+    }
+
     pub fn is_bookmarked(&self, url: &str) -> bool {
         self.bookmarks.iter().any(|b| b.url == url)
     }
@@ -629,6 +786,166 @@ mod tests {
         assert_eq!(s.bookmarks.len(), 2);
         assert_eq!(s.bookmarks[1].title, "Baru");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn daftar_bacaan_dedupe_pindah_atas_judul_baru_belum_dibaca() {
+        let mut s = Store::default();
+        assert_eq!(s.add_reading("Satu", "https://satu.example/a", 10), AddReading::Added);
+        assert_eq!(s.add_reading("Dua", "https://dua.example/b", 20), AddReading::Added);
+        assert!(s.set_reading_read("https://satu.example/a", true));
+        // URL sama persis: tidak dobel, pindah ke atas,
+        // judul + waktu diperbarui, status belum dibaca lagi.
+        assert_eq!(
+            s.add_reading("Satu baru", "https://satu.example/a", 30),
+            AddReading::Updated
+        );
+        assert_eq!(s.reading_list.len(), 2);
+        assert_eq!(s.reading_list[0].title, "Satu baru");
+        assert_eq!(s.reading_list[0].added_unix, 30);
+        assert!(!s.reading_list[0].read);
+        assert_eq!(s.reading_list[1].url, "https://dua.example/b");
+        // URL beda query adalah entri beda (dedupe persis).
+        assert_eq!(
+            s.add_reading("Satu query", "https://satu.example/a?x=1", 40),
+            AddReading::Added
+        );
+        assert_eq!(s.reading_list.len(), 3);
+    }
+
+    #[test]
+    fn daftar_bacaan_penuh_buang_terbaca_tertua_atau_tolak() {
+        let mut s = Store::default();
+        for i in 0..MAX_READING_ENTRIES {
+            assert_eq!(
+                s.add_reading(&format!("T{i}"), &format!("https://t{i}.example"), i as u64),
+                AddReading::Added
+            );
+        }
+        // Semua belum dibaca: tambah ditolak, tidak ada
+        // entri yang dibuang diam-diam.
+        assert_eq!(
+            s.add_reading("Baru", "https://baru.example", 999),
+            AddReading::FullUnread
+        );
+        assert_eq!(s.reading_list.len(), MAX_READING_ENTRIES);
+        assert!(!s.reading_list.iter().any(|e| e.url == "https://baru.example"));
+        // Tandai dua terbaca: yang tertua (paling belakang,
+        // t0) dibuang lebih dulu, t1 tetap ada.
+        assert!(s.set_reading_read("https://t0.example", true));
+        assert!(s.set_reading_read("https://t1.example", true));
+        assert_eq!(
+            s.add_reading("Baru", "https://baru.example", 1000),
+            AddReading::Added
+        );
+        assert_eq!(s.reading_list.len(), MAX_READING_ENTRIES);
+        assert_eq!(s.reading_list[0].url, "https://baru.example");
+        assert!(!s.reading_list.iter().any(|e| e.url == "https://t0.example"));
+        assert!(s.reading_list.iter().any(|e| e.url == "https://t1.example"));
+        // Dedupe saat penuh tetap jalan tanpa membuang apa pun.
+        assert_eq!(
+            s.add_reading("T2 baru", "https://t2.example", 1001),
+            AddReading::Updated
+        );
+        assert_eq!(s.reading_list.len(), MAX_READING_ENTRIES);
+        assert!(s.reading_list.iter().any(|e| e.url == "https://t1.example"));
+    }
+
+    #[test]
+    fn daftar_bacaan_skema_dan_kredensial_ditolak() {
+        let mut s = Store::default();
+        for url in [
+            "javascript:alert(1)",
+            "data:text/html,halo",
+            "blob:https://example.com/abc",
+            "file:///C:/rahasia.txt",
+            "about:blank",
+            "view-source:https://example.com",
+            "hampa://beranda",
+            "chrome://settings",
+            "ftp://example.com/berkas",
+            "https://user:pass@example.com/artikel",
+            "https://user@example.com/artikel",
+            "https://example.com\\@jahat.example/",
+            "https://exa mple.com/",
+            "",
+        ] {
+            assert_eq!(s.add_reading("X", url, 1), AddReading::Rejected, "{url}");
+        }
+        // URL lewat 2.048 karakter ditolak utuh, tidak dipotong.
+        let panjang = format!("https://example.com/{}", "a".repeat(2048));
+        assert_eq!(s.add_reading("X", &panjang, 1), AddReading::Rejected);
+        assert!(s.reading_list.is_empty());
+        // http/https sah, termasuk port dan IPv6, diterima.
+        assert_eq!(s.add_reading("A", "http://localhost:8080/a", 1), AddReading::Added);
+        assert_eq!(s.add_reading("B", "https://example.com:8443/b", 2), AddReading::Added);
+    }
+
+    #[test]
+    fn daftar_bacaan_judul_dipotong_dan_kontrol_diratakan() {
+        let mut s = Store::default();
+        let judul = format!("Baris\nsatu\t{}", "x".repeat(400));
+        assert_eq!(s.add_reading(&judul, "https://example.com/a", 1), AddReading::Added);
+        let tersimpan = &s.reading_list[0].title;
+        assert_eq!(tersimpan.chars().count(), MAX_READING_TITLE_CHARS);
+        assert!(tersimpan.starts_with("Baris satu "));
+        assert!(!tersimpan.chars().any(|c| c.is_control()));
+        // Judul kosong jadi host, bukan URL penuh.
+        assert_eq!(s.add_reading("", "https://kosong.example/b", 2), AddReading::Added);
+        assert_eq!(s.reading_list[0].title, "kosong.example");
+    }
+
+    #[test]
+    fn daftar_bacaan_entri_rusak_dilewati_profil_lama_kosong() {
+        let dir = dir_tes("bacaan-rusak");
+        // Profil lama tanpa berkas daftar bacaan: kosong.
+        let lama = Store::load(dir.clone());
+        assert!(lama.reading_list.is_empty());
+        std::fs::write(
+            dir.join("reading-list.json"),
+            r#"[
+              {"title":"Sah","url":"https://sah.example/a","added_unix":5,"read":true},
+              {"title":"Rusak tanpa url"},
+              "bukan objek",
+              {"title":"Jahat","url":"javascript:alert(1)","added_unix":6,"read":false},
+              {"title":"Kredensial","url":"https://u:p@sah.example/b","added_unix":7},
+              {"title":"Dobel","url":"https://sah.example/a","added_unix":8,"read":false},
+              {"url":"https://tanpa-judul.example/c"}
+            ]"#,
+        )
+        .unwrap();
+        let s = Store::load(dir.clone());
+        assert_eq!(s.reading_list.len(), 2);
+        assert_eq!(s.reading_list[0].title, "Sah");
+        assert!(s.reading_list[0].read);
+        assert_eq!(s.reading_list[1].title, "tanpa-judul.example");
+        assert_eq!(s.reading_list[1].added_unix, 0);
+        assert!(!s.reading_list[1].read);
+        // Berkas bukan daftar sama sekali: kosong, tidak crash.
+        std::fs::write(dir.join("reading-list.json"), "{rusak").unwrap();
+        assert!(Store::load(dir.clone()).reading_list.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn daftar_bacaan_per_profil_manual_dan_hapus_tersimpan() {
+        let base = std::env::temp_dir().join(format!("hampa-bacaan-{}", std::process::id()));
+        let dir_a = base.join("a");
+        let dir_b = base.join("b");
+        let mut a = Store { dir: dir_a.clone(), ..Default::default() };
+        assert_eq!(a.add_reading("Satu", "https://satu.example", 10), AddReading::Added);
+        // Profil lain tidak melihat daftar profil ini.
+        assert!(Store::load(dir_b).reading_list.is_empty());
+        // Status dibaca manual tersimpan; hapus ikut tersimpan.
+        assert!(a.set_reading_read("https://satu.example", true));
+        let a2 = Store::load(dir_a.clone());
+        assert_eq!(a2.reading_list.len(), 1);
+        assert!(a2.reading_list[0].read);
+        let mut a3 = a2;
+        assert!(a3.remove_reading("https://satu.example"));
+        assert!(!a3.remove_reading("https://satu.example"));
+        assert!(Store::load(dir_a).reading_list.is_empty());
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     fn sesi_satu_tab(url: &str) -> Session {

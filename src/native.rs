@@ -54,6 +54,10 @@ pub enum Panel {
     /// izinkan sekali / selalu izinkan / tolak. Menutup
     /// panel ini berarti tolak sekali.
     PermissionAsk,
+    /// Daftar bacaan: baris info, lalu per entri tiga
+    /// baris (judul buat membuka, tandai dibaca/belum,
+    /// hapus). Native overlay, nol renderer baru.
+    ReadingList,
 }
 
 #[derive(Clone, Debug)]
@@ -126,6 +130,12 @@ pub struct Snap {
     /// bookmark+riwayat profil aktif, dihitung main. Kosong
     /// di tab privat/sekali pakai dan mode cari/ganti nama.
     pub suggestions: Vec<(String, String, bool)>,
+    /// Keadaan menu "Tambah ke daftar bacaan" tab aktif:
+    /// "ok", "private", "sekali", "home", atau "invalid".
+    /// Selain ok item menu nonaktif berlabel alasannya,
+    /// jadi tab privat/sekali pakai/beranda tidak pernah
+    /// masuk daftar persisten tanpa user sadar.
+    pub reading_add: String,
 }
 
 impl Default for Snap {
@@ -147,6 +157,7 @@ impl Default for Snap {
             downloads_active: 0,
             scale: 1.0,
             suggestions: Vec::new(),
+            reading_add: "invalid".to_string(),
         }
     }
 }
@@ -990,7 +1001,25 @@ unsafe fn layout_suggestions(hwnd: HWND, show: bool) {
     );
 }
 
-unsafe fn show_menu(hwnd: HWND, x: i32, y: i32, lang_en: bool, close_others: usize, close_right: usize, group_items: Vec<(String, String)>) {
+/// Label menu tambah daftar bacaan: polos bila tab aktif
+/// boleh disimpan, beralasan jujur (dan nonaktif) bila
+/// tab privat/sekali pakai/beranda/halaman tidak sah.
+fn reading_add_label(lang_en: bool, state: &str) -> String {
+    match (lang_en, state) {
+        (true, "private") => "Add to reading list (private tab is not saved)".into(),
+        (false, "private") => "Tambah ke daftar bacaan (tab privat tidak disimpan)".into(),
+        (true, "sekali") => "Add to reading list (single-use tab is not saved)".into(),
+        (false, "sekali") => "Tambah ke daftar bacaan (tab sekali pakai tidak disimpan)".into(),
+        (true, "home") => "Add to reading list (home page is not saved)".into(),
+        (false, "home") => "Tambah ke daftar bacaan (beranda tidak disimpan)".into(),
+        (true, "ok") => "Add to reading list".into(),
+        (false, "ok") => "Tambah ke daftar bacaan".into(),
+        (true, _) => "Add to reading list (this page cannot be saved)".into(),
+        (false, _) => "Tambah ke daftar bacaan (halaman ini tidak bisa disimpan)".into(),
+    }
+}
+
+unsafe fn show_menu(hwnd: HWND, x: i32, y: i32, lang_en: bool, close_others: usize, close_right: usize, group_items: Vec<(String, String)>, reading_add: &str) {
     let menu = CreatePopupMenu();
     // Label tutup massal menyebut jumlah persis yang akan
     // tertutup (Baldur); nol target itemnya tidak ditampilkan.
@@ -1004,94 +1033,100 @@ unsafe fn show_menu(hwnd: HWND, x: i32, y: i32, lang_en: bool, close_others: usi
     } else {
         format!("Tutup {close_right} tab di kanan")
     };
-    let mut items: Vec<(String, String, u32)> = if lang_en {
+    let mut items: Vec<(String, String, u32, bool)> = if lang_en {
         vec![
-            ("New single-use tab\tCtrl+Shift+E".into(), "newSekaliPakai".into(), 1),
-            ("New private tab\tCtrl+Shift+N".into(), "newPriv".into(), 2),
-            ("Reopen closed tab\tCtrl+Shift+T".into(), "reopen".into(), 14),
-            ("Bookmarks\tCtrl+Shift+O".into(), "bookmarks".into(), 3),
-            ("Bookmark all tabs\tCtrl+Shift+D".into(), "bookmarkAll".into(), 16),
-            ("History\tCtrl+H".into(), "history".into(), 4),
-            ("Downloads\tCtrl+J".into(), "downloads".into(), 5),
-            ("Search open tabs".into(), "tabSearch".into(), 30),
-            ("Reader mode".into(), "reader".into(), 200),
-            ("Picture-in-picture video".into(), "pip".into(), 201),
-            ("Site security info".into(), "siteInfo".into(), 202),
-            ("Site permissions".into(), "sitePermissions".into(), 203),
-            ("Find in page\tCtrl+F".into(), "find".into(), 6),
-            ("Zoom in".into(), "zoomIn".into(), 7),
-            ("Zoom out".into(), "zoomOut".into(), 8),
-            ("Zoom 100%".into(), "zoomReset".into(), 9),
-            ("Reload\tCtrl+R".into(), "reload".into(), 23),
-            ("Reload bypassing cache\tCtrl+Shift+R".into(), "hardReload".into(), 24),
-            ("Stop loading\tEsc".into(), "stop".into(), 25),
-            ("Copy address\tCtrl+Shift+C".into(), "copyAddress".into(), 26),
-            ("Paste and go\tCtrl+Shift+V".into(), "pasteGo".into(), 29),
-            ("View source\tCtrl+U".into(), "viewSource".into(), 20),
-            ("Mute tab\tCtrl+M".into(), "mute".into(), 17),
-            ("Previous tab\tCtrl+PageUp".into(), "cyclePrev".into(), 27),
-            ("Next tab\tCtrl+PageDown".into(), "cycle".into(), 28),
-            ("Move tab left\tCtrl+Shift+PageUp".into(), "moveLeft".into(), 21),
-            ("Move tab right\tCtrl+Shift+PageDown".into(), "moveRight".into(), 22),
-            ("Print\tCtrl+P".into(), "print".into(), 10),
-            ("Sleep other tabs".into(), "sleepOthers".into(), 11),
-            ("Translate page".into(), "translate".into(), 13),
-            ("Extensions".into(), "extensions".into(), 15),
-            ("Settings".into(), "settings".into(), 12),
+            ("New single-use tab\tCtrl+Shift+E".into(), "newSekaliPakai".into(), 1, true),
+            ("New private tab\tCtrl+Shift+N".into(), "newPriv".into(), 2, true),
+            ("Reopen closed tab\tCtrl+Shift+T".into(), "reopen".into(), 14, true),
+            ("Bookmarks\tCtrl+Shift+O".into(), "bookmarks".into(), 3, true),
+            ("Bookmark all tabs\tCtrl+Shift+D".into(), "bookmarkAll".into(), 16, true),
+            ("History\tCtrl+H".into(), "history".into(), 4, true),
+            ("Downloads\tCtrl+J".into(), "downloads".into(), 5, true),
+            ("Search open tabs".into(), "tabSearch".into(), 30, true),
+            ("Reader mode".into(), "reader".into(), 200, true),
+            ("Picture-in-picture video".into(), "pip".into(), 201, true),
+            ("Site security info".into(), "siteInfo".into(), 202, true),
+            ("Site permissions".into(), "sitePermissions".into(), 203, true),
+            (reading_add_label(lang_en, reading_add), "addReadingList".into(), 204, reading_add == "ok"),
+            ("Reading list".into(), "readingList".into(), 205, true),
+            ("Find in page\tCtrl+F".into(), "find".into(), 6, true),
+            ("Zoom in".into(), "zoomIn".into(), 7, true),
+            ("Zoom out".into(), "zoomOut".into(), 8, true),
+            ("Zoom 100%".into(), "zoomReset".into(), 9, true),
+            ("Reload\tCtrl+R".into(), "reload".into(), 23, true),
+            ("Reload bypassing cache\tCtrl+Shift+R".into(), "hardReload".into(), 24, true),
+            ("Stop loading\tEsc".into(), "stop".into(), 25, true),
+            ("Copy address\tCtrl+Shift+C".into(), "copyAddress".into(), 26, true),
+            ("Paste and go\tCtrl+Shift+V".into(), "pasteGo".into(), 29, true),
+            ("View source\tCtrl+U".into(), "viewSource".into(), 20, true),
+            ("Mute tab\tCtrl+M".into(), "mute".into(), 17, true),
+            ("Previous tab\tCtrl+PageUp".into(), "cyclePrev".into(), 27, true),
+            ("Next tab\tCtrl+PageDown".into(), "cycle".into(), 28, true),
+            ("Move tab left\tCtrl+Shift+PageUp".into(), "moveLeft".into(), 21, true),
+            ("Move tab right\tCtrl+Shift+PageDown".into(), "moveRight".into(), 22, true),
+            ("Print\tCtrl+P".into(), "print".into(), 10, true),
+            ("Sleep other tabs".into(), "sleepOthers".into(), 11, true),
+            ("Translate page".into(), "translate".into(), 13, true),
+            ("Extensions".into(), "extensions".into(), 15, true),
+            ("Settings".into(), "settings".into(), 12, true),
         ]
     } else {
         vec![
-            ("Tab Sekali Pakai baru\tCtrl+Shift+E".into(), "newSekaliPakai".into(), 1),
-            ("Tab privat baru\tCtrl+Shift+N".into(), "newPriv".into(), 2),
-            ("Pulihkan tab tertutup\tCtrl+Shift+T".into(), "reopen".into(), 14),
-            ("Bookmark\tCtrl+Shift+O".into(), "bookmarks".into(), 3),
-            ("Bookmark semua tab\tCtrl+Shift+D".into(), "bookmarkAll".into(), 16),
-            ("Riwayat\tCtrl+H".into(), "history".into(), 4),
-            ("Unduhan\tCtrl+J".into(), "downloads".into(), 5),
-            ("Cari tab terbuka".into(), "tabSearch".into(), 30),
-            ("Mode baca".into(), "reader".into(), 200),
-            ("Picture-in-picture video".into(), "pip".into(), 201),
-            ("Info keamanan situs".into(), "siteInfo".into(), 202),
-            ("Izin situs".into(), "sitePermissions".into(), 203),
-            ("Cari di halaman\tCtrl+F".into(), "find".into(), 6),
-            ("Zoom masuk".into(), "zoomIn".into(), 7),
-            ("Zoom keluar".into(), "zoomOut".into(), 8),
-            ("Zoom 100%".into(), "zoomReset".into(), 9),
-            ("Muat ulang\tCtrl+R".into(), "reload".into(), 23),
-            ("Muat ulang lewati cache\tCtrl+Shift+R".into(), "hardReload".into(), 24),
-            ("Hentikan muatan\tEsc".into(), "stop".into(), 25),
-            ("Salin alamat\tCtrl+Shift+C".into(), "copyAddress".into(), 26),
-            ("Tempel dan jalan\tCtrl+Shift+V".into(), "pasteGo".into(), 29),
-            ("Lihat sumber\tCtrl+U".into(), "viewSource".into(), 20),
-            ("Bisukan tab\tCtrl+M".into(), "mute".into(), 17),
-            ("Tab sebelumnya\tCtrl+PageUp".into(), "cyclePrev".into(), 27),
-            ("Tab berikutnya\tCtrl+PageDown".into(), "cycle".into(), 28),
-            ("Geser tab ke kiri\tCtrl+Shift+PageUp".into(), "moveLeft".into(), 21),
-            ("Geser tab ke kanan\tCtrl+Shift+PageDown".into(), "moveRight".into(), 22),
-            ("Cetak\tCtrl+P".into(), "print".into(), 10),
-            ("Tidurkan tab lain".into(), "sleepOthers".into(), 11),
-            ("Terjemahkan halaman".into(), "translate".into(), 13),
-            ("Ekstensi".into(), "extensions".into(), 15),
-            ("Pengaturan".into(), "settings".into(), 12),
+            ("Tab Sekali Pakai baru\tCtrl+Shift+E".into(), "newSekaliPakai".into(), 1, true),
+            ("Tab privat baru\tCtrl+Shift+N".into(), "newPriv".into(), 2, true),
+            ("Pulihkan tab tertutup\tCtrl+Shift+T".into(), "reopen".into(), 14, true),
+            ("Bookmark\tCtrl+Shift+O".into(), "bookmarks".into(), 3, true),
+            ("Bookmark semua tab\tCtrl+Shift+D".into(), "bookmarkAll".into(), 16, true),
+            ("Riwayat\tCtrl+H".into(), "history".into(), 4, true),
+            ("Unduhan\tCtrl+J".into(), "downloads".into(), 5, true),
+            ("Cari tab terbuka".into(), "tabSearch".into(), 30, true),
+            ("Mode baca".into(), "reader".into(), 200, true),
+            ("Picture-in-picture video".into(), "pip".into(), 201, true),
+            ("Info keamanan situs".into(), "siteInfo".into(), 202, true),
+            ("Izin situs".into(), "sitePermissions".into(), 203, true),
+            (reading_add_label(lang_en, reading_add), "addReadingList".into(), 204, reading_add == "ok"),
+            ("Daftar bacaan".into(), "readingList".into(), 205, true),
+            ("Cari di halaman\tCtrl+F".into(), "find".into(), 6, true),
+            ("Zoom masuk".into(), "zoomIn".into(), 7, true),
+            ("Zoom keluar".into(), "zoomOut".into(), 8, true),
+            ("Zoom 100%".into(), "zoomReset".into(), 9, true),
+            ("Muat ulang\tCtrl+R".into(), "reload".into(), 23, true),
+            ("Muat ulang lewati cache\tCtrl+Shift+R".into(), "hardReload".into(), 24, true),
+            ("Hentikan muatan\tEsc".into(), "stop".into(), 25, true),
+            ("Salin alamat\tCtrl+Shift+C".into(), "copyAddress".into(), 26, true),
+            ("Tempel dan jalan\tCtrl+Shift+V".into(), "pasteGo".into(), 29, true),
+            ("Lihat sumber\tCtrl+U".into(), "viewSource".into(), 20, true),
+            ("Bisukan tab\tCtrl+M".into(), "mute".into(), 17, true),
+            ("Tab sebelumnya\tCtrl+PageUp".into(), "cyclePrev".into(), 27, true),
+            ("Tab berikutnya\tCtrl+PageDown".into(), "cycle".into(), 28, true),
+            ("Geser tab ke kiri\tCtrl+Shift+PageUp".into(), "moveLeft".into(), 21, true),
+            ("Geser tab ke kanan\tCtrl+Shift+PageDown".into(), "moveRight".into(), 22, true),
+            ("Cetak\tCtrl+P".into(), "print".into(), 10, true),
+            ("Tidurkan tab lain".into(), "sleepOthers".into(), 11, true),
+            ("Terjemahkan halaman".into(), "translate".into(), 13, true),
+            ("Ekstensi".into(), "extensions".into(), 15, true),
+            ("Pengaturan".into(), "settings".into(), 12, true),
         ]
     };
     // Item grup tab dinamis sesudah item tetap: buat grup,
     // masuk grup yang ada, keluar, bubarkan. Id mulai 31
     // (1-29 item tetap lama, 30 cari tab terbuka, 200 mode
     // baca, 201 picture-in-picture, 202 info keamanan
-    // situs, dan 203 izin situs jauh di atas jangkauan
-    // grup dinamis).
+    // situs, 203 izin situs, 204 tambah daftar bacaan,
+    // dan 205 daftar bacaan jauh di atas jangkauan grup
+    // dinamis).
     for (i, (label, action)) in group_items.into_iter().enumerate() {
-        items.push((label, action, 31 + i as u32));
+        items.push((label, action, 31 + i as u32, true));
     }
     if close_right > 0 {
-        items.insert(3, (right_label, "closeRight".into(), 19));
+        items.insert(3, (right_label, "closeRight".into(), 19, true));
     }
     if close_others > 0 {
-        items.insert(3, (others_label, "closeOthers".into(), 18));
+        items.insert(3, (others_label, "closeOthers".into(), 18, true));
     }
-    for (label, _, id) in &items {
-        AppendMenuW(menu, MF_STRING, *id as usize, wide(label).as_ptr());
+    for (label, _, id, enabled) in &items {
+        let flags = if *enabled { MF_STRING } else { MF_STRING | MF_GRAYED };
+        AppendMenuW(menu, flags, *id as usize, wide(label).as_ptr());
     }
     let mut pt = windows_sys::Win32::Foundation::POINT { x, y };
     ClientToScreen(hwnd, &mut pt);
@@ -1106,7 +1141,7 @@ unsafe fn show_menu(hwnd: HWND, x: i32, y: i32, lang_en: bool, close_others: usi
     );
     DestroyMenu(menu);
     if cmd > 0 {
-        if let Some((_, action, _)) = items.iter().find(|(_, _, id)| *id == cmd as u32) {
+        if let Some((_, action, _, _)) = items.iter().find(|(_, _, id, _)| *id == cmd as u32) {
             push_action(Action::Shortcut(action.to_string()));
         }
     }
@@ -1256,7 +1291,7 @@ unsafe fn on_click(hwnd: HWND, x: i32, y: i32) {
                                     ));
                                 }
                             }
-                            show_menu(hwnd, r.left, r.bottom, snap.lang_en, count(false), count(true), group_items)
+                            show_menu(hwnd, r.left, r.bottom, snap.lang_en, count(false), count(true), group_items, &snap.reading_add)
                         }
                     }
                     _ => {}

@@ -2826,6 +2826,141 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             }
         }
 
+        /// Keadaan menu tambah daftar bacaan buat tab
+        /// aktif: hanya tab normal berisi halaman
+        /// http/https committed sah tanpa kredensial yang
+        /// "ok". Tab privat/sekali pakai tidak pernah
+        /// masuk daftar persisten, beranda native ditolak,
+        /// skema lain/URL berkredensial tidak bisa disimpan.
+        fn reading_add_state(&self) -> &'static str {
+            let Some(tab) = self.tabs.get(self.active) else {
+                return "invalid";
+            };
+            match tab.kind {
+                Kind::Private => "private",
+                Kind::SekaliPakai => "sekali",
+                Kind::Normal if tab.url == HOME_URL => "home",
+                Kind::Normal if reading_list_url_ok(&tab.url) => "ok",
+                Kind::Normal => "invalid",
+            }
+        }
+
+        /// Tambah tab aktif ke daftar bacaan dari menu
+        /// (tanpa shortcut): judul + URL committed saja,
+        /// tanpa isi halaman/snapshot/favicon, nol proses
+        /// atau renderer baru, tab tidur tidak dibangunkan.
+        /// Hasilnya toast jujur: ditambah, diperbarui
+        /// (URL sama), penuh semua belum dibaca, atau
+        /// halaman tidak bisa disimpan.
+        fn add_reading_active(&mut self) {
+            let en = self.store.settings.lang == "en";
+            if self.reading_add_state() != "ok" {
+                native::show_toast(
+                    self.hwnd,
+                    if en {
+                        "This page cannot be saved"
+                    } else {
+                        "Halaman ini tidak bisa disimpan"
+                    },
+                );
+                return;
+            }
+            let Some(tab) = self.tabs.get(self.active) else {
+                return;
+            };
+            let (title, url) = (tab.title.clone(), tab.url.clone());
+            let label = match self.store.add_reading(&title, &url, now_unix()) {
+                AddReading::Added => {
+                    if en { "Added to reading list" } else { "Ditambahkan ke daftar bacaan" }
+                }
+                AddReading::Updated => {
+                    if en { "Reading list updated" } else { "Daftar bacaan diperbarui" }
+                }
+                AddReading::FullUnread => {
+                    if en {
+                        "Reading list full: mark some as read"
+                    } else {
+                        "Daftar bacaan penuh: tandai sebagian sudah dibaca"
+                    }
+                }
+                AddReading::Rejected => {
+                    if en {
+                        "This page cannot be saved"
+                    } else {
+                        "Halaman ini tidak bisa disimpan"
+                    }
+                }
+            };
+            native::show_toast(self.hwnd, label);
+        }
+
+        /// Buka panel daftar bacaan dari menu (tanpa
+        /// shortcut): daftar persisten profil aktif saja,
+        /// dari beranda native pun tampil tanpa membuat
+        /// WebView2.
+        fn open_reading_list(&mut self) {
+            self.dismiss_permission_asks();
+            self.clear_tab_search();
+            self.clear_suggestions();
+            self.clear_reader();
+            self.clear_site_info();
+            self.panel = Panel::ReadingList;
+            native::focus_main(self.hwnd);
+        }
+
+        /// Klik baris panel daftar bacaan. Baris 0 info;
+        /// sesudahnya tiga baris per entri: judul membuka
+        /// di tab aktif (URL divalidasi ulang, status
+        /// dibaca TIDAK berubah otomatis), lalu tandai
+        /// sudah/belum dibaca manual, lalu hapus entri.
+        fn click_reading_row(
+            &mut self,
+            window: &tao::window::Window,
+            row: usize,
+            w: f64,
+            h: f64,
+        ) {
+            let Some(rest) = row.checked_sub(1) else {
+                return;
+            };
+            let (index, action) = (rest / 3, rest % 3);
+            let Some(entry) = self.store.reading_list.get(index).cloned() else {
+                return;
+            };
+            match action {
+                0 => {
+                    if reading_list_url_ok(&entry.url) {
+                        // Skema huruf besar (edit tangan) tetap
+                        // dibuka sebagai alamat, bukan pencarian:
+                        // normalisasi kolom alamat hanya mengenal
+                        // http:// dan https:// huruf kecil.
+                        let url = match entry.url.split_once("://") {
+                            Some((scheme, rest)) => {
+                                format!("{}://{rest}", scheme.to_ascii_lowercase())
+                            }
+                            None => entry.url.clone(),
+                        };
+                        self.navigate_active(window, &url, w, h);
+                    } else {
+                        native::show_toast(
+                            self.hwnd,
+                            if self.store.settings.lang == "en" {
+                                "This link cannot be opened"
+                            } else {
+                                "Tautan ini tidak bisa dibuka"
+                            },
+                        );
+                    }
+                }
+                1 => {
+                    self.store.set_reading_read(&entry.url, !entry.read);
+                }
+                _ => {
+                    self.store.remove_reading(&entry.url);
+                }
+            }
+        }
+
         /// Picture-in-picture video dari menu (tanpa shortcut
         /// tab baru): script tetap di-evaluate ke webview tab
         /// aktif yang sudah ada, nol renderer/proses baru,
@@ -3850,6 +3985,79 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                     }
                     (title, rows)
                 }
+                Panel::ReadingList => {
+                    // Terbaru dulu. Baris info, lalu tiga
+                    // baris per entri (buka/tandai/hapus,
+                    // lihat click_reading_row). Judul dan
+                    // URL teks polos: "&" digandakan supaya
+                    // DrawText tidak menjadikannya penanda
+                    // mnemonik, judul sudah terpotong 300
+                    // karakter saat disimpan.
+                    let plain = |t: &str| t.replace('&', "&&");
+                    let total = self.store.reading_list.len();
+                    let unread = self.store.reading_list.iter().filter(|e| !e.read).count();
+                    let title = if en { "Reading list" } else { "Daftar bacaan" }.into();
+                    let mut rows: Vec<(String, String)> = vec![(
+                        if en {
+                            format!("{total} saved · {unread} unread")
+                        } else {
+                            format!("{total} tersimpan · {unread} belum dibaca")
+                        },
+                        if en {
+                            "Click a title to open it in this tab; mark read manually, opening never marks it".into()
+                        } else {
+                            "Klik judul membuka di tab ini; tandai dibaca manual, membuka tidak menandai".into()
+                        },
+                    )];
+                    if total == 0 {
+                        rows.push((
+                            if en {
+                                "Nothing saved yet".into()
+                            } else {
+                                "Belum ada bacaan tersimpan".into()
+                            },
+                            if en {
+                                "Use Add to reading list in the menu on a page".into()
+                            } else {
+                                "Pakai Tambah ke daftar bacaan di menu saat membuka halaman".into()
+                            },
+                        ));
+                    }
+                    for entry in &self.store.reading_list {
+                        let status = match (entry.read, en) {
+                            (true, true) => "Read",
+                            (true, false) => "Sudah dibaca",
+                            (false, true) => "Unread",
+                            (false, false) => "Belum dibaca",
+                        };
+                        let date = format_unix_date(entry.added_unix as i64)
+                            .map(|d| format!(" · {d}"))
+                            .unwrap_or_default();
+                        rows.push((
+                            plain(&entry.title),
+                            plain(&format!("{status}{date} · {}", entry.url)),
+                        ));
+                        rows.push((
+                            if entry.read {
+                                if en { "Mark as unread".into() } else { "Tandai belum dibaca".into() }
+                            } else if en {
+                                "Mark as read".into()
+                            } else {
+                                "Tandai sudah dibaca".into()
+                            },
+                            plain(&entry.title),
+                        ));
+                        rows.push((
+                            if en {
+                                "Remove from reading list".into()
+                            } else {
+                                "Hapus dari daftar bacaan".into()
+                            },
+                            plain(&entry.url),
+                        ));
+                    }
+                    (title, rows)
+                }
                 Panel::PermissionAsk => {
                     // Pertanyaan izin terdepan antrean:
                     // origin peminta persis (iframe lintas
@@ -4118,6 +4326,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 // yang mengetik dan tanpa panel terbuka; jalur
                 // tab baru duplikat/tempel/sumber yang tidak
                 // lewat activate ikut tertahan penjaga id ini.
+                reading_add: self.reading_add_state().to_string(),
                 suggestions: match active_tab {
                     Some(tab)
                         if tab.kind == Kind::Normal
@@ -5154,6 +5363,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 Panel::SiteInfo => app.click_site_info_row(i),
                 Panel::Permissions => app.click_permission_row(i),
                 Panel::PermissionAsk => app.click_permission_ask_row(i),
+                Panel::ReadingList => app.click_reading_row(window, i, w, h),
                 _ => {}
             },
             Action::PanelClose => {
@@ -5297,6 +5507,10 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             "siteInfo" => app.open_site_info(),
             // Menu saja, tanpa shortcut tab baru.
             "sitePermissions" => app.open_site_permissions(),
+            // Menu saja, tanpa shortcut tab baru.
+            "addReadingList" => app.add_reading_active(),
+            // Menu saja, tanpa shortcut tab baru.
+            "readingList" => app.open_reading_list(),
             "translate" => {
                 let url = app.tabs.get(app.active).map(|t| t.url.clone()).unwrap_or_default();
                 if let Some(t) = translate_url(&url, &app.store.settings.lang) {
