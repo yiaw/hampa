@@ -795,6 +795,23 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
         reader_pending: Option<(u64, u64, String)>,
         reader_unavailable: bool,
         reader_seq: u64,
+        /// Picture-in-picture video: tab pemilik PiP menurut
+        /// status terakhir dari halaman (`pip_tab`, token
+        /// permintaan masuknya di `pip_token` buat mencocokkan
+        /// laporan leavepictureinpicture), memori saja dan
+        /// tidak pernah masuk disk/sesi/riwayat/log, termasuk
+        /// tab privat dan Sekali Pakai. Tab pemilik tidak
+        /// ditidurkan/di-suspend selama PiP aktif; tutup tab
+        /// atau navigasinya membersihkan status ini.
+        /// `pip_pending` = (token, id tab, URL) permintaan
+        /// menu yang sedang terbang.
+        pip_tab: Option<u64>,
+        pip_token: u64,
+        /// URL tab pemilik PiP saat masuk; navigasi ke URL
+        /// lain membersihkan status, navigasi sehalaman tidak.
+        pip_url: String,
+        pip_pending: Option<(u64, u64, String)>,
+        pip_seq: u64,
         /// Cache favicon memori profil aktif, tab normal saja.
         favicon_cache: FaviconCache,
         profile: String,
@@ -1142,17 +1159,24 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 if let Some(view) = &tab.view {
                     let show = i == self.active && self.panel == Panel::None;
                     let _ = view.set_visible(show);
+                    // Tab pemilik picture-in-picture dikecualikan
+                    // dari perlakuan latar selama PiP aktif
+                    // menurut status terakhir dari halaman:
+                    // pindah tab boleh, PiP tetap jalan, jadi
+                    // memorinya Normal dan tidak di-suspend.
+                    let pip_owner = self.pip_tab == Some(tab.id);
                     // Tab latar: target memori Low WebView2, state
                     // tetap hidup tapi renderer melepas cache-nya.
-                    let _ = view.set_memory_usage_level(if i == self.active {
+                    let _ = view.set_memory_usage_level(if i == self.active || pip_owner {
                         MemoryUsageLevel::Normal
                     } else {
                         MemoryUsageLevel::Low
                     });
                     // Tab latar di-suspend beneran (TrySuspend):
                     // renderer dibekukan, state halaman tetap,
-                    // RAM-nya dilepas. Tab aktif dibangunkan.
-                    suspend_view(view, i != self.active);
+                    // RAM-nya dilepas. Tab aktif dan pemilik PiP
+                    // dibangunkan/tidak dibekukan.
+                    suspend_view(view, i != self.active && !pip_owner);
                     if show {
                         let _ = view.set_bounds(rect);
                     }
@@ -1852,6 +1876,17 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 return false;
             }
             let tab = self.tabs.remove(index);
+            // Tutup tab pemilik PiP membersihkan status PiP
+            // host; permintaan menu yang masih terbang buat
+            // tab itu ikut dibuang biar hasilnya basi.
+            if self.pip_tab == Some(tab.id) {
+                self.pip_tab = None;
+                self.pip_token = 0;
+                self.pip_url.clear();
+            }
+            if self.pip_pending.as_ref().map(|(_, id, _)| *id) == Some(tab.id) {
+                self.pip_pending = None;
+            }
             if can_reopen_tab(tab.kind.as_str(), &tab.url) {
                 self.closed.push(ClosedTab {
                     title: tab.title.clone(),
@@ -1941,6 +1976,14 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
 
         fn sleep_tab(&mut self, index: usize) {
             if index == self.active || index >= self.tabs.len() {
+                return;
+            }
+            // Tab pemilik picture-in-picture tidak pernah
+            // ditidurkan selama PiP aktif (idle, 25 detik di
+            // latar, batas RAM, maks tab bangun, dan Tidurkan
+            // tab lain semuanya lewat sini), biar jendela
+            // PiP-nya tidak mati di tengah jalan.
+            if self.pip_tab == Some(self.tabs[index].id) {
                 return;
             }
             let tab = &mut self.tabs[index];
@@ -2053,6 +2096,57 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                     }
                 }
                 _ => native::focus_addr(false),
+            }
+        }
+
+        /// Picture-in-picture video dari menu (tanpa shortcut
+        /// tab baru): script tetap di-evaluate ke webview tab
+        /// aktif yang sudah ada, nol renderer/proses baru,
+        /// tanpa unduh ulang, tanpa menyalin src. Sudah PiP
+        /// di tab ini berarti toggle keluar (diurus script).
+        /// Beranda native/tab tanpa webview jujur tidak
+        /// tersedia lewat toast dan tidak pernah membuat
+        /// WebView2. Hasil balik lewat IPC hanya enum status
+        /// pendek, divalidasi token + id tab + URL saat
+        /// meminta; kegagalan dilabeli toast dua bahasa.
+        /// Tab privat dan Sekali Pakai boleh selama tabnya
+        /// hidup, tidak ada jejak PiP yang disimpan ke disk.
+        fn toggle_pip(&mut self, w: f64, h: f64) {
+            self.close_panel();
+            self.clear_tab_search();
+            self.clear_suggestions();
+            // Panel tertutup dan halaman tampil lagi sebelum
+            // script jalan, biar video yang dipilih memang
+            // yang terlihat user.
+            self.layout(w, h);
+            let lang_en = self.store.settings.lang == "en";
+            let toast_tidak_tersedia = |app: &App| {
+                if let Some(label) = pip_label(PipStatus::TidakTersedia, lang_en) {
+                    native::show_toast(app.hwnd, label);
+                }
+            };
+            let Some(tab) = self.tabs.get(self.active) else {
+                toast_tidak_tersedia(self);
+                return;
+            };
+            if tab.url == HOME_URL || tab.view.is_none() {
+                toast_tidak_tersedia(self);
+                return;
+            }
+            let (id, url) = (tab.id, tab.url.clone());
+            self.pip_seq += 1;
+            let token = self.pip_seq;
+            self.pip_pending = Some((token, id, url));
+            let script = pip_script(id, token);
+            let ok = self
+                .tabs
+                .get(self.active)
+                .and_then(|t| t.view.as_ref())
+                .map(|view| view.evaluate_script(&script).is_ok())
+                .unwrap_or(false);
+            if !ok {
+                self.pip_pending = None;
+                toast_tidak_tersedia(self);
             }
         }
 
@@ -3248,6 +3342,11 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             reader_pending: None,
             reader_unavailable: false,
             reader_seq: 0,
+            pip_tab: None,
+            pip_token: 0,
+            pip_url: String::new(),
+            pip_pending: None,
+            pip_seq: 0,
             favicon_cache: FaviconCache::default(),
             profile: profile_name(),
             restoring: true,
@@ -3442,11 +3541,18 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                         // sudah 25 detik di latar yang boleh
                         // ditidurkan: berganti-ganti 4 tab cepat
                         // tidak mematikan tab keempat seketika.
+                        // Tab pemilik PiP tidak dihitung ke batas
+                        // maks 3 bangun dan tidak pernah dipilih
+                        // buat ditidurkan selama PiP aktif.
                         let awake: Vec<(usize, u64)> = app
                             .tabs
                             .iter()
                             .enumerate()
-                            .filter(|(_, t)| t.view.is_some() && !t.busy)
+                            .filter(|(_, t)| {
+                                t.view.is_some()
+                                    && !t.busy
+                                    && app.pip_tab != Some(t.id)
+                            })
                             .map(|(i, t)| (i, t.last_active.elapsed().as_secs()))
                             .collect();
                         for i in tabs_to_sleep(&awake, app.active, 3) {
@@ -3544,6 +3650,42 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                         app.reader_pending = None;
                         app.reader_unavailable = true;
                         app.reader_url = sekarang;
+                    }
+                }
+                // Tab pemilik PiP navigasi ke URL lain: halaman
+                // asal dan jendela PiP-nya hilang, status PiP
+                // host dibersihkan biar tabnya kembali boleh
+                // tidur. Navigasi sehalaman (URL sama persis)
+                // tidak mengganggu PiP yang lagi jalan.
+                if app.pip_tab == Some(id)
+                    && app
+                        .tabs
+                        .iter()
+                        .find(|t| t.id == id)
+                        .map(|t| t.url.as_str())
+                        != Some(app.pip_url.as_str())
+                {
+                    app.pip_tab = None;
+                    app.pip_token = 0;
+                    app.pip_url.clear();
+                }
+                if app.pip_pending.as_ref().map(|(_, tab_id, _)| *tab_id) == Some(id) {
+                    // Hanya navigasi ke URL lain yang membatalkan
+                    // permintaan; URL pending yang sama persis
+                    // dibiarkan, hasil IPC tetap divalidasi.
+                    let sama = app
+                        .pip_pending
+                        .as_ref()
+                        .map(|(_, _, pending_url)| {
+                            app.tabs
+                                .iter()
+                                .find(|t| t.id == id)
+                                .map(|t| &t.url)
+                                == Some(pending_url)
+                        })
+                        .unwrap_or(false);
+                    if !sama {
+                        app.pip_pending = None;
                     }
                 }
             }
@@ -3679,7 +3821,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 }
             }
             UserEvent::Ipc(body) => {
-                // Payload IPC sah (shortcut/state/mode baca)
+                // Payload IPC sah (shortcut/state/mode baca/PiP)
                 // semuanya di bawah batas mode baca; yang
                 // lebih besar ditolak sebelum parse apa pun.
                 if body.len() > READER_MAX_PAYLOAD_BYTES {
@@ -3723,6 +3865,66 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                                 app.reader_pending = None;
                                 app.reader_doc = None;
                                 app.reader_unavailable = true;
+                            }
+                        }
+                    } else if v.get("cmd").and_then(|c| c.as_str()) == Some("pip") {
+                        // Hasil picture-in-picture: host hanya
+                        // menerima enum status pendek (parse +
+                        // allowlist + batas payload di logic.rs,
+                        // tanpa URL/judul). Hasil permintaan menu
+                        // divalidasi token + id tab + URL saat
+                        // meminta, basi dibuang; tab tidak harus
+                        // aktif. Laporan pip_keluar dari listener
+                        // leavepictureinpicture (jendela PiP
+                        // ditutup user) dicocokkan ke tab pemilik
+                        // dan token masuknya. Hasil halaman tidak
+                        // dipakai buat keputusan keamanan apa pun.
+                        if let Some((id, token, status)) = parse_pip_payload(&body) {
+                            let pending = app
+                                .pip_pending
+                                .as_ref()
+                                .map(|(t, i, u)| (*t, *i, u.as_str()));
+                            let tab_url = app
+                                .tabs
+                                .iter()
+                                .find(|t| t.id == id)
+                                .map(|t| t.url.as_str());
+                            if pip_result_current(pending, id, token, tab_url) {
+                                let url = app
+                                    .pip_pending
+                                    .as_ref()
+                                    .map(|(_, _, u)| u.clone())
+                                    .unwrap_or_default();
+                                app.pip_pending = None;
+                                match status {
+                                    PipStatus::Masuk => {
+                                        app.pip_tab = Some(id);
+                                        app.pip_token = token;
+                                        app.pip_url = url;
+                                    }
+                                    PipStatus::Keluar => {
+                                        if app.pip_tab == Some(id) {
+                                            app.pip_tab = None;
+                                            app.pip_token = 0;
+                                            app.pip_url.clear();
+                                        }
+                                    }
+                                    gagal => {
+                                        if let Some(label) = pip_label(
+                                            gagal,
+                                            app.store.settings.lang == "en",
+                                        ) {
+                                            native::show_toast(app.hwnd, label);
+                                        }
+                                    }
+                                }
+                            } else if status == PipStatus::Keluar
+                                && app.pip_tab == Some(id)
+                                && app.pip_token == token
+                            {
+                                app.pip_tab = None;
+                                app.pip_token = 0;
+                                app.pip_url.clear();
                             }
                         }
                     } else if v.get("cmd").and_then(|c| c.as_str()) == Some("state") {
@@ -3935,6 +4137,8 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             "tabSearch" => app.open_tab_search(),
             // Menu saja, tanpa shortcut tab baru.
             "reader" => app.open_reader(),
+            // Menu saja, tanpa shortcut tab baru.
+            "pip" => app.toggle_pip(w, h),
             "translate" => {
                 let url = app.tabs.get(app.active).map(|t| t.url.clone()).unwrap_or_default();
                 if let Some(t) = translate_url(&url, &app.store.settings.lang) {
