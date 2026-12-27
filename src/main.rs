@@ -130,6 +130,57 @@ mod app {
         >,
     >;
 
+    /// Satu permintaan izin situs yang menunggu jawaban
+    /// user: args + deferral host dipegang sampai panel
+    /// pertanyaan dijawab/ditutup, tabnya navigasi,
+    /// tidur, atau tertutup (semuanya tolak sekali).
+    struct PendingPermission {
+        tab: u64,
+        origin: String,
+        kind: SitePermissionKind,
+        normal: bool,
+        args: webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2PermissionRequestedEventArgs,
+        deferral: webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Deferral,
+    }
+
+    /// Keadaan izin situs bersama App dan handler
+    /// PermissionRequested tiap webview: cermin
+    /// keputusan tersimpan profil aktif (handler tab
+    /// normal membacanya tanpa menyentuh store; tab
+    /// privat/Sekali Pakai tidak pernah membacanya)
+    /// dan antrean pertanyaan yang menunggu user.
+    /// SavesInProfile host selalu dimatikan, jadi
+    /// WebView2 tidak menyimpan keputusan sendiri di
+    /// profilnya; satu-satunya simpanan settings.json
+    /// profil aktif lewat App.
+    struct PermissionSharedInner {
+        decisions: Vec<(String, SitePermissionKind, bool)>,
+        pending: Vec<PendingPermission>,
+        next_token: u64,
+    }
+    type PermissionShared = std::rc::Rc<std::cell::RefCell<PermissionSharedInner>>;
+
+    /// Batas pertanyaan izin menunggu sekaligus;
+    /// permintaan selebihnya ditolak tanpa dialog
+    /// supaya halaman tidak bisa membanjiri panel.
+    const MAX_PENDING_PERMISSIONS: usize = 8;
+
+    /// Selesaikan satu permintaan izin tertunda:
+    /// tetapkan keadaan lalu selesaikan deferral host.
+    fn complete_permission(pending: PendingPermission, allow: bool) {
+        use webview2_com::Microsoft::Web::WebView2::Win32::{
+            COREWEBVIEW2_PERMISSION_STATE_ALLOW, COREWEBVIEW2_PERMISSION_STATE_DENY,
+        };
+        unsafe {
+            let _ = pending.args.SetState(if allow {
+                COREWEBVIEW2_PERMISSION_STATE_ALLOW
+            } else {
+                COREWEBVIEW2_PERMISSION_STATE_DENY
+            });
+            let _ = pending.deferral.Complete();
+        }
+    }
+
     enum UserEvent {
         Wake,
         Ipc(String),
@@ -158,6 +209,11 @@ mod app {
         /// Error sertifikat dari host: (id tab, URI
         /// permintaan, kode kategori). Memori saja.
         CertError(u64, String, i32),
+        /// Permintaan izin situs menunggu jawaban user:
+        /// token antrean di PermissionShared. Panel
+        /// pertanyaan dibuka penerima; keputusan dan
+        /// deferral-nya tetap di antrean bersama.
+        PermissionAsk(u64),
     }
 
     /// Keadaan daftar cookie panel info keamanan.
@@ -628,6 +684,152 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
         }
     }
 
+    /// Daftarkan handler PermissionRequested satu
+    /// webview. Origin peminta dibaca dari URI event
+    /// host (frame peminta, iframe lintas origin kunci
+    /// origin-nya sendiri dan tidak mewarisi izin
+    /// situs utama). Gerbang logic menentukan: ditolak
+    /// tanpa dialog (HTTP bukan loopback buat izin
+    /// sensitif, origin buram, jenis tidak dikenal),
+    /// bawaan host buat izin ringan, atau ditanyakan
+    /// ke user lewat panel native dengan deferral.
+    /// Keputusan tersimpan hanya dibaca tab normal;
+    /// tab privat/Sekali Pakai selalu ditanya dan
+    /// jawabannya tidak pernah disimpan. Nol renderer/
+    /// proses baru: handler di webview yang sama.
+    fn install_permission_handler(
+        view: &WebView,
+        id: u64,
+        kind: Kind,
+        shared: PermissionShared,
+        proxy: EventLoopProxy<UserEvent>,
+    ) {
+        use webview2_com::Microsoft::Web::WebView2::Win32::{
+            COREWEBVIEW2_PERMISSION_KIND, COREWEBVIEW2_PERMISSION_STATE_ALLOW,
+            COREWEBVIEW2_PERMISSION_STATE_DENY,
+            ICoreWebView2PermissionRequestedEventArgs3,
+        };
+        use webview2_com::PermissionRequestedEventHandler;
+        use windows_core::{Interface, PWSTR};
+        let normal = kind == Kind::Normal;
+        let handler =
+            PermissionRequestedEventHandler::create(Box::new(move |_sender, args| {
+                let Some(args) = args else { return Ok(()) };
+                // Keputusan tidak boleh disimpan host di
+                // profil WebView2-nya sendiri (tab privat
+                // bisa bocor ke profil bersama); kalau
+                // runtime terlalu tua buat mematikan ini,
+                // tolak saja daripada menyimpan diam-diam.
+                let saves_off = args
+                    .cast::<ICoreWebView2PermissionRequestedEventArgs3>()
+                    .map(|a3| unsafe { a3.SetSavesInProfile(false).is_ok() })
+                    .unwrap_or(false);
+                let mut uri = PWSTR::null();
+                let mut code = COREWEBVIEW2_PERMISSION_KIND(0);
+                let (uri, code) = unsafe {
+                    if args.Uri(&mut uri).is_err()
+                        || args.PermissionKind(&mut code).is_err()
+                    {
+                        let _ = args.SetState(COREWEBVIEW2_PERMISSION_STATE_DENY);
+                        return Ok(());
+                    }
+                    (uri.to_string().unwrap_or_default(), code.0)
+                };
+                if !saves_off {
+                    unsafe {
+                        let _ = args.SetState(COREWEBVIEW2_PERMISSION_STATE_DENY);
+                    }
+                    return Ok(());
+                }
+                let perm_kind = SitePermissionKind::from_code(code);
+                let set_state = |allow: bool| unsafe {
+                    let _ = args.SetState(if allow {
+                        COREWEBVIEW2_PERMISSION_STATE_ALLOW
+                    } else {
+                        COREWEBVIEW2_PERMISSION_STATE_DENY
+                    });
+                };
+                match permission_gate(&uri, perm_kind) {
+                    PermissionGate::Deny => set_state(false),
+                    PermissionGate::HostDefault => {
+                        // Izin ringan: keputusan tersimpan
+                        // tab normal dihormati, selain itu
+                        // keadaan bawaan host tidak diubah.
+                        if normal {
+                            if let Some(origin) = site_origin(&uri) {
+                                let stored = shared.borrow().decisions.iter().find_map(
+                                    |(o, k, allowed)| {
+                                        (o == &origin && *k == perm_kind)
+                                            .then_some(*allowed)
+                                    },
+                                );
+                                if let Some(allowed) = stored {
+                                    set_state(allowed);
+                                }
+                            }
+                        }
+                    }
+                    PermissionGate::Ask(origin) => {
+                        if normal {
+                            let stored = shared.borrow().decisions.iter().find_map(
+                                |(o, k, allowed)| {
+                                    (o == &origin && *k == perm_kind).then_some(*allowed)
+                                },
+                            );
+                            if let Some(allowed) = stored {
+                                set_state(allowed);
+                                return Ok(());
+                            }
+                        }
+                        let deferral = unsafe { args.GetDeferral() };
+                        let Ok(deferral) = deferral else {
+                            set_state(false);
+                            return Ok(());
+                        };
+                        let token = {
+                            let mut inner = shared.borrow_mut();
+                            if inner.pending.len() >= MAX_PENDING_PERMISSIONS {
+                                None
+                            } else {
+                                inner.next_token += 1;
+                                let token = inner.next_token;
+                                inner.pending.push(PendingPermission {
+                                    tab: id,
+                                    origin,
+                                    kind: perm_kind,
+                                    normal,
+                                    args: args.clone(),
+                                    deferral: deferral.clone(),
+                                });
+                                Some(token)
+                            }
+                        };
+                        match token {
+                            Some(token) => {
+                                let _ = proxy.send_event(UserEvent::PermissionAsk(token));
+                            }
+                            None => {
+                                // Antrean penuh: tolak sekali
+                                // tanpa dialog, deferral tetap
+                                // diselesaikan jujur.
+                                set_state(false);
+                                unsafe {
+                                    let _ = deferral.Complete();
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            }));
+        let mut token: i64 = 0;
+        unsafe {
+            let _ = view
+                .webview()
+                .add_PermissionRequested(&handler, &mut token);
+        }
+    }
+
     /// Ambil cookie situs aktif dari CookieManager host
     /// (ICoreWebView2_2) buat URI tab aktif. Nilai cookie
     /// tidak pernah dibaca: hanya nama/domain/path/
@@ -1043,6 +1245,13 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
         /// dari host; dibuang saat tab navigasi ke host
         /// lain atau ditutup. Memori saja.
         cert_errors: Vec<(u64, String, i32)>,
+        /// Izin situs bersama handler PermissionRequested:
+        /// cermin keputusan tersimpan profil aktif +
+        /// antrean pertanyaan menunggu user. Peta baris
+        /// panel Izin situs ke (origin, jenis) render
+        /// terakhir buat klik cabut; None = baris info.
+        perm_shared: PermissionShared,
+        perm_list_keys: Vec<Option<(String, SitePermissionKind)>>,
         /// Cache favicon memori profil aktif, tab normal saja.
         favicon_cache: FaviconCache,
         profile: String,
@@ -1227,6 +1436,16 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                     // handler kedua ini membaca path hasil yang
                     // sudah ditentukan wry.
                     install_download_capture(&view, self.download_ops.clone());
+                    // Handler izin sebelum navigasi pertama
+                    // dimulai, supaya permintaan izin muatan
+                    // awal tidak lolos ke perilaku bawaan host.
+                    install_permission_handler(
+                        &view,
+                        id,
+                        kind,
+                        self.perm_shared.clone(),
+                        self.proxy.clone(),
+                    );
                     let _ = view.load_url(url);
                     if adblock {
                         install_adblock(&view);
@@ -2120,6 +2339,9 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 self.pip_pending = None;
             }
             self.cert_errors.retain(|(id, _, _)| *id != tab.id);
+            // Pertanyaan izin tab tertutup ditolak sekali
+            // sebelum webview-nya dibuang.
+            self.deny_permission_asks_for_tab(tab.id);
             if self.site_info_tab == Some(tab.id) {
                 self.clear_site_info();
                 if self.panel == Panel::SiteInfo {
@@ -2225,6 +2447,10 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             if self.pip_tab == Some(self.tabs[index].id) {
                 return;
             }
+            // Pertanyaan izin tab yang ditidurkan ditolak
+            // sekali sebelum webview-nya dibuang.
+            let sleep_id = self.tabs[index].id;
+            self.deny_permission_asks_for_tab(sleep_id);
             let tab = &mut self.tabs[index];
             if tab.view.is_some() {
                 if let Some(view) = &tab.view {
@@ -2272,6 +2498,12 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
         /// Pemulihan teks bilah alamat ke URL tab aktif
         /// dikerjakan native::sync saat transisi panelnya.
         fn set_panel(&mut self, panel: Panel) {
+            // Meninggalkan panel pertanyaan izin tanpa
+            // menjawab berarti tolak sekali semua yang
+            // menunggu (tutup dialog = tolak sekali).
+            if self.panel == Panel::PermissionAsk && panel != Panel::PermissionAsk {
+                self.dismiss_permission_asks();
+            }
             if self.panel == Panel::Tabs && panel != Panel::Tabs {
                 self.clear_tab_search();
             }
@@ -2293,6 +2525,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
         /// tidak pernah membuat WebView2. Hasil balik lewat
         /// IPC divalidasi token + id tab + URL saat meminta.
         fn open_reader(&mut self) {
+            self.dismiss_permission_asks();
             self.clear_reader();
             self.clear_site_info();
             self.clear_tab_search();
@@ -2374,6 +2607,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
         /// native/tab tanpa webview/skema non-http(s)
         /// jujur tidak tersedia dan tidak membuat WebView2.
         fn open_site_info(&mut self) {
+            self.dismiss_permission_asks();
             self.clear_site_info();
             self.clear_tab_search();
             self.clear_suggestions();
@@ -2452,6 +2686,146 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             self.request_site_cookies_now(id, url);
         }
 
+        /// Cermin keputusan tersimpan ke antrean bersama
+        /// sesudah simpan/cabut, supaya handler webview
+        /// membaca nilai terbaru tanpa menyentuh store.
+        fn sync_permission_decisions(&mut self) {
+            self.perm_shared.borrow_mut().decisions =
+                self.store.settings.site_permissions_list();
+        }
+
+        /// Tolak sekali semua pertanyaan izin yang
+        /// menunggu (panel pertanyaan ditutup/diganti,
+        /// dialog ditutup = tolak sekali). Tidak ada
+        /// yang disimpan.
+        fn dismiss_permission_asks(&mut self) {
+            let pending: Vec<PendingPermission> =
+                std::mem::take(&mut self.perm_shared.borrow_mut().pending);
+            for p in pending {
+                complete_permission(p, false);
+            }
+        }
+
+        /// Tolak sekali pertanyaan izin milik satu tab
+        /// (tab navigasi, tidur, atau tertutup: halaman
+        /// peminta sudah pergi). Panel pertanyaan lanjut
+        /// ke antrean berikutnya atau tertutup.
+        fn deny_permission_asks_for_tab(&mut self, tab: u64) {
+            let mut mine: Vec<PendingPermission> = Vec::new();
+            {
+                let mut inner = self.perm_shared.borrow_mut();
+                let mut i = 0;
+                while i < inner.pending.len() {
+                    if inner.pending[i].tab == tab {
+                        mine.push(inner.pending.remove(i));
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            for p in mine {
+                complete_permission(p, false);
+            }
+            if self.panel == Panel::PermissionAsk
+                && self.perm_shared.borrow().pending.is_empty()
+            {
+                self.panel = Panel::None;
+            }
+        }
+
+        /// Buka panel Izin situs dari menu (tanpa
+        /// shortcut tab baru): daftar keputusan
+        /// tersimpan profil aktif saja, dari beranda
+        /// native pun tampil tanpa membuat WebView2.
+        fn open_site_permissions(&mut self) {
+            self.dismiss_permission_asks();
+            self.clear_tab_search();
+            self.clear_suggestions();
+            self.clear_reader();
+            self.clear_site_info();
+            self.panel = Panel::Permissions;
+            native::focus_main(self.hwnd);
+        }
+
+        /// Klik baris panel Izin situs: baris keputusan
+        /// mencabut keputusan itu (berlaku permintaan
+        /// berikutnya; sesi kamera/mikrofon yang sedang
+        /// jalan tidak bisa dihentikan host dari sini,
+        /// berhenti sesudah halaman dimuat ulang).
+        /// Baris info tidak bertindak.
+        fn click_permission_row(&mut self, row: usize) {
+            let Some(Some((origin, kind))) = self.perm_list_keys.get(row).cloned()
+            else {
+                return;
+            };
+            if self.store.settings.revoke_site_permission(&origin, kind) {
+                self.store.save_settings();
+                self.sync_permission_decisions();
+            }
+        }
+
+        /// Klik baris panel pertanyaan izin. Urutan
+        /// baris: 0 info peminta, 1 izinkan sekali,
+        /// 2 selalu izinkan (tab normal saja), terakhir
+        /// tolak (tab normal: selalu ditolak tersimpan;
+        /// tab privat/Sekali Pakai: tolak sekali, tidak
+        /// disimpan). Permintaan dobel tab+origin+jenis
+        /// yang sama ikut dijawab pilihan yang sama.
+        /// Antrean berikutnya langsung ditanyakan;
+        /// habis berarti panel tertutup.
+        fn click_permission_ask_row(&mut self, row: usize) {
+            let Some(head) = self.perm_shared.borrow().pending.first().map(|p| {
+                (p.tab, p.origin.clone(), p.kind, p.normal)
+            }) else {
+                self.panel = Panel::None;
+                return;
+            };
+            let (tab, origin, kind, normal) = head;
+            let deny_row = if normal { 3 } else { 2 };
+            let (allow, always) = match row {
+                1 => (true, false),
+                2 if normal => (true, true),
+                r if r == deny_row => (false, normal),
+                _ => return,
+            };
+            let mut answered: Vec<PendingPermission> = Vec::new();
+            {
+                let mut inner = self.perm_shared.borrow_mut();
+                let mut i = 0;
+                while i < inner.pending.len() {
+                    let p = &inner.pending[i];
+                    if p.tab == tab && p.origin == origin && p.kind == kind {
+                        answered.push(inner.pending.remove(i));
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            if always
+                && self
+                    .store
+                    .settings
+                    .set_site_permission(&origin, kind, allow)
+            {
+                self.store.save_settings();
+                self.sync_permission_decisions();
+            }
+            for p in answered {
+                complete_permission(p, allow);
+            }
+            if self.perm_shared.borrow().pending.is_empty() {
+                self.panel = Panel::None;
+                if self
+                    .tabs
+                    .get(self.active)
+                    .map(|t| t.url == HOME_URL)
+                    .unwrap_or(false)
+                {
+                    native::focus_addr(false);
+                }
+            }
+        }
+
         /// Picture-in-picture video dari menu (tanpa shortcut
         /// tab baru): script tetap di-evaluate ke webview tab
         /// aktif yang sudah ada, nol renderer/proses baru,
@@ -2513,6 +2887,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
         /// saring. Daftar awal semua tab sejenis tab aktif
         /// urutan strip, dihitung panel_rows saat sync.
         fn open_tab_search(&mut self) {
+            self.dismiss_permission_asks();
             self.clear_suggestions();
             self.clear_tab_search();
             self.clear_reader();
@@ -3420,6 +3795,135 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                     }
                     (title, rows)
                 }
+                Panel::Permissions => {
+                    // Keputusan tersimpan profil aktif,
+                    // paling baru dulu. Klik baris
+                    // mencabut; peta baris disimpan buat
+                    // klik render ini.
+                    let title = if en {
+                        "Site permissions (click a row to revoke)"
+                    } else {
+                        "Izin situs (klik baris untuk mencabut)"
+                    }
+                    .into();
+                    let decisions = self.store.settings.site_permissions_list();
+                    let mut rows: Vec<(String, String)> = Vec::new();
+                    self.perm_list_keys = Vec::new();
+                    rows.push((
+                        if en {
+                            format!("Saved decisions for this profile: {}", decisions.len())
+                        } else {
+                            format!("Keputusan tersimpan profil ini: {}", decisions.len())
+                        },
+                        if en {
+                            "Revoking applies to the next request; a camera or microphone session already running stops after the page reloads".into()
+                        } else {
+                            "Cabut berlaku permintaan berikutnya; sesi kamera atau mikrofon yang sedang jalan berhenti sesudah halaman dimuat ulang".into()
+                        },
+                    ));
+                    self.perm_list_keys.push(None);
+                    if decisions.is_empty() {
+                        rows.push((
+                            if en {
+                                "No saved decisions yet".into()
+                            } else {
+                                "Belum ada keputusan tersimpan".into()
+                            },
+                            if en {
+                                "Sites ask first; only \"always\" answers are saved here".into()
+                            } else {
+                                "Situs bertanya dulu; hanya jawaban \"selalu\" yang tersimpan di sini".into()
+                            },
+                        ));
+                        self.perm_list_keys.push(None);
+                    }
+                    for (origin, kind, allowed) in decisions {
+                        rows.push((
+                            format!("{} · {}", kind.label(en), origin),
+                            format!(
+                                "{} · {}",
+                                permission_decision_label(allowed, en),
+                                if en { "click to revoke" } else { "klik untuk cabut" }
+                            ),
+                        ));
+                        self.perm_list_keys.push(Some((origin, kind)));
+                    }
+                    (title, rows)
+                }
+                Panel::PermissionAsk => {
+                    // Pertanyaan izin terdepan antrean:
+                    // origin peminta persis (iframe lintas
+                    // origin tampil origin-nya sendiri),
+                    // lalu pilihan. Tab privat/Sekali
+                    // Pakai tanpa pilihan selalu.
+                    let head = self.perm_shared.borrow().pending.first().map(|p| {
+                        (p.origin.clone(), p.kind, p.normal)
+                    });
+                    let Some((origin, kind, normal)) = head else {
+                        return (
+                            if en { "Site permission".into() } else { "Izin situs".into() },
+                            Vec::new(),
+                        );
+                    };
+                    let waiting = self.perm_shared.borrow().pending.len() - 1;
+                    let title = if en {
+                        "Site permission request"
+                    } else {
+                        "Permintaan izin situs"
+                    }
+                    .into();
+                    let mut sub = kind.label(en);
+                    if !normal {
+                        sub.push_str(if en {
+                            " · private tab: nothing is saved"
+                        } else {
+                            " · tab privat: tidak ada yang disimpan"
+                        });
+                    }
+                    if waiting > 0 {
+                        sub.push_str(&if en {
+                            format!(" · {waiting} more waiting")
+                        } else {
+                            format!(" · {waiting} lagi menunggu")
+                        });
+                    }
+                    let mut rows = vec![
+                        (origin, sub),
+                        (
+                            if en { "Allow once".into() } else { "Izinkan sekali".into() },
+                            if en {
+                                "Only this request; you will be asked again".into()
+                            } else {
+                                "Hanya permintaan ini; nanti ditanya lagi".into()
+                            },
+                        ),
+                    ];
+                    if normal {
+                        rows.push((
+                            if en { "Always allow".into() } else { "Selalu izinkan".into() },
+                            if en {
+                                "Saved for this profile; revoke it in Site permissions".into()
+                            } else {
+                                "Tersimpan buat profil ini; cabut di menu Izin situs".into()
+                            },
+                        ));
+                    }
+                    rows.push((
+                        if en { "Deny".into() } else { "Tolak".into() },
+                        if normal {
+                            if en {
+                                "Always denied for this profile; revoke it in Site permissions".into()
+                            } else {
+                                "Selalu ditolak buat profil ini; cabut di menu Izin situs".into()
+                            }
+                        } else if en {
+                            "Only this request; nothing is saved".into()
+                        } else {
+                            "Hanya permintaan ini; tidak ada yang disimpan".into()
+                        },
+                    ));
+                    (title, rows)
+                }
                 Panel::None => (String::new(), Vec::new()),
             }
         }
@@ -3853,6 +4357,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             }),
         );
 
+        let perm_decisions = store.settings.site_permissions_list();
         let mut app = App {
             store,
             tabs: Vec::new(),
@@ -3894,6 +4399,14 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             site_info_delete_row: None,
             site_info_seq: 0,
             cert_errors: Vec::new(),
+            perm_shared: std::rc::Rc::new(std::cell::RefCell::new(
+                PermissionSharedInner {
+                    decisions: perm_decisions,
+                    pending: Vec::new(),
+                    next_token: 0,
+                },
+            )),
+            perm_list_keys: Vec::new(),
             favicon_cache: FaviconCache::default(),
             profile: profile_name(),
             restoring: true,
@@ -4208,6 +4721,10 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 } else {
                     app.cert_errors.retain(|(tab_id, _, _)| *tab_id != id);
                 }
+                // Tab navigasi: pertanyaan izin halaman
+                // lama ditolak sekali, halaman peminta
+                // sudah pergi.
+                app.deny_permission_asks_for_tab(id);
                 // Tab panel info keamanan navigasi ke URL
                 // lain: data cookie lama dibersihkan dan
                 // panel jujur tidak tersedia sampai dibuka
@@ -4296,6 +4813,21 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                             app.site_info_state = SiteInfoState::Unavailable;
                         }
                     }
+                }
+            }
+            UserEvent::PermissionAsk(_token) => {
+                // Pertanyaan izin dari host: panel native
+                // dibuka di atas halaman (webview yang
+                // sama disembunyikan layout, nol renderer/
+                // proses baru). Antrean kosong berarti
+                // sudah dijawab/ditolak jalur lain.
+                if !app.perm_shared.borrow().pending.is_empty() {
+                    app.clear_suggestions();
+                    app.clear_tab_search();
+                    app.clear_reader();
+                    app.clear_site_info();
+                    app.panel = Panel::PermissionAsk;
+                    native::focus_main(app.hwnd);
                 }
             }
             UserEvent::CertError(id, uri, code) => {
@@ -4620,6 +5152,8 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 // Klik isi mode baca tidak navigasi.
                 Panel::Reader => {}
                 Panel::SiteInfo => app.click_site_info_row(i),
+                Panel::Permissions => app.click_permission_row(i),
+                Panel::PermissionAsk => app.click_permission_ask_row(i),
                 _ => {}
             },
             Action::PanelClose => {
@@ -4761,6 +5295,8 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             "pip" => app.toggle_pip(w, h),
             // Menu saja, tanpa shortcut tab baru.
             "siteInfo" => app.open_site_info(),
+            // Menu saja, tanpa shortcut tab baru.
+            "sitePermissions" => app.open_site_permissions(),
             "translate" => {
                 let url = app.tabs.get(app.active).map(|t| t.url.clone()).unwrap_or_default();
                 if let Some(t) = translate_url(&url, &app.store.settings.lang) {

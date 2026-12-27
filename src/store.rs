@@ -518,6 +518,35 @@ mod tests {
     }
 
     #[test]
+    fn izin_situs_per_profil_tidak_bocor() {
+        use crate::logic::SitePermissionKind as K;
+        let base = std::env::temp_dir().join(format!("hampa-perm-{}", std::process::id()));
+        let dir_a = base.join("a");
+        let dir_b = base.join("b");
+        let mut a = Store { dir: dir_a.clone(), ..Default::default() };
+        assert!(a
+            .settings
+            .set_site_permission("https://a.com", K::Camera, true));
+        a.save_settings();
+        // Profil lain (folder lain) tidak melihat
+        // keputusan profil ini.
+        let b = Store::load(dir_b);
+        assert_eq!(b.settings.site_permission_peek("https://a.com", K::Camera), None);
+        // Profil sama sesudah dibuka lagi tetap ingat,
+        // cabut ikut tersimpan.
+        let mut a2 = Store::load(dir_a.clone());
+        assert_eq!(
+            a2.settings.site_permission_peek("https://a.com", K::Camera),
+            Some(true)
+        );
+        assert!(a2.settings.revoke_site_permission("https://a.com", K::Camera));
+        a2.save_settings();
+        let a3 = Store::load(dir_a);
+        assert_eq!(a3.settings.site_permission_peek("https://a.com", K::Camera), None);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn sesi_lama_tanpa_field_pin_tetap_dimuat() {
         // session.json versi sebelum tab pin: tanpa "pinned"
         let lama: Session = serde_json::from_str(

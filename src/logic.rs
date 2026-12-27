@@ -991,6 +991,17 @@ pub struct Settings {
     /// set_site_zoom saja.
     #[serde(default, deserialize_with = "de_site_zoom")]
     pub site_zoom: Vec<serde_json::Value>,
+    /// Keputusan izin situs profil ini: tripel
+    /// `[origin, jenis, diizinkan]`, urutan keputusan
+    /// tertua di depan. Hanya keputusan "selalu" tab
+    /// normal yang masuk sini; izin sekali dan tab
+    /// privat/Sekali Pakai tidak pernah disimpan. Value
+    /// mentah seperti site_zoom supaya entri rusak bisa
+    /// dilewati satu-satu di sanitized(); baca/tulis
+    /// lewat site_permission_peek / set_site_permission /
+    /// revoke_site_permission saja.
+    #[serde(default, deserialize_with = "de_site_zoom")]
+    pub site_permissions: Vec<serde_json::Value>,
 }
 
 impl Default for Settings {
@@ -1010,6 +1021,7 @@ impl Default for Settings {
             search_engine: "duckduckgo".into(),
             disabled_extensions: Vec::new(),
             site_zoom: Vec::new(),
+            site_permissions: Vec::new(),
         }
     }
 }
@@ -1050,6 +1062,277 @@ fn clean_site_zoom(raw: Vec<serde_json::Value>) -> Vec<serde_json::Value> {
     out
 }
 
+/// Batas keputusan izin situs tersimpan per profil;
+/// keputusan tertua dibuang lebih dulu dan situsnya
+/// ditanya lagi pada permintaan berikutnya.
+pub const SITE_PERMISSION_MAX_ENTRIES: usize = 500;
+
+/// Jenis izin situs yang dilaporkan host WebView2
+/// (COREWEBVIEW2_PERMISSION_KIND). Kode di luar daftar
+/// yang dikenal jadi Unknown dan selalu ditolak tanpa
+/// dialog: izin yang tidak bisa dijelaskan jujur ke
+/// user tidak pernah diizinkan diam-diam.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SitePermissionKind {
+    Camera,
+    Microphone,
+    Geolocation,
+    Notifications,
+    ClipboardRead,
+    FileReadWrite,
+    OtherSensors,
+    Midi,
+    WindowManagement,
+    Autoplay,
+    LocalFonts,
+    MultipleDownloads,
+    Unknown(i32),
+}
+
+impl SitePermissionKind {
+    /// Kode COREWEBVIEW2_PERMISSION_KIND dari host.
+    pub fn from_code(code: i32) -> Self {
+        match code {
+            1 => Self::Microphone,
+            2 => Self::Camera,
+            3 => Self::Geolocation,
+            4 => Self::Notifications,
+            5 => Self::OtherSensors,
+            6 => Self::ClipboardRead,
+            7 => Self::MultipleDownloads,
+            8 => Self::FileReadWrite,
+            9 => Self::Autoplay,
+            10 => Self::LocalFonts,
+            11 => Self::Midi,
+            12 => Self::WindowManagement,
+            other => Self::Unknown(other),
+        }
+    }
+
+    /// Kunci simpan stabil di settings.json; None buat
+    /// Unknown (tidak pernah disimpan).
+    pub fn key(&self) -> Option<&'static str> {
+        Some(match self {
+            Self::Camera => "camera",
+            Self::Microphone => "microphone",
+            Self::Geolocation => "geolocation",
+            Self::Notifications => "notifications",
+            Self::ClipboardRead => "clipboard-read",
+            Self::FileReadWrite => "file-read-write",
+            Self::OtherSensors => "other-sensors",
+            Self::Midi => "midi",
+            Self::WindowManagement => "window-management",
+            Self::Autoplay => "autoplay",
+            Self::LocalFonts => "local-fonts",
+            Self::MultipleDownloads => "multiple-downloads",
+            Self::Unknown(_) => return None,
+        })
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        Some(match key {
+            "camera" => Self::Camera,
+            "microphone" => Self::Microphone,
+            "geolocation" => Self::Geolocation,
+            "notifications" => Self::Notifications,
+            "clipboard-read" => Self::ClipboardRead,
+            "file-read-write" => Self::FileReadWrite,
+            "other-sensors" => Self::OtherSensors,
+            "midi" => Self::Midi,
+            "window-management" => Self::WindowManagement,
+            "autoplay" => Self::Autoplay,
+            "local-fonts" => Self::LocalFonts,
+            "multiple-downloads" => Self::MultipleDownloads,
+            _ => return None,
+        })
+    }
+
+    /// Izin yang menyentuh perangkat/data pribadi:
+    /// hanya boleh ditanyakan di HTTPS atau HTTP
+    /// loopback, di HTTP lain ditolak tanpa dialog.
+    pub fn is_sensitive(&self) -> bool {
+        matches!(
+            self,
+            Self::Camera
+                | Self::Microphone
+                | Self::Geolocation
+                | Self::Notifications
+                | Self::ClipboardRead
+                | Self::FileReadWrite
+                | Self::OtherSensors
+                | Self::Midi
+                | Self::WindowManagement
+        )
+    }
+
+    /// Izin ringan yang tidak ditanyakan lewat panel:
+    /// tanpa keputusan tersimpan, perilaku bawaan host
+    /// yang berlaku (mis. putar otomatis media tidak
+    /// memunculkan pertanyaan tiap halaman). Keputusan
+    /// tersimpan hasil edit tangan tetap dihormati.
+    pub fn is_host_default(&self) -> bool {
+        matches!(
+            self,
+            Self::Autoplay | Self::LocalFonts | Self::MultipleDownloads
+        )
+    }
+
+    pub fn label(&self, en: bool) -> String {
+        match (self, en) {
+            (Self::Camera, false) => "Kamera".into(),
+            (Self::Camera, true) => "Camera".into(),
+            (Self::Microphone, false) => "Mikrofon".into(),
+            (Self::Microphone, true) => "Microphone".into(),
+            (Self::Geolocation, false) => "Lokasi".into(),
+            (Self::Geolocation, true) => "Location".into(),
+            (Self::Notifications, false) => "Notifikasi".into(),
+            (Self::Notifications, true) => "Notifications".into(),
+            (Self::ClipboardRead, false) => "Baca papan klip".into(),
+            (Self::ClipboardRead, true) => "Clipboard read".into(),
+            (Self::FileReadWrite, false) => "Baca/tulis berkas".into(),
+            (Self::FileReadWrite, true) => "File read/write".into(),
+            (Self::OtherSensors, false) => "Sensor lain".into(),
+            (Self::OtherSensors, true) => "Other sensors".into(),
+            (Self::Midi, false) => "Perangkat MIDI".into(),
+            (Self::Midi, true) => "MIDI devices".into(),
+            (Self::WindowManagement, false) => "Kelola jendela".into(),
+            (Self::WindowManagement, true) => "Window management".into(),
+            (Self::Autoplay, false) => "Putar otomatis media".into(),
+            (Self::Autoplay, true) => "Media autoplay".into(),
+            (Self::LocalFonts, false) => "Font lokal".into(),
+            (Self::LocalFonts, true) => "Local fonts".into(),
+            (Self::MultipleDownloads, false) => "Unduhan otomatis ganda".into(),
+            (Self::MultipleDownloads, true) => "Multiple automatic downloads".into(),
+            (Self::Unknown(code), false) => format!("Izin tidak dikenal (kode {code})"),
+            (Self::Unknown(code), true) => format!("Unknown permission (code {code})"),
+        }
+    }
+}
+
+/// Hasil gerbang izin buat satu permintaan: boleh
+/// ditanyakan ke user (dengan origin kanonik peminta),
+/// ditolak tanpa dialog, atau diserahkan ke perilaku
+/// bawaan host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PermissionGate {
+    Ask(String),
+    Deny,
+    HostDefault,
+}
+
+/// Host loopback saja (localhost, subdomain .localhost,
+/// 127.0.0.0/8, ::1). IP privat lain bukan loopback:
+/// HTTP ke sana tetap menolak izin sensitif.
+pub fn is_loopback_host(host: &str) -> bool {
+    let h = host.trim().trim_start_matches('[').trim_end_matches(']');
+    let h = h.to_ascii_lowercase();
+    if h == "localhost" || h.ends_with(".localhost") {
+        return true;
+    }
+    if let Ok(ip) = h.parse::<std::net::Ipv4Addr>() {
+        return ip.is_loopback();
+    }
+    if let Ok(ip) = h.parse::<std::net::Ipv6Addr>() {
+        return ip.is_loopback();
+    }
+    false
+}
+
+fn origin_host(origin: &str) -> &str {
+    let authority = origin.split_once("://").map(|(_, a)| a).unwrap_or("");
+    if let Some(rest) = authority.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    }
+}
+
+/// Gerbang izin dari URI peminta yang dilaporkan host
+/// (origin frame peminta, bukan situs utama: iframe
+/// lintas origin tidak mewarisi izin situs utama).
+/// Origin buram/tidak pasti (data:, blob:, file:,
+/// about:, kosong, rusak) ditolak. HTTPS boleh
+/// ditanya; HTTP hanya loopback; HTTP publik dan IP
+/// privat menolak izin sensitif tanpa dialog.
+pub fn permission_gate(uri: &str, kind: SitePermissionKind) -> PermissionGate {
+    if matches!(kind, SitePermissionKind::Unknown(_)) {
+        return PermissionGate::Deny;
+    }
+    let Some(origin) = site_origin(uri) else {
+        return PermissionGate::Deny;
+    };
+    if kind.is_host_default() {
+        return PermissionGate::HostDefault;
+    }
+    if origin.starts_with("https://") || is_loopback_host(origin_host(&origin)) {
+        PermissionGate::Ask(origin)
+    } else {
+        PermissionGate::Deny
+    }
+}
+
+/// Satu entri site_permissions yang sah: tripel
+/// `[origin, jenis, diizinkan]` dengan origin kanonik,
+/// jenis dikenal, dan keputusan boolean. Entri yang
+/// gerbangnya menolak (mis. kamera HTTP publik hasil
+/// edit tangan) ikut dibuang supaya panel tidak
+/// menampilkan keputusan yang tidak pernah berlaku.
+fn site_permission_entry(
+    e: &serde_json::Value,
+) -> Option<(String, SitePermissionKind, bool)> {
+    let triple = e.as_array()?;
+    if triple.len() != 3 {
+        return None;
+    }
+    let origin = triple[0].as_str()?;
+    if site_origin(origin).as_deref() != Some(origin) {
+        return None;
+    }
+    let kind = SitePermissionKind::from_key(triple[1].as_str()?)?;
+    let allowed = triple[2].as_bool()?;
+    if permission_gate(origin, kind) == PermissionGate::Deny {
+        return None;
+    }
+    Some((origin.to_string(), kind, allowed))
+}
+
+/// Bersihkan daftar site_permissions mentah: entri
+/// rusak dilewati satu-satu, pasangan origin+jenis
+/// dobel yang terakhir menang dan jadi paling baru.
+/// Batas 500, tertua dibuang.
+fn clean_site_permissions(raw: Vec<serde_json::Value>) -> Vec<serde_json::Value> {
+    // Satu lintasan dari belakang: kemunculan terakhir
+    // pasangan origin+jenis yang menang, urutan relatif
+    // keputusan yang bertahan tetap seperti semula.
+    let mut seen: std::collections::HashSet<(String, SitePermissionKind)> =
+        std::collections::HashSet::new();
+    let mut out: Vec<serde_json::Value> = Vec::new();
+    for e in raw.iter().rev() {
+        let Some((origin, kind, allowed)) = site_permission_entry(e) else {
+            continue;
+        };
+        if seen.insert((origin.clone(), kind)) {
+            out.push(serde_json::json!([origin, kind.key(), allowed]));
+        }
+    }
+    out.reverse();
+    if out.len() > SITE_PERMISSION_MAX_ENTRIES {
+        let drop = out.len() - SITE_PERMISSION_MAX_ENTRIES;
+        out.drain(..drop);
+    }
+    out
+}
+
+/// Label keputusan tersimpan dua bahasa.
+pub fn permission_decision_label(allowed: bool, en: bool) -> &'static str {
+    match (allowed, en) {
+        (true, false) => "Selalu diizinkan",
+        (true, true) => "Always allowed",
+        (false, false) => "Selalu ditolak",
+        (false, true) => "Always denied",
+    }
+}
+
 impl Settings {
     pub fn sanitized(mut self) -> Self {
         self.sekali_pakai_minutes = self.sekali_pakai_minutes.clamp(5, 60);
@@ -1082,6 +1365,8 @@ impl Settings {
         self.disabled_extensions.sort();
         self.disabled_extensions.dedup();
         self.site_zoom = clean_site_zoom(std::mem::take(&mut self.site_zoom));
+        self.site_permissions =
+            clean_site_permissions(std::mem::take(&mut self.site_permissions));
         self
     }
 
@@ -1135,6 +1420,80 @@ impl Settings {
             }
         }
         true
+    }
+
+    /// Keputusan izin tersimpan buat origin kanonik +
+    /// jenis ini, tanpa mengubah urutan. None = belum
+    /// ada keputusan, tanyakan ke user.
+    pub fn site_permission_peek(
+        &self,
+        origin: &str,
+        kind: SitePermissionKind,
+    ) -> Option<bool> {
+        self.site_permissions.iter().rev().find_map(|e| {
+            let (o, k, allowed) = site_permission_entry(e)?;
+            (o == origin && k == kind).then_some(allowed)
+        })
+    }
+
+    /// Semua keputusan tersimpan, paling baru dulu,
+    /// buat panel Izin situs profil aktif.
+    pub fn site_permissions_list(&self) -> Vec<(String, SitePermissionKind, bool)> {
+        self.site_permissions
+            .iter()
+            .rev()
+            .filter_map(site_permission_entry)
+            .collect()
+    }
+
+    /// Simpan keputusan "selalu" buat origin kanonik +
+    /// jenis ini. Origin tidak kanonik, jenis tidak
+    /// dikenal, atau gerbang menolak (HTTP bukan
+    /// loopback buat izin sensitif) ditolak: false,
+    /// tidak ada yang berubah. Melewati 500 entri,
+    /// keputusan tertua dibuang.
+    pub fn set_site_permission(
+        &mut self,
+        origin: &str,
+        kind: SitePermissionKind,
+        allowed: bool,
+    ) -> bool {
+        if site_origin(origin).as_deref() != Some(origin)
+            || permission_gate(origin, kind) != PermissionGate::Ask(origin.to_string())
+        {
+            return false;
+        }
+        self.site_permissions =
+            clean_site_permissions(std::mem::take(&mut self.site_permissions));
+        self.site_permissions.retain(|e| {
+            site_permission_entry(e)
+                .map(|(o, k, _)| !(o == origin && k == kind))
+                .unwrap_or(true)
+        });
+        self.site_permissions
+            .push(serde_json::json!([origin, kind.key(), allowed]));
+        if self.site_permissions.len() > SITE_PERMISSION_MAX_ENTRIES {
+            let drop = self.site_permissions.len() - SITE_PERMISSION_MAX_ENTRIES;
+            self.site_permissions.drain(..drop);
+        }
+        true
+    }
+
+    /// Cabut keputusan tersimpan origin + jenis ini;
+    /// permintaan berikutnya ditanyakan lagi. True
+    /// bila memang ada entri yang terhapus.
+    pub fn revoke_site_permission(
+        &mut self,
+        origin: &str,
+        kind: SitePermissionKind,
+    ) -> bool {
+        let before = self.site_permissions.len();
+        self.site_permissions.retain(|e| {
+            site_permission_entry(e)
+                .map(|(o, k, _)| !(o == origin && k == kind))
+                .unwrap_or(true)
+        });
+        self.site_permissions.len() != before
     }
 
     pub fn accent(&self) -> &'static str {
@@ -5150,5 +5509,185 @@ mod tests {
             "https://example.com/"
         ));
         assert!(!site_cookies_current(None, 7, 3, 3, "https://example.com/"));
+    }
+
+    #[test]
+    fn izin_situs_gerbang_dan_jenis() {
+        use SitePermissionKind as K;
+        // Kode host dikenal semua, di luar daftar Unknown.
+        assert_eq!(K::from_code(2), K::Camera);
+        assert_eq!(K::from_code(1), K::Microphone);
+        assert_eq!(K::from_code(3), K::Geolocation);
+        assert_eq!(K::from_code(4), K::Notifications);
+        assert_eq!(K::from_code(0), K::Unknown(0));
+        assert_eq!(K::from_code(99), K::Unknown(99));
+        assert_eq!(K::Camera.key(), Some("camera"));
+        assert_eq!(K::Unknown(99).key(), None);
+        assert_eq!(K::from_key("notifications"), Some(K::Notifications));
+        assert_eq!(K::from_key("ngawur"), None);
+        assert_eq!(K::Camera.label(false), "Kamera");
+        assert_eq!(K::Geolocation.label(true), "Location");
+        // HTTPS boleh ditanya, origin kanonik peminta
+        // (iframe lintas origin kunci origin-nya sendiri).
+        assert_eq!(
+            permission_gate("https://Example.com:443/jalan?x=1", K::Camera),
+            PermissionGate::Ask("https://example.com".into())
+        );
+        assert_eq!(
+            permission_gate("https://embed.lain.example/frame", K::Microphone),
+            PermissionGate::Ask("https://embed.lain.example".into())
+        );
+        // HTTP loopback boleh ditanya.
+        for uri in [
+            "http://localhost:8080/",
+            "http://app.localhost/",
+            "http://127.0.0.1:3000/",
+            "http://127.5.0.9/",
+            "http://[::1]:3000/",
+        ] {
+            assert!(
+                matches!(permission_gate(uri, K::Notifications), PermissionGate::Ask(_)),
+                "{uri}"
+            );
+        }
+        // HTTP publik dan IP privat: sensitif ditolak
+        // tanpa dialog, termasuk subdomain localhost
+        // palsu dan 0.0.0.0.
+        for uri in [
+            "http://example.com/",
+            "http://192.168.1.1/",
+            "http://10.0.0.5/",
+            "http://172.16.0.9/",
+            "http://[fe80::1]/",
+            "http://[fd00::1]/",
+            "http://localhost.evil.example/",
+            "http://0.0.0.0:8080/",
+        ] {
+            for kind in [K::Camera, K::Microphone, K::Geolocation, K::Notifications] {
+                assert_eq!(permission_gate(uri, kind), PermissionGate::Deny, "{uri}");
+            }
+        }
+        // Origin buram/tidak pasti ditolak.
+        for uri in [
+            "data:text/html,halo",
+            "blob:https://example.com/abc",
+            "file:///C:/x.html",
+            "about:blank",
+            "",
+            "bukan url",
+            "https://",
+        ] {
+            assert_eq!(permission_gate(uri, K::Camera), PermissionGate::Deny, "{uri}");
+        }
+        // Jenis ringan serahkan ke bawaan host; jenis
+        // tidak dikenal selalu ditolak.
+        assert_eq!(
+            permission_gate("https://example.com/", K::Autoplay),
+            PermissionGate::HostDefault
+        );
+        assert_eq!(
+            permission_gate("http://example.com/", K::LocalFonts),
+            PermissionGate::HostDefault
+        );
+        assert_eq!(
+            permission_gate("https://example.com/", K::Unknown(99)),
+            PermissionGate::Deny
+        );
+        assert!(is_loopback_host("localhost"));
+        assert!(!is_loopback_host("192.168.1.1"));
+        assert_eq!(permission_decision_label(true, false), "Selalu diizinkan");
+        assert_eq!(permission_decision_label(false, true), "Always denied");
+    }
+
+    #[test]
+    fn izin_situs_simpan_cabut_dan_batas() {
+        use SitePermissionKind as K;
+        let mut s = Settings::default();
+        assert_eq!(s.site_permission_peek("https://a.com", K::Camera), None);
+        assert!(s.set_site_permission("https://a.com", K::Camera, true));
+        assert!(s.set_site_permission("https://a.com", K::Microphone, false));
+        assert!(s.set_site_permission("http://localhost:8080", K::Geolocation, true));
+        assert_eq!(s.site_permission_peek("https://a.com", K::Camera), Some(true));
+        assert_eq!(s.site_permission_peek("https://a.com", K::Microphone), Some(false));
+        // Origin/skema/port beda entri beda.
+        assert_eq!(s.site_permission_peek("https://www.a.com", K::Camera), None);
+        assert_eq!(s.site_permission_peek("http://a.com", K::Camera), None);
+        // Keputusan baru menimpa yang lama, jadi paling baru.
+        assert!(s.set_site_permission("https://a.com", K::Camera, false));
+        assert_eq!(s.site_permission_peek("https://a.com", K::Camera), Some(false));
+        assert_eq!(s.site_permissions_list().len(), 3);
+        assert_eq!(
+            s.site_permissions_list()[0],
+            ("https://a.com".into(), K::Camera, false)
+        );
+        // Yang gerbangnya menolak tidak pernah tersimpan.
+        let sebelum = s.site_permissions.clone();
+        assert!(!s.set_site_permission("http://a.com", K::Camera, true));
+        assert!(!s.set_site_permission("http://192.168.1.1", K::Notifications, true));
+        assert!(!s.set_site_permission("https://a.com/", K::Camera, true));
+        assert!(!s.set_site_permission("https://a.com", K::Unknown(99), true));
+        assert!(!s.set_site_permission("data:text/html,x", K::Camera, true));
+        assert_eq!(s.site_permissions, sebelum);
+        // Cabut: permintaan berikutnya tanya lagi.
+        assert!(s.revoke_site_permission("https://a.com", K::Camera));
+        assert_eq!(s.site_permission_peek("https://a.com", K::Camera), None);
+        assert!(!s.revoke_site_permission("https://a.com", K::Camera));
+        // Batas 500: tertua dibuang, yang baru tetap.
+        let mut s = Settings::default();
+        for i in 0..505 {
+            assert!(s.set_site_permission(
+                &format!("https://s{i}.example.com"),
+                K::Notifications,
+                true
+            ));
+        }
+        assert_eq!(s.site_permissions.len(), SITE_PERMISSION_MAX_ENTRIES);
+        assert_eq!(s.site_permission_peek("https://s0.example.com", K::Notifications), None);
+        assert_eq!(
+            s.site_permission_peek("https://s504.example.com", K::Notifications),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn izin_situs_parse_toleran() {
+        use SitePermissionKind as K;
+        let json = r#"{"lang":"en","site_permissions":[
+            ["https://a.com","camera",true],
+            ["https://a.com","camera",false],
+            ["http://a.com","camera",true],
+            ["https://b.com","jenis-ngawur",true],
+            ["https://c.com","microphone","ya"],
+            ["https://d.com","geolocation"],
+            "rusak",
+            42,
+            ["http://localhost:3000","notifications",true],
+            ["https://e.com","autoplay",false]
+        ]}"#;
+        let s = parse_settings(json);
+        assert_eq!(s.lang, "en");
+        // Dobel: terakhir menang. HTTP publik, jenis
+        // ngawur, bukan boolean, dan entri rusak dibuang
+        // satu-satu; sisanya utuh.
+        assert_eq!(s.site_permission_peek("https://a.com", K::Camera), Some(false));
+        assert_eq!(s.site_permission_peek("http://a.com", K::Camera), None);
+        assert_eq!(
+            s.site_permission_peek("http://localhost:3000", K::Notifications),
+            Some(true)
+        );
+        assert_eq!(s.site_permission_peek("https://e.com", K::Autoplay), Some(false));
+        assert_eq!(s.site_permissions.len(), 3);
+        // Bentuk bukan daftar: kosong, settings lain utuh.
+        let s2 = parse_settings(r#"{"lang":"en","site_permissions":{"https://a.com":true}}"#);
+        assert_eq!(s2.lang, "en");
+        assert!(s2.site_permissions.is_empty());
+        // Settings lama tanpa field ini tetap terbaca.
+        let lama = parse_settings(r#"{"lang":"id"}"#);
+        assert!(lama.site_permissions.is_empty());
+        // Bolak-balik JSON utuh.
+        let mut s3 = Settings::default();
+        assert!(s3.set_site_permission("https://a.com", K::Camera, true));
+        let balik = parse_settings(&serde_json::to_string(&s3).unwrap());
+        assert_eq!(balik.site_permission_peek("https://a.com", K::Camera), Some(true));
     }
 }
