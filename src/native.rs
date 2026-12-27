@@ -136,6 +136,13 @@ pub struct Snap {
     /// jadi tab privat/sekali pakai/beranda tidak pernah
     /// masuk daftar persisten tanpa user sadar.
     pub reading_add: String,
+    /// Keadaan menu "Simpan halaman sebagai PDF" tab
+    /// aktif: "ok", "home", "sleeping", "busy", atau
+    /// "invalid" (logic::pdf_save_state). Selain ok item
+    /// menu nonaktif berlabel alasannya; beranda tidak
+    /// membuat WebView2 baru dan tab tidur tidak
+    /// dibangunkan diam-diam.
+    pub pdf_save: String,
 }
 
 impl Default for Snap {
@@ -158,6 +165,7 @@ impl Default for Snap {
             scale: 1.0,
             suggestions: Vec::new(),
             reading_add: "invalid".to_string(),
+            pdf_save: "invalid".to_string(),
         }
     }
 }
@@ -1019,7 +1027,26 @@ fn reading_add_label(lang_en: bool, state: &str) -> String {
     }
 }
 
-unsafe fn show_menu(hwnd: HWND, x: i32, y: i32, lang_en: bool, close_others: usize, close_right: usize, group_items: Vec<(String, String)>, reading_add: &str) {
+/// Label menu simpan PDF: polos bila tab aktif boleh
+/// disimpan, beralasan jujur (dan nonaktif) bila beranda,
+/// tab tidur, job PDF lain jalan, atau halaman tidak sah.
+/// Tanpa shortcut keyboard, menu saja.
+fn pdf_save_label(lang_en: bool, state: &str) -> String {
+    match (lang_en, state) {
+        (true, "home") => "Save page as PDF (home page cannot be saved)".into(),
+        (false, "home") => "Simpan halaman sebagai PDF (beranda tidak bisa disimpan)".into(),
+        (true, "sleeping") => "Save page as PDF (sleeping tab is not woken)".into(),
+        (false, "sleeping") => "Simpan halaman sebagai PDF (tab tidur tidak dibangunkan)".into(),
+        (true, "busy") => "Save page as PDF (another PDF is still being saved)".into(),
+        (false, "busy") => "Simpan halaman sebagai PDF (PDF lain masih disimpan)".into(),
+        (true, "ok") => "Save page as PDF".into(),
+        (false, "ok") => "Simpan halaman sebagai PDF".into(),
+        (true, _) => "Save page as PDF (this page cannot be saved)".into(),
+        (false, _) => "Simpan halaman sebagai PDF (halaman ini tidak bisa disimpan)".into(),
+    }
+}
+
+unsafe fn show_menu(hwnd: HWND, x: i32, y: i32, lang_en: bool, close_others: usize, close_right: usize, group_items: Vec<(String, String)>, reading_add: &str, pdf_save: &str) {
     let menu = CreatePopupMenu();
     // Label tutup massal menyebut jumlah persis yang akan
     // tertutup (Baldur); nol target itemnya tidak ditampilkan.
@@ -1065,6 +1092,7 @@ unsafe fn show_menu(hwnd: HWND, x: i32, y: i32, lang_en: bool, close_others: usi
             ("Move tab left\tCtrl+Shift+PageUp".into(), "moveLeft".into(), 21, true),
             ("Move tab right\tCtrl+Shift+PageDown".into(), "moveRight".into(), 22, true),
             ("Print\tCtrl+P".into(), "print".into(), 10, true),
+            (pdf_save_label(lang_en, pdf_save), "savePdf".into(), 206, pdf_save == "ok"),
             ("Sleep other tabs".into(), "sleepOthers".into(), 11, true),
             ("Translate page".into(), "translate".into(), 13, true),
             ("Extensions".into(), "extensions".into(), 15, true),
@@ -1102,6 +1130,7 @@ unsafe fn show_menu(hwnd: HWND, x: i32, y: i32, lang_en: bool, close_others: usi
             ("Geser tab ke kiri\tCtrl+Shift+PageUp".into(), "moveLeft".into(), 21, true),
             ("Geser tab ke kanan\tCtrl+Shift+PageDown".into(), "moveRight".into(), 22, true),
             ("Cetak\tCtrl+P".into(), "print".into(), 10, true),
+            (pdf_save_label(lang_en, pdf_save), "savePdf".into(), 206, pdf_save == "ok"),
             ("Tidurkan tab lain".into(), "sleepOthers".into(), 11, true),
             ("Terjemahkan halaman".into(), "translate".into(), 13, true),
             ("Ekstensi".into(), "extensions".into(), 15, true),
@@ -1113,7 +1142,8 @@ unsafe fn show_menu(hwnd: HWND, x: i32, y: i32, lang_en: bool, close_others: usi
     // (1-29 item tetap lama, 30 cari tab terbuka, 200 mode
     // baca, 201 picture-in-picture, 202 info keamanan
     // situs, 203 izin situs, 204 tambah daftar bacaan,
-    // dan 205 daftar bacaan jauh di atas jangkauan grup
+    // 205 daftar bacaan, dan 206 simpan PDF jauh di atas
+    // jangkauan grup
     // dinamis).
     for (i, (label, action)) in group_items.into_iter().enumerate() {
         items.push((label, action, 31 + i as u32, true));
@@ -1291,7 +1321,7 @@ unsafe fn on_click(hwnd: HWND, x: i32, y: i32) {
                                     ));
                                 }
                             }
-                            show_menu(hwnd, r.left, r.bottom, snap.lang_en, count(false), count(true), group_items, &snap.reading_add)
+                            show_menu(hwnd, r.left, r.bottom, snap.lang_en, count(false), count(true), group_items, &snap.reading_add, &snap.pdf_save)
                         }
                     }
                     _ => {}

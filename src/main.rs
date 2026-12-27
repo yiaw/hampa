@@ -181,6 +181,24 @@ mod app {
         }
     }
 
+    /// Satu job simpan PDF yang sedang jalan (maks satu
+    /// pada satu waktu): dicetak ke berkas sementara di
+    /// folder tujuan lalu dipindah atomik ke target
+    /// sesudah handler host selesai dan ukurannya di atas
+    /// nol. Gagal/timeout/tab ditutup/navigasi membuang
+    /// berkas sementara; berkas lama di target tidak
+    /// pernah dirusak percobaan yang gagal. Memori saja,
+    /// tidak masuk riwayat/sesi/log, termasuk tab privat
+    /// dan Sekali Pakai.
+    struct PdfJob {
+        token: u64,
+        tab_id: u64,
+        url: String,
+        target: PathBuf,
+        temp: PathBuf,
+        started: Instant,
+    }
+
     enum UserEvent {
         Wake,
         Ipc(String),
@@ -214,6 +232,11 @@ mod app {
         /// pertanyaan dibuka penerima; keputusan dan
         /// deferral-nya tetap di antrean bersama.
         PermissionAsk(u64),
+        /// Hasil PrintToPdf host: (token job, sukses,
+        /// path berkas sementara). Token basi (job sudah
+        /// dibatalkan timeout/tab ditutup/navigasi) hanya
+        /// membersihkan berkas sementaranya, tanpa label.
+        PdfDone(u64, bool, String),
     }
 
     /// Keadaan daftar cookie panel info keamanan.
@@ -408,6 +431,63 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             unsafe {
                 let _ = wv8.SetIsMuted(muted);
             }
+        }
+    }
+
+    /// Cetak satu webview yang sudah hidup ke berkas PDF
+    /// lewat ICoreWebView2_7::PrintToPdf host: nol
+    /// renderer/proses baru, tanpa unduh ulang. Header/
+    /// footer dan background graphics dimatikan lewat
+    /// print settings environment bila API-nya ada; bila
+    /// settings tidak bisa dibuat, host memakai bawaannya.
+    /// True hanya bila permintaan diterima host; hasil
+    /// akhir datang lewat callback (sukses host).
+    fn print_view_to_pdf(
+        view: &WebView,
+        path: &std::path::Path,
+        done: impl FnOnce(bool) + 'static,
+    ) -> bool {
+        use std::os::windows::ffi::OsStrExt;
+        use webview2_com::Microsoft::Web::WebView2::Win32::{
+            ICoreWebView2Environment6, ICoreWebView2PrintSettings, ICoreWebView2_2,
+            ICoreWebView2_7,
+        };
+        use webview2_com::PrintToPdfCompletedHandler;
+        use windows_core::{Interface, PCWSTR};
+        let wv = view.webview();
+        let Ok(wv7) = wv.cast::<ICoreWebView2_7>() else {
+            return false;
+        };
+        let settings = unsafe {
+            wv.cast::<ICoreWebView2_2>()
+                .and_then(|w| w.Environment())
+                .and_then(|env| env.cast::<ICoreWebView2Environment6>())
+                .and_then(|env| env.CreatePrintSettings())
+        }
+        .ok();
+        if let Some(settings) = &settings {
+            unsafe {
+                let _ = settings.SetShouldPrintHeaderAndFooter(false);
+                let _ = settings.SetShouldPrintBackgrounds(false);
+            }
+        }
+        let path_w: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        let handler = PrintToPdfCompletedHandler::create(Box::new(move |code, ok| {
+            done(code.is_ok() && ok);
+            Ok(())
+        }));
+        unsafe {
+            match &settings {
+                Some(settings) => {
+                    wv7.PrintToPdf(PCWSTR(path_w.as_ptr()), settings, &handler)
+                }
+                None => wv7.PrintToPdf(
+                    PCWSTR(path_w.as_ptr()),
+                    None::<&ICoreWebView2PrintSettings>,
+                    &handler,
+                ),
+            }
+            .is_ok()
         }
     }
 
@@ -1252,6 +1332,10 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
         /// terakhir buat klik cabut; None = baris info.
         perm_shared: PermissionShared,
         perm_list_keys: Vec<Option<(String, SitePermissionKind)>>,
+        /// Job simpan PDF yang sedang jalan (maks satu)
+        /// dan urutan tokennya.
+        pdf_job: Option<PdfJob>,
+        pdf_seq: u64,
         /// Cache favicon memori profil aktif, tab normal saja.
         favicon_cache: FaviconCache,
         profile: String,
@@ -2447,6 +2531,19 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             if self.pip_tab == Some(self.tabs[index].id) {
                 return;
             }
+            // Tab pemilik job simpan PDF juga tidak
+            // ditidurkan selagi job jalan (maks batas
+            // waktu job), biar cetaknya tidak mati di
+            // tengah jalan; sesudah job selesai aturan
+            // tidur biasa berlaku lagi.
+            if self
+                .pdf_job
+                .as_ref()
+                .map(|job| job.tab_id == self.tabs[index].id)
+                .unwrap_or(false)
+            {
+                return;
+            }
             // Pertanyaan izin tab yang ditidurkan ditolak
             // sekali sebelum webview-nya dibuang.
             let sleep_id = self.tabs[index].id;
@@ -3010,6 +3107,345 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 self.pip_pending = None;
                 toast_tidak_tersedia(self);
             }
+        }
+
+        /// Keadaan menu simpan PDF buat tab aktif (logic
+        /// murni): beranda native dan tab tidur nonaktif
+        /// berlabel, job lain jalan menahan klik kedua.
+        fn pdf_save_state_active(&self) -> &'static str {
+            match self.tabs.get(self.active) {
+                Some(tab) => {
+                    pdf_save_state(&tab.url, tab.view.is_some(), self.pdf_job.is_some())
+                }
+                None => "invalid",
+            }
+        }
+
+        /// Konfirmasi native OK/Batal (MessageBox sistem;
+        /// teks tombol mengikuti bahasa Windows). True
+        /// hanya bila user memilih OK/Lanjut.
+        fn confirm_native(&self, text: &str, title: &str) -> bool {
+            use std::os::windows::ffi::OsStrExt;
+            use windows_sys::Win32::UI::WindowsAndMessaging::{
+                MessageBoxW, IDOK, MB_ICONWARNING, MB_OKCANCEL,
+            };
+            let text_w: Vec<u16> = std::ffi::OsStr::new(text)
+                .encode_wide()
+                .chain([0])
+                .collect();
+            let title_w: Vec<u16> = std::ffi::OsStr::new(title)
+                .encode_wide()
+                .chain([0])
+                .collect();
+            unsafe {
+                MessageBoxW(
+                    self.hwnd as _,
+                    text_w.as_ptr(),
+                    title_w.as_ptr(),
+                    MB_OKCANCEL | MB_ICONWARNING,
+                ) == IDOK
+            }
+        }
+
+        /// Simpan halaman tab aktif sebagai PDF dari menu
+        /// (tanpa shortcut): PrintToPdf host pada webview
+        /// yang sudah hidup, nol renderer/proses baru,
+        /// tanpa unduh ulang, header/footer dan background
+        /// graphics dimatikan. Dialog simpan native pola
+        /// ekspor bookmark, folder awal Downloads, nama
+        /// awal dari judul disanitasi (tanpa URL/query/
+        /// userinfo), ekstensi .pdf dipaksa dan timpa
+        /// selalu diperingatkan. Tab privat/Sekali Pakai
+        /// diperingatkan dulu berkasnya menetap di luar
+        /// mode privat. Batal di titik mana pun tidak
+        /// membuat berkas. Hasil dicetak ke berkas
+        /// sementara lalu dipindah atomik; label tersimpan
+        /// hanya sesudah berkas final ada dan ukurannya
+        /// di atas nol. Satu job pada satu waktu.
+        fn save_pdf_active(&mut self) {
+            use std::os::windows::ffi::OsStrExt;
+            let en = self.store.settings.lang == "en";
+            match self.pdf_save_state_active() {
+                "ok" => {}
+                "busy" => {
+                    native::show_toast(self.hwnd, &pdf_status_label(en, "busy", ""));
+                    return;
+                }
+                _ => {
+                    native::show_toast(
+                        self.hwnd,
+                        &pdf_status_label(en, "unavailable", ""),
+                    );
+                    return;
+                }
+            }
+            let Some(tab) = self.tabs.get(self.active) else {
+                return;
+            };
+            let (tab_id, kind, title, url) =
+                (tab.id, tab.kind, tab.title.clone(), tab.url.clone());
+            if kind != Kind::Normal {
+                let text = if en {
+                    "Private mode: the PDF file will stay on this device after the session ends."
+                } else {
+                    "Mode privat: berkas PDF akan tetap tersimpan di perangkat setelah sesi berakhir."
+                };
+                if !self.confirm_native(text, "Hampa") {
+                    native::show_toast(
+                        self.hwnd,
+                        &pdf_status_label(en, "cancelled", ""),
+                    );
+                    return;
+                }
+            }
+            // Dialog simpan native, pola ekspor bookmark.
+            let chosen = {
+                use windows_sys::Win32::UI::Controls::Dialogs::{
+                    GetSaveFileNameW, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT,
+                    OFN_PATHMUSTEXIST, OPENFILENAMEW,
+                };
+                let mut file = [0u16; 1024];
+                for (i, c) in pdf_file_name(&title, &url).encode_utf16().enumerate() {
+                    if i < file.len() - 1 {
+                        file[i] = c;
+                    }
+                }
+                let filter: Vec<u16> = "PDF\0*.pdf\0\0".encode_utf16().collect();
+                let def_ext: Vec<u16> = "pdf\0".encode_utf16().collect();
+                let title_w: Vec<u16> = std::ffi::OsStr::new(if en {
+                    "Save page as PDF"
+                } else {
+                    "Simpan halaman sebagai PDF"
+                })
+                .encode_wide()
+                .chain([0])
+                .collect();
+                let dl = downloads_dir();
+                let initial_dir: Vec<u16> = if dl.is_dir() {
+                    dl.as_os_str().encode_wide().chain([0]).collect()
+                } else {
+                    Vec::new()
+                };
+                unsafe {
+                    let mut ofn: OPENFILENAMEW = std::mem::zeroed();
+                    ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+                    ofn.hwndOwner = self.hwnd as _;
+                    ofn.lpstrFilter = filter.as_ptr();
+                    ofn.lpstrFile = file.as_mut_ptr();
+                    ofn.nMaxFile = file.len() as u32;
+                    ofn.lpstrTitle = title_w.as_ptr();
+                    ofn.lpstrDefExt = def_ext.as_ptr();
+                    if !initial_dir.is_empty() {
+                        ofn.lpstrInitialDir = initial_dir.as_ptr();
+                    }
+                    ofn.Flags =
+                        OFN_PATHMUSTEXIST | OFN_OVERWRITEPROMPT | OFN_NOCHANGEDIR;
+                    if GetSaveFileNameW(&mut ofn) == 0 {
+                        None
+                    } else {
+                        let end =
+                            file.iter().position(|c| *c == 0).unwrap_or(file.len());
+                        Some(String::from_utf16_lossy(&file[..end]))
+                    }
+                }
+            };
+            let Some(chosen) = chosen else {
+                native::show_toast(self.hwnd, &pdf_status_label(en, "cancelled", ""));
+                return;
+            };
+            // Ekstensi .pdf dipaksa; kalau pemaksaan itu
+            // menunjuk berkas lain yang sudah ada, timpa
+            // diperingatkan dulu (dialog hanya memperingatkan
+            // nama persis yang diketik user).
+            let forced = pdf_force_extension(&chosen);
+            if forced != chosen && std::path::Path::new(&forced).exists() {
+                let name = std::path::Path::new(&forced)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| forced.clone());
+                let text = if en {
+                    format!("{name} already exists. Replace it?")
+                } else {
+                    format!("Berkas {name} sudah ada. Timpa?")
+                };
+                if !self.confirm_native(&text, "Hampa") {
+                    native::show_toast(
+                        self.hwnd,
+                        &pdf_status_label(en, "cancelled", ""),
+                    );
+                    return;
+                }
+            }
+            // Tab bisa saja berubah selagi dialog terbuka
+            // (dialog modal, tapi jujur tetap dicek): job
+            // hanya jalan buat tab yang sama persis.
+            let still = self
+                .tabs
+                .get(self.active)
+                .map(|t| t.id == tab_id && t.url == url && t.view.is_some())
+                .unwrap_or(false);
+            if !still || self.pdf_job.is_some() {
+                native::show_toast(
+                    self.hwnd,
+                    &pdf_status_label(
+                        en,
+                        if self.pdf_job.is_some() { "busy" } else { "tab_gone" },
+                        "",
+                    ),
+                );
+                return;
+            }
+            self.pdf_seq += 1;
+            let token = self.pdf_seq;
+            let target = PathBuf::from(&forced);
+            let temp = target.with_file_name(format!(".hampa-pdf-{token}.tmp"));
+            let _ = std::fs::remove_file(&temp);
+            self.pdf_job = Some(PdfJob {
+                token,
+                tab_id,
+                url: url.clone(),
+                target,
+                temp: temp.clone(),
+                started: Instant::now(),
+            });
+            let proxy = self.proxy.clone();
+            let temp_event = temp.to_string_lossy().into_owned();
+            let started = self
+                .tabs
+                .get(self.active)
+                .and_then(|t| t.view.as_ref())
+                .map(|view| print_view_to_pdf(view, &temp, move |ok| {
+                    let _ = proxy.send_event(UserEvent::PdfDone(token, ok, temp_event));
+                }))
+                .unwrap_or(false);
+            if !started {
+                self.pdf_job = None;
+                let _ = std::fs::remove_file(&temp);
+                native::show_toast(
+                    self.hwnd,
+                    &pdf_status_label(
+                        en,
+                        "failed",
+                        if en {
+                            "The page could not be printed."
+                        } else {
+                            "Halaman tidak bisa dicetak."
+                        },
+                    ),
+                );
+            }
+        }
+
+        /// Hasil PrintToPdf host. Token basi (job sudah
+        /// dibatalkan) hanya membuang berkas sementaranya
+        /// tanpa label. Gagal membuang berkas sementara
+        /// dan berlabel alasan. Sukses dipindah atomik ke
+        /// target, lalu label tersimpan hanya sesudah
+        /// berkas final ada dan ukurannya di atas nol.
+        fn finish_pdf(&mut self, token: u64, ok: bool, temp: &str) {
+            let en = self.store.settings.lang == "en";
+            let current = self
+                .pdf_job
+                .as_ref()
+                .map(|job| job.token == token)
+                .unwrap_or(false);
+            if !current {
+                let _ = std::fs::remove_file(temp);
+                return;
+            }
+            let job = self.pdf_job.take().expect("job pdf");
+            let fail = |app: &App, reason: &str| {
+                let _ = std::fs::remove_file(&job.temp);
+                native::show_toast(app.hwnd, &pdf_status_label(en, "failed", reason));
+            };
+            if !ok {
+                fail(
+                    self,
+                    if en {
+                        "The page could not be printed."
+                    } else {
+                        "Halaman tidak bisa dicetak."
+                    },
+                );
+                return;
+            }
+            let size = std::fs::metadata(&job.temp).map(|m| m.len()).unwrap_or(0);
+            if size == 0 {
+                fail(
+                    self,
+                    if en {
+                        "The resulting file was empty."
+                    } else {
+                        "Berkas hasil kosong."
+                    },
+                );
+                return;
+            }
+            // Pindah atomik dalam folder yang sama; di
+            // Windows rename menggantikan target yang
+            // sudah diperingatkan dialog/konfirmasi.
+            if std::fs::rename(&job.temp, &job.target).is_err() {
+                fail(
+                    self,
+                    if en {
+                        "The file could not be written to that folder."
+                    } else {
+                        "Berkas tidak bisa ditulis ke folder itu."
+                    },
+                );
+                return;
+            }
+            let final_size =
+                std::fs::metadata(&job.target).map(|m| m.len()).unwrap_or(0);
+            if final_size == 0 {
+                let _ = std::fs::remove_file(&job.target);
+                native::show_toast(
+                    self.hwnd,
+                    &pdf_status_label(
+                        en,
+                        "failed",
+                        if en {
+                            "The resulting file was empty."
+                        } else {
+                            "Berkas hasil kosong."
+                        },
+                    ),
+                );
+                return;
+            }
+            let name = job
+                .target
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            native::show_toast(self.hwnd, &pdf_status_label(en, "saved", &name));
+        }
+
+        /// Jaga job PDF tiap tick sync: tab ditutup atau
+        /// navigasi ke URL lain sebelum selesai membatalkan
+        /// job (berkas sementara dibuang, hasil yang datang
+        /// sesudahnya basi), lewat batas waktu juga gagal
+        /// jujur. Pindah tab saja tidak membatalkan.
+        fn check_pdf_job(&mut self) {
+            let Some(job) = &self.pdf_job else {
+                return;
+            };
+            let tab_ok = self
+                .tabs
+                .iter()
+                .any(|t| t.id == job.tab_id && t.url == job.url && t.view.is_some());
+            let timed_out =
+                job.started.elapsed() > Duration::from_secs(PDF_TIMEOUT_SECS);
+            if tab_ok && !timed_out {
+                return;
+            }
+            let job = self.pdf_job.take().expect("job pdf");
+            let _ = std::fs::remove_file(&job.temp);
+            let en = self.store.settings.lang == "en";
+            native::show_toast(
+                self.hwnd,
+                &pdf_status_label(en, if timed_out { "timeout" } else { "tab_gone" }, ""),
+            );
         }
 
         fn close_panel(&mut self) {
@@ -4256,6 +4692,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
         }
 
         fn sync(&mut self) {
+            self.check_pdf_job();
             // Keadaan unduhan dibaca segar dari operation-nya
             // sebelum panel/pill digambar (tick 1 detik).
             self.refresh_downloads();
@@ -4327,6 +4764,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 // tab baru duplikat/tempel/sumber yang tidak
                 // lewat activate ikut tertahan penjaga id ini.
                 reading_add: self.reading_add_state().to_string(),
+                pdf_save: self.pdf_save_state_active().to_string(),
                 suggestions: match active_tab {
                     Some(tab)
                         if tab.kind == Kind::Normal
@@ -4616,6 +5054,8 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 },
             )),
             perm_list_keys: Vec::new(),
+            pdf_job: None,
+            pdf_seq: 0,
             favicon_cache: FaviconCache::default(),
             profile: profile_name(),
             restoring: true,
@@ -5023,6 +5463,9 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                         }
                     }
                 }
+            }
+            UserEvent::PdfDone(token, ok, temp) => {
+                app.finish_pdf(token, ok, &temp);
             }
             UserEvent::PermissionAsk(_token) => {
                 // Pertanyaan izin dari host: panel native
@@ -5511,6 +5954,8 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             "addReadingList" => app.add_reading_active(),
             // Menu saja, tanpa shortcut tab baru.
             "readingList" => app.open_reading_list(),
+            // Menu saja, sengaja tanpa shortcut keyboard.
+            "savePdf" => app.save_pdf_active(),
             "translate" => {
                 let url = app.tabs.get(app.active).map(|t| t.url.clone()).unwrap_or_default();
                 if let Some(t) = translate_url(&url, &app.store.settings.lang) {

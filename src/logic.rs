@@ -3480,6 +3480,249 @@ pub fn site_cookies_current(
     pending == Some((token, id, active_url)) && id == active_id
 }
 
+/// Simpan halaman sebagai PDF dari menu (tanpa shortcut):
+/// dicetak dari webview tab aktif yang sudah hidup lewat
+/// PrintToPdf host, nol renderer/proses baru, tanpa unduh
+/// ulang. Satu job pada satu waktu. Berkas hasil adalah
+/// satu-satunya jejak: tidak masuk riwayat/sesi/log,
+/// termasuk tab privat dan Sekali Pakai yang boleh
+/// menyimpan atas perintah eksplisit user (dengan
+/// peringatan berkasnya menetap di luar mode privat).
+
+/// Batas panjang batang nama berkas PDF (karakter, bukan
+/// byte), cukup buat judul terbaca dan jauh dari batas
+/// path Windows.
+pub const PDF_MAX_STEM_CHARS: usize = 100;
+
+/// Batas waktu satu job PDF; lewat ini job dianggap
+/// gagal, berkas sementara dibersihkan, dan hasil yang
+/// datang sesudahnya basi (token tidak cocok).
+pub const PDF_TIMEOUT_SECS: u64 = 120;
+
+/// Keadaan menu simpan PDF buat tab aktif: "ok" hanya
+/// halaman http/https (atau view-source-nya) yang
+/// webview-nya hidup dan tidak ada job PDF lain jalan.
+/// Beranda native "home" (tidak pernah membuat WebView2
+/// baru), tab tanpa webview "sleeping" (tidak dibangunkan
+/// diam-diam), job lain jalan "busy", skema lain
+/// "invalid". Selain ok item menu nonaktif berlabel
+/// alasannya.
+pub fn pdf_save_state(url: &str, has_view: bool, busy: bool) -> &'static str {
+    if url == HOME_URL {
+        "home"
+    } else if !has_view {
+        "sleeping"
+    } else if busy {
+        "busy"
+    } else if pdf_url_ok(url) {
+        "ok"
+    } else {
+        "invalid"
+    }
+}
+
+/// URL yang boleh dicetak ke PDF: http/https, atau
+/// view-source yang membungkus http/https. Skema lain
+/// (about, data, file, internal) ditolak.
+fn pdf_url_ok(url: &str) -> bool {
+    let inner = strip_prefix_ci(url, "view-source:").unwrap_or(url);
+    let lower = inner.to_ascii_lowercase();
+    let rest = match lower
+        .strip_prefix("https://")
+        .or_else(|| lower.strip_prefix("http://"))
+    {
+        Some(rest) => rest,
+        None => return false,
+    };
+    !rest.split(['/', '?', '#']).next().unwrap_or("").is_empty()
+}
+
+/// Host aman buat nama berkas: tanpa userinfo, port,
+/// path, query, dan fragment, jadi token di URL tidak
+/// pernah bocor ke nama berkas. IPv6 tanpa kurung siku.
+pub fn pdf_host(url: &str) -> Option<String> {
+    let inner = strip_prefix_ci(url, "view-source:").unwrap_or(url);
+    let rest = inner.split("://").nth(1)?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    // Userinfo dibuang: ambil sesudah '@' terakhir.
+    let hostport = authority.rsplit('@').next()?;
+    let host = if let Some(stripped) = hostport.strip_prefix('[') {
+        stripped.split(']').next()?
+    } else {
+        hostport.split(':').next()?
+    };
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty() {
+        None
+    } else {
+        Some(host)
+    }
+}
+
+/// Bersihkan batang nama berkas Windows: karakter
+/// terlarang <>:"/\|?*, karakter kontrol, dan override
+/// arah teks jadi spasi, spasi diratakan, titik/spasi di
+/// tepi dibuang, akhiran .pdf yang sudah ada dibuang
+/// (ekstensi dipaksa sekali di akhir), nama cadangan
+/// Windows (CON, PRN, AUX, NUL, COM1-9, LPT1-9, juga
+/// dengan ekstensi lain) diberi garis bawah di akhir komponen pertamanya (CON jadi CON_), dan
+/// panjang dibatasi PDF_MAX_STEM_CHARS karakter.
+fn pdf_sanitize_stem(raw: &str) -> String {
+    let mut cleaned = String::new();
+    let mut last_space = true;
+    for c in raw.chars() {
+        let bad = c.is_control()
+            || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+            || matches!(
+                c,
+                '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}'
+            );
+        if bad || c.is_whitespace() {
+            if !last_space {
+                cleaned.push(' ');
+                last_space = true;
+            }
+        } else {
+            cleaned.push(c);
+            last_space = false;
+        }
+    }
+    let mut stem = cleaned.trim().trim_matches('.').trim().to_string();
+    while stem.len() > 4
+        && stem
+            .get(stem.len() - 4..)
+            .map_or(false, |tail| tail.eq_ignore_ascii_case(".pdf"))
+    {
+        stem.truncate(stem.len() - 4);
+        stem = stem.trim().trim_matches('.').trim().to_string();
+    }
+    if stem.chars().count() > PDF_MAX_STEM_CHARS {
+        // Jangan potong di tengah karakter gabungan:
+        // tanda gabung/variasi sesudah batas ikut diambil.
+        let mut kept = String::new();
+        for c in stem.chars() {
+            let combining = matches!(
+                c,
+                '\u{0300}'..='\u{036f}'
+                    | '\u{1ab0}'..='\u{1aff}'
+                    | '\u{1dc0}'..='\u{1dff}'
+                    | '\u{20d0}'..='\u{20ff}'
+                    | '\u{fe00}'..='\u{fe0f}'
+                    | '\u{fe20}'..='\u{fe2f}'
+            );
+            if kept.chars().count() >= PDF_MAX_STEM_CHARS && !combining {
+                break;
+            }
+            kept.push(c);
+        }
+        stem = kept.trim().trim_matches('.').trim().to_string();
+    }
+    // Judul cuma emoji/simbol tidak jadi nama: jatuh ke
+    // host, lalu "halaman".
+    if !stem.chars().any(|c| c.is_alphanumeric()) {
+        return String::new();
+    }
+    let first = stem.split('.').next().unwrap_or("").to_ascii_uppercase();
+    if matches!(
+        first.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL"
+            | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9"
+            | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9"
+    ) {
+        // CON -> CON_, CON.txt -> CON_.txt.
+        stem = match stem.find('.') {
+            Some(dot) => format!("{}_{}", &stem[..dot], &stem[dot..]),
+            None => format!("{stem}_"),
+        };
+    }
+    stem
+}
+
+/// Nama berkas awal dialog simpan PDF: judul halaman
+/// disanitasi, judul kosong atau judul berupa URL penuh
+/// (bisa membawa query/token) jatuh ke host aman, host
+/// pun kosong jatuh ke "halaman". URL penuh, query, dan
+/// userinfo tidak pernah masuk nama. Ekstensi .pdf
+/// selalu dipaksa tepat sekali.
+pub fn pdf_file_name(title: &str, url: &str) -> String {
+    let title = title.trim();
+    let mut stem = if title.contains("://") {
+        String::new()
+    } else {
+        pdf_sanitize_stem(title)
+    };
+    if stem.is_empty() {
+        if let Some(host) = pdf_host(url) {
+            stem = pdf_sanitize_stem(&host.replace(':', "-"));
+        }
+    }
+    if stem.is_empty() {
+        stem = "halaman".to_string();
+    }
+    format!("{stem}.pdf")
+}
+
+/// Paksa ekstensi .pdf pada path pilihan dialog: sudah
+/// .pdf (huruf apa pun) tetap, ekstensi lain diganti,
+/// tanpa ekstensi ditambah. Folder dan nama tersembunyi
+/// berawalan titik tidak dirusak.
+pub fn pdf_force_extension(path: &str) -> String {
+    let name_start = path.rfind(['\\', '/']).map(|i| i + 1).unwrap_or(0);
+    let name = &path[name_start..];
+    if name.len() > 4
+        && name
+            .get(name.len() - 4..)
+            .map_or(false, |tail| tail.eq_ignore_ascii_case(".pdf"))
+    {
+        return path.to_string();
+    }
+    match name.rfind('.') {
+        Some(dot) if dot > 0 => format!("{}.pdf", &path[..name_start + dot]),
+        _ => format!("{path}.pdf"),
+    }
+}
+
+/// Label toast jujur hasil simpan PDF dua bahasa.
+/// "saved" hanya sesudah berkas final ada dan ukurannya
+/// di atas nol, detailnya nama berkas. "failed" detailnya
+/// alasan pendek. "cancelled" batal dialog/peringatan,
+/// "tab_gone" tab ditutup atau navigasi sebelum selesai
+/// (berkas sementara dibuang, tidak ada klaim sukses),
+/// "busy" klik kedua selagi job jalan, "unavailable"
+/// beranda/tab tidur/halaman tidak sah.
+pub fn pdf_status_label(en: bool, outcome: &str, detail: &str) -> String {
+    match (en, outcome) {
+        (true, "saved") => format!("PDF saved: {detail}"),
+        (false, "saved") => format!("PDF tersimpan: {detail}"),
+        (true, "cancelled") => "Saving the PDF was cancelled.".into(),
+        (false, "cancelled") => "Penyimpanan PDF dibatalkan.".into(),
+        (true, "tab_gone") => {
+            "Saving the PDF was cancelled because the tab was closed or navigated away.".into()
+        }
+        (false, "tab_gone") => {
+            "Penyimpanan PDF dibatalkan karena tab ditutup atau berpindah halaman.".into()
+        }
+        (true, "timeout") => {
+            "Could not save the PDF. It took too long and was cancelled.".into()
+        }
+        (false, "timeout") => {
+            "Gagal menyimpan PDF. Terlalu lama, penyimpanan dibatalkan.".into()
+        }
+        (true, "busy") => "A PDF is still being saved. Wait for it to finish.".into(),
+        (false, "busy") => "PDF masih disimpan. Tunggu sampai selesai.".into(),
+        (true, "unavailable") => {
+            "This page cannot be saved as a PDF. Open an active tab first.".into()
+        }
+        (false, "unavailable") => {
+            "Halaman ini tidak dapat disimpan sebagai PDF. Buka tab aktif terlebih dahulu.".into()
+        }
+        (true, _) if detail.is_empty() => "Could not save the PDF.".into(),
+        (false, _) if detail.is_empty() => "Gagal menyimpan PDF.".into(),
+        (true, _) => format!("Could not save the PDF. {detail}"),
+        (false, _) => format!("Gagal menyimpan PDF. {detail}"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5720,5 +5963,103 @@ mod tests {
         assert!(s3.set_site_permission("https://a.com", K::Camera, true));
         let balik = parse_settings(&serde_json::to_string(&s3).unwrap());
         assert_eq!(balik.site_permission_peek("https://a.com", K::Camera), Some(true));
+    }
+
+    #[test]
+    fn pdf_keadaan_menu() {
+        assert_eq!(pdf_save_state("https://contoh.id/a", true, false), "ok");
+        assert_eq!(pdf_save_state("http://localhost:8080/", true, false), "ok");
+        assert_eq!(
+            pdf_save_state("view-source:https://contoh.id/", true, false),
+            "ok"
+        );
+        assert_eq!(pdf_save_state(HOME_URL, false, false), "home");
+        assert_eq!(pdf_save_state(HOME_URL, true, true), "home");
+        // Tab tidur tidak dibangunkan diam-diam.
+        assert_eq!(pdf_save_state("https://contoh.id/", false, false), "sleeping");
+        // Satu job pada satu waktu.
+        assert_eq!(pdf_save_state("https://contoh.id/", true, true), "busy");
+        for url in ["about:blank", "data:text/html,halo", "file:///C:/x.txt", ""] {
+            assert_eq!(pdf_save_state(url, true, false), "invalid", "{url}");
+        }
+    }
+
+    #[test]
+    fn pdf_nama_berkas_aman() {
+        let url = "https://user:rahasia@contoh.id:8443/jalur?token=abc123#frag";
+        // Judul biasa, karakter terlarang jadi spasi bukan path.
+        assert_eq!(pdf_file_name("Halo: Dunia/Bumi?", url), "Halo Dunia Bumi.pdf");
+        assert_eq!(pdf_file_name("a\\b|c<d>e\"f*g", url), "a b c d e f g.pdf");
+        // Titik/spasi ujung dibuang, .pdf tidak dobel.
+        assert_eq!(pdf_file_name("Laporan.  ", url), "Laporan.pdf");
+        assert_eq!(pdf_file_name("Laporan.pdf", url), "Laporan.pdf");
+        assert_eq!(pdf_file_name("Laporan.PDF.PDF", url), "Laporan.pdf");
+        // Nama cadangan Windows diberi garis bawah.
+        assert_eq!(pdf_file_name("CON", url), "CON_.pdf");
+        assert_eq!(pdf_file_name("com1.txt", url), "com1_.txt.pdf");
+        assert_eq!(pdf_file_name("Nul", url), "Nul_.pdf");
+        // Judul kosong/emoji/simbol saja jatuh ke host aman:
+        // tanpa userinfo, port, path, query, fragment.
+        for judul in ["", "   ", "😀😀", "★★★", "..."] {
+            assert_eq!(pdf_file_name(judul, url), "contoh.id.pdf", "{judul:?}");
+        }
+        // Judul berupa URL penuh tidak dipakai (token bocor).
+        assert_eq!(
+            pdf_file_name("https://contoh.id/a?token=abc123", url),
+            "contoh.id.pdf"
+        );
+        // Host pun tidak ada: halaman.pdf.
+        assert_eq!(pdf_file_name("", "about:blank"), "halaman.pdf");
+        assert_eq!(pdf_file_name("😀", ""), "halaman.pdf");
+        // IPv6 jadi nama aman.
+        assert_eq!(pdf_file_name("", "http://[::1]:8080/"), "--1.pdf");
+        // Batas ~100 karakter batang, tidak potong karakter
+        // gabungan di batas.
+        let panjang = "a".repeat(150);
+        let nama = pdf_file_name(&panjang, url);
+        assert_eq!(nama.chars().count(), PDF_MAX_STEM_CHARS + 4);
+        let gabungan = format!("{}e\u{0301}xyz", "b".repeat(99));
+        let nama = pdf_file_name(&gabungan, url);
+        assert!(nama.contains("e\u{0301}"), "{nama:?}");
+        assert!(!nama.contains('x'), "{nama:?}");
+    }
+
+    #[test]
+    fn pdf_ekstensi_dipaksa_dan_label() {
+        assert_eq!(pdf_force_extension("C:\\Unduhan\\laporan"), "C:\\Unduhan\\laporan.pdf");
+        assert_eq!(pdf_force_extension("C:\\Unduhan\\laporan.txt"), "C:\\Unduhan\\laporan.pdf");
+        assert_eq!(pdf_force_extension("C:\\Unduhan\\laporan.PDF"), "C:\\Unduhan\\laporan.PDF");
+        assert_eq!(pdf_force_extension("arsip.tar.gz"), "arsip.tar.pdf");
+        assert_eq!(pdf_force_extension(".tersembunyi"), ".tersembunyi.pdf");
+        assert_eq!(pdf_force_extension("laporan."), "laporan.pdf");
+
+        assert_eq!(
+            pdf_status_label(false, "saved", "laporan.pdf"),
+            "PDF tersimpan: laporan.pdf"
+        );
+        assert_eq!(
+            pdf_status_label(false, "failed", "Folder tidak bisa ditulis."),
+            "Gagal menyimpan PDF. Folder tidak bisa ditulis."
+        );
+        assert_eq!(
+            pdf_status_label(false, "cancelled", ""),
+            "Penyimpanan PDF dibatalkan."
+        );
+        assert_eq!(
+            pdf_status_label(false, "busy", ""),
+            "PDF masih disimpan. Tunggu sampai selesai."
+        );
+        assert_eq!(
+            pdf_status_label(false, "tab_gone", ""),
+            "Penyimpanan PDF dibatalkan karena tab ditutup atau berpindah halaman."
+        );
+        assert_eq!(
+            pdf_status_label(false, "unavailable", ""),
+            "Halaman ini tidak dapat disimpan sebagai PDF. Buka tab aktif terlebih dahulu."
+        );
+        assert_eq!(
+            pdf_status_label(true, "saved", "report.pdf"),
+            "PDF saved: report.pdf"
+        );
     }
 }
