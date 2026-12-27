@@ -2826,6 +2826,270 @@ else{send('pip_masuk');}
         .replace("__TOKEN__", &token.to_string())
 }
 
+/// Info keamanan situs (menu, tanpa shortcut): status
+/// koneksi tab aktif dari data host saja. HTTPS tanpa
+/// error sertifikat dari host hanya disebut terenkripsi,
+/// bukan tepercaya; detail sertifikat (penerbit, tanggal)
+/// tidak dibaca host jadi tidak pernah dikarang.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SiteSecurity {
+    /// HTTPS dan host tidak melaporkan error sertifikat
+    /// buat host ini.
+    Encrypted,
+    /// HTTP ke host publik: tidak terenkripsi.
+    InsecureHttp,
+    /// HTTP ke localhost/IP privat: tetap tidak
+    /// terenkripsi, tidak disebut aman.
+    LocalHttp,
+    /// Host menangkap error sertifikat buat host ini;
+    /// kode kategori COREWEBVIEW2_WEB_ERROR_STATUS.
+    InvalidCertificate(i32),
+    /// Beranda native/skema non-http(s): tidak ada
+    /// koneksi situs yang bisa dilaporkan.
+    NotAvailable,
+}
+
+/// Host lokal/privat buat label HTTP: localhost (termasuk
+/// subdomain .localhost), loopback, dan rentang IP privat
+/// RFC1918 + link-local + ULA/loopback IPv6. Hostname
+/// publik yang kebetulan mirip IP tidak lolos parse.
+pub fn is_local_host(host: &str) -> bool {
+    let h = host.trim().trim_start_matches('[').trim_end_matches(']');
+    let h = h.to_ascii_lowercase();
+    if h == "localhost" || h.ends_with(".localhost") {
+        return true;
+    }
+    if let Ok(ip) = h.parse::<std::net::Ipv4Addr>() {
+        return ip.is_loopback()
+            || ip.is_private()
+            || ip.is_link_local()
+            || ip.is_unspecified();
+    }
+    if let Ok(ip) = h.parse::<std::net::Ipv6Addr>() {
+        let seg = ip.segments();
+        return ip.is_loopback()
+            || ip.is_unspecified()
+            || (seg[0] & 0xfe00) == 0xfc00
+            || (seg[0] & 0xffc0) == 0xfe80;
+    }
+    false
+}
+
+/// Klasifikasi keamanan dari URL tab aktif dan kode error
+/// sertifikat terakhir dari host buat host yang sama
+/// (None bila host tidak melaporkan apa-apa). Error
+/// sertifikat hanya berlaku di HTTPS; skema lain jujur
+/// tidak tersedia.
+pub fn classify_site_security(url: &str, cert_error: Option<i32>) -> SiteSecurity {
+    let Some(origin) = site_origin(url) else {
+        return SiteSecurity::NotAvailable;
+    };
+    let (scheme, authority) = origin.split_once("://").unwrap_or(("", ""));
+    let host = if let Some(rest) = authority.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    match scheme {
+        "https" => match cert_error {
+            Some(code) => SiteSecurity::InvalidCertificate(code),
+            None => SiteSecurity::Encrypted,
+        },
+        "http" if is_local_host(host) => SiteSecurity::LocalHttp,
+        "http" => SiteSecurity::InsecureHttp,
+        _ => SiteSecurity::NotAvailable,
+    }
+}
+
+/// Kategori error sertifikat dari kode
+/// COREWEBVIEW2_WEB_ERROR_STATUS host; kode di luar
+/// daftar sertifikat tidak diberi kategori karangan.
+pub fn cert_error_category(code: i32, en: bool) -> Option<&'static str> {
+    Some(match (code, en) {
+        (1, false) => "nama host tidak cocok dengan sertifikat",
+        (1, true) => "host name does not match the certificate",
+        (2, false) => "sertifikat kedaluwarsa",
+        (2, true) => "certificate expired",
+        (3, false) => "sertifikat klien mengandung kesalahan",
+        (3, true) => "client certificate contains errors",
+        (4, false) => "sertifikat dicabut",
+        (4, true) => "certificate revoked",
+        (5, false) => "sertifikat tidak valid",
+        (5, true) => "certificate is invalid",
+        _ => return None,
+    })
+}
+
+/// Label status keamanan dua bahasa. HTTPS disebut
+/// terenkripsi saja, tidak pernah tepercaya/aman penuh;
+/// HTTP lokal tidak disebut aman.
+pub fn site_security_label(security: SiteSecurity, en: bool) -> String {
+    match (security, en) {
+        (SiteSecurity::Encrypted, false) => "Koneksi terenkripsi".into(),
+        (SiteSecurity::Encrypted, true) => "Encrypted connection".into(),
+        (SiteSecurity::InsecureHttp, false) => {
+            "Tidak aman — tidak terenkripsi".into()
+        }
+        (SiteSecurity::InsecureHttp, true) => {
+            "Not secure — not encrypted".into()
+        }
+        (SiteSecurity::LocalHttp, false) => {
+            "HTTP lokal, tidak terenkripsi".into()
+        }
+        (SiteSecurity::LocalHttp, true) => {
+            "Local HTTP, not encrypted".into()
+        }
+        (SiteSecurity::InvalidCertificate(code), false) => {
+            match cert_error_category(code, false) {
+                Some(cat) => {
+                    format!("Tidak aman — sertifikat tidak valid ({cat})")
+                }
+                None => "Tidak aman — sertifikat tidak valid".into(),
+            }
+        }
+        (SiteSecurity::InvalidCertificate(code), true) => {
+            match cert_error_category(code, true) {
+                Some(cat) => {
+                    format!("Not secure — invalid certificate ({cat})")
+                }
+                None => "Not secure — invalid certificate".into(),
+            }
+        }
+        (SiteSecurity::NotAvailable, false) => {
+            "Info keamanan tidak tersedia di halaman ini".into()
+        }
+        (SiteSecurity::NotAvailable, true) => {
+            "Security info is not available on this page".into()
+        }
+    }
+}
+
+/// Satu cookie situs dari CookieManager host, tanpa nilai:
+/// struct ini sengaja tidak punya field nilai supaya nilai
+/// cookie tidak bisa ikut tampil, tersalin, terlog, atau
+/// tertulis ke disk lewat jalur panel ini.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CookieInfo {
+    pub name: String,
+    pub domain: String,
+    pub path: String,
+    /// Detik Unix kedaluwarsa dari host; None buat cookie
+    /// sesi atau nilai host yang tidak masuk akal.
+    pub expires_unix: Option<i64>,
+    pub secure: bool,
+    pub http_only: bool,
+    /// 0=None, 1=Lax, 2=Strict (COREWEBVIEW2_COOKIE_SAME_SITE_KIND).
+    pub same_site: Option<i32>,
+    pub session: bool,
+}
+
+/// Batas baris cookie yang ditampilkan panel; total
+/// jumlahnya tetap disebut apa adanya.
+pub const MAX_SITE_COOKIES_SHOWN: usize = 50;
+/// Batas panjang nama cookie yang ditampilkan.
+pub const MAX_COOKIE_NAME_CHARS: usize = 64;
+
+/// Potong teks tidak tepercaya (URL, nama/domain/path
+/// cookie) ke batas karakter, buang karakter kontrol dan
+/// override arah teks, ratakan tab/newline. Teks polos
+/// saja, tidak pernah dirender sebagai HTML.
+pub fn clean_untrusted_text(text: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    for c in text.chars() {
+        if out.chars().count() >= max_chars {
+            break;
+        }
+        if c.is_control()
+            || matches!(
+                c,
+                '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}'
+            )
+        {
+            out.push(' ');
+        } else {
+            out.push(c);
+        }
+    }
+    out.trim().to_string()
+}
+
+/// Tanggal YYYY-MM-DD dari detik Unix (UTC), hitungan
+/// kalender murni tanpa dependensi tanggal.
+pub fn format_unix_date(unix: i64) -> Option<String> {
+    if !(0..=253_402_300_799).contains(&unix) {
+        return None;
+    }
+    let days = unix.div_euclid(86_400);
+    // Algoritma civil-from-days (Howard Hinnant).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    Some(format!("{y:04}-{m:02}-{d:02}"))
+}
+
+/// Satu baris cookie panel: (nama terpotong, rincian
+/// domain/path/kedaluwarsa/flag). Nilai cookie tidak
+/// pernah masuk sini karena CookieInfo tidak membawanya.
+pub fn cookie_row(info: &CookieInfo, en: bool) -> (String, String) {
+    let name = clean_untrusted_text(&info.name, MAX_COOKIE_NAME_CHARS);
+    let name = if name.is_empty() {
+        if en { "(unnamed cookie)".into() } else { "(cookie tanpa nama)".into() }
+    } else {
+        name
+    };
+    let mut parts: Vec<String> = Vec::new();
+    let domain = clean_untrusted_text(&info.domain, 128);
+    if !domain.is_empty() {
+        parts.push(domain);
+    }
+    let path = clean_untrusted_text(&info.path, 128);
+    if !path.is_empty() {
+        parts.push(path);
+    }
+    if info.session {
+        parts.push(if en { "session".into() } else { "sesi".into() });
+    } else if let Some(date) = info.expires_unix.and_then(format_unix_date) {
+        parts.push(if en {
+            format!("expires {date}")
+        } else {
+            format!("kedaluwarsa {date}")
+        });
+    }
+    if info.secure {
+        parts.push("Secure".into());
+    }
+    if info.http_only {
+        parts.push("HttpOnly".into());
+    }
+    match info.same_site {
+        Some(0) => parts.push("SameSite=None".into()),
+        Some(1) => parts.push("SameSite=Lax".into()),
+        Some(2) => parts.push("SameSite=Strict".into()),
+        _ => {}
+    }
+    (name, parts.join(" · "))
+}
+
+/// Hasil cookie panel masih berlaku hanya bila token, id
+/// tab, dan URL persis sama dengan permintaan dan tab
+/// aktif sekarang; hasil basi dibuang (pola mode baca/PiP).
+pub fn site_cookies_current(
+    pending: Option<(u64, u64, &str)>,
+    token: u64,
+    id: u64,
+    active_id: u64,
+    active_url: &str,
+) -> bool {
+    pending == Some((token, id, active_url)) && id == active_id
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4748,5 +5012,143 @@ mod tests {
         ] {
             assert!(!script.contains(terlarang), "{terlarang}");
         }
+    }
+
+    #[test]
+    fn info_keamanan_klasifikasi_dan_label() {
+        assert_eq!(
+            classify_site_security("https://example.com/x", None),
+            SiteSecurity::Encrypted
+        );
+        assert_eq!(
+            site_security_label(SiteSecurity::Encrypted, false),
+            "Koneksi terenkripsi"
+        );
+        assert_eq!(
+            classify_site_security("http://example.com/", None),
+            SiteSecurity::InsecureHttp
+        );
+        assert_eq!(
+            site_security_label(SiteSecurity::InsecureHttp, false),
+            "Tidak aman — tidak terenkripsi"
+        );
+        for url in [
+            "http://localhost:8080/",
+            "http://app.localhost/",
+            "http://127.0.0.1/",
+            "http://192.168.1.1/admin",
+            "http://10.0.0.5/",
+            "http://172.16.0.9/",
+            "http://[::1]:3000/",
+            "http://[fe80::1]/",
+        ] {
+            assert_eq!(
+                classify_site_security(url, None),
+                SiteSecurity::LocalHttp,
+                "{url}"
+            );
+        }
+        assert_eq!(
+            site_security_label(SiteSecurity::LocalHttp, false),
+            "HTTP lokal, tidak terenkripsi"
+        );
+        // IP publik bukan lokal walau mirip rentang privat.
+        assert_eq!(
+            classify_site_security("http://172.32.0.1/", None),
+            SiteSecurity::InsecureHttp
+        );
+        assert_eq!(
+            classify_site_security("http://8.8.8.8/", None),
+            SiteSecurity::InsecureHttp
+        );
+        // Error sertifikat host menang di HTTPS, kategori
+        // disebut; kode asing tanpa kategori karangan.
+        assert_eq!(
+            classify_site_security("https://example.com/", Some(2)),
+            SiteSecurity::InvalidCertificate(2)
+        );
+        assert_eq!(
+            site_security_label(SiteSecurity::InvalidCertificate(2), false),
+            "Tidak aman — sertifikat tidak valid (sertifikat kedaluwarsa)"
+        );
+        assert_eq!(
+            site_security_label(SiteSecurity::InvalidCertificate(99), false),
+            "Tidak aman — sertifikat tidak valid"
+        );
+        // Beranda native dan skema lain: tidak tersedia,
+        // tidak pernah disebut terenkripsi/aman.
+        for url in [HOME_URL, "about:blank", "file:///C:/x.html", ""] {
+            assert_eq!(
+                classify_site_security(url, None),
+                SiteSecurity::NotAvailable,
+                "{url}"
+            );
+        }
+        // Origin panel tanpa kredensial userinfo.
+        assert_eq!(
+            site_origin("https://user:rahasia@example.com:8443/x?y=1"),
+            Some("https://example.com:8443".into())
+        );
+    }
+
+    #[test]
+    fn info_keamanan_baris_cookie_tanpa_nilai() {
+        let info = CookieInfo {
+            name: "sesi".into(),
+            domain: ".example.com".into(),
+            path: "/".into(),
+            expires_unix: Some(1_893_456_000), // 2030-01-01 UTC
+            secure: true,
+            http_only: true,
+            same_site: Some(1),
+            session: false,
+        };
+        let (name, detail) = cookie_row(&info, false);
+        assert_eq!(name, "sesi");
+        assert_eq!(
+            detail,
+            ".example.com · / · kedaluwarsa 2030-01-01 · Secure · HttpOnly · SameSite=Lax"
+        );
+        // Nama panjang terpotong 64, kontrol/override dibuang.
+        let panjang = CookieInfo {
+            name: format!("{}\u{202e}\njahat", "a".repeat(80)),
+            domain: "example.com".into(),
+            path: "/".into(),
+            expires_unix: None,
+            secure: false,
+            http_only: false,
+            same_site: None,
+            session: true,
+        };
+        let (name, detail) = cookie_row(&panjang, false);
+        assert_eq!(name.chars().count(), MAX_COOKIE_NAME_CHARS);
+        assert!(!name.contains('\u{202e}') && !name.contains('\n'));
+        assert!(detail.contains("sesi"));
+        assert_eq!(format_unix_date(0).as_deref(), Some("1970-01-01"));
+        assert_eq!(format_unix_date(-1), None);
+        assert_eq!(MAX_SITE_COOKIES_SHOWN, 50);
+        // Hasil async basi dibuang: token/id/URL harus persis.
+        assert!(site_cookies_current(
+            Some((7, 3, "https://example.com/")),
+            7,
+            3,
+            3,
+            "https://example.com/"
+        ));
+        assert!(!site_cookies_current(
+            Some((7, 3, "https://example.com/")),
+            7,
+            3,
+            3,
+            "https://lain.example/"
+        ));
+        assert!(!site_cookies_current(
+            Some((7, 3, "https://example.com/")),
+            8,
+            3,
+            3,
+            "https://example.com/"
+        ));
+        assert!(!site_cookies_current(None, 7, 3, 3, "https://example.com/"));
     }
 }

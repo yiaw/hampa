@@ -145,6 +145,27 @@ mod app {
         /// dari panel saat selesai/gagal.
         DownloadStarted(String, String, String, Kind),
         DownloadDone(String, Option<String>, bool, Kind),
+        /// Hasil GetCookies CookieManager host: (token, id
+        /// tab, URL saat meminta, Some((total, baris tampil
+        /// maks 50, kunci hapus)) atau None gagal). Nilai
+        /// cookie tidak pernah ikut.
+        SiteCookies(
+            u64,
+            u64,
+            String,
+            Option<(usize, Vec<CookieInfo>, Vec<(String, String, String)>)>,
+        ),
+        /// Error sertifikat dari host: (id tab, URI
+        /// permintaan, kode kategori). Memori saja.
+        CertError(u64, String, i32),
+    }
+
+    /// Keadaan daftar cookie panel info keamanan.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum SiteInfoState {
+        Loading,
+        Ready,
+        Unavailable,
     }
 
     fn now_unix() -> u64 {
@@ -570,6 +591,193 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
         }
     }
 
+    /// Daftarkan pemantau error sertifikat satu webview:
+    /// host (ICoreWebView2_14) melaporkan kategori error +
+    /// URI permintaan; tindakan bawaan WebView2 tidak
+    /// diubah (tidak ada bypass dari Hampa), panel info
+    /// keamanan hanya melabeli host itu tidak valid.
+    /// Memori saja, tidak pernah masuk log/disk.
+    fn install_cert_watch(view: &WebView, id: u64, proxy: EventLoopProxy<UserEvent>) {
+        use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_14;
+        use webview2_com::ServerCertificateErrorDetectedEventHandler;
+        use windows_core::{Interface, PWSTR};
+        let Ok(wv14) = view.webview().cast::<ICoreWebView2_14>() else {
+            return;
+        };
+        let handler =
+            ServerCertificateErrorDetectedEventHandler::create(Box::new(move |_sender, args| {
+                let Some(args) = args else { return Ok(()) };
+                let mut status = webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_WEB_ERROR_STATUS(0);
+                let mut uri = PWSTR::null();
+                let (code, url) = unsafe {
+                    if args.ErrorStatus(&mut status).is_err()
+                        || args.RequestUri(&mut uri).is_err()
+                    {
+                        return Ok(());
+                    }
+                    (status.0, uri.to_string().unwrap_or_default())
+                };
+                if !url.is_empty() {
+                    let _ = proxy.send_event(UserEvent::CertError(id, url, code));
+                }
+                Ok(())
+            }));
+        let mut token: i64 = 0;
+        unsafe {
+            let _ = wv14.add_ServerCertificateErrorDetected(&handler, &mut token);
+        }
+    }
+
+    /// Ambil cookie situs aktif dari CookieManager host
+    /// (ICoreWebView2_2) buat URI tab aktif. Nilai cookie
+    /// tidak pernah dibaca: hanya nama/domain/path/
+    /// kedaluwarsa/flag yang keluar dari handler, maks
+    /// MAX_SITE_COOKIES_SHOWN baris tampil + total jumlah +
+    /// kunci hapus (nama, domain, path) semua cookie.
+    /// Gagal di titik mana pun mengirim None biar panel
+    /// jujur tidak tersedia, bukan menggantung.
+    fn request_site_cookies(
+        view: &WebView,
+        token: u64,
+        id: u64,
+        url: String,
+        proxy: EventLoopProxy<UserEvent>,
+    ) {
+        use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_2;
+        use webview2_com::GetCookiesCompletedHandler;
+        use windows_core::{HSTRING, Interface, PWSTR};
+        let fail = |proxy: &EventLoopProxy<UserEvent>| {
+            let _ = proxy.send_event(UserEvent::SiteCookies(token, id, url.clone(), None));
+        };
+        let Ok(manager) = view
+            .webview()
+            .cast::<ICoreWebView2_2>()
+            .and_then(|wv2| unsafe { wv2.CookieManager() })
+        else {
+            fail(&proxy);
+            return;
+        };
+        let proxy_handler = proxy.clone();
+        let url_handler = url.clone();
+        let handler = GetCookiesCompletedHandler::create(Box::new(move |code, list| {
+            let result = match (code, list) {
+                (Ok(()), Some(list)) => {
+                    let mut count: u32 = 0;
+                    let total = unsafe {
+                        if list.Count(&mut count).is_ok() {
+                            count as usize
+                        } else {
+                            0
+                        }
+                    };
+                    let mut shown: Vec<CookieInfo> = Vec::new();
+                    let mut keys: Vec<(String, String, String)> = Vec::new();
+                    for i in 0..count {
+                        let Ok(cookie) = (unsafe { list.GetValueAtIndex(i) }) else {
+                            continue;
+                        };
+                        let read = |get: &dyn Fn(*mut PWSTR) -> windows_core::Result<()>| {
+                            let mut value = PWSTR::null();
+                            unsafe {
+                                if get(&mut value).is_ok() {
+                                    value.to_string().unwrap_or_default()
+                                } else {
+                                    String::new()
+                                }
+                            }
+                        };
+                        // Nilai cookie sengaja tidak pernah
+                        // dibaca di sini.
+                        let name = read(&|p| unsafe { cookie.Name(p) });
+                        let domain = read(&|p| unsafe { cookie.Domain(p) });
+                        let path = read(&|p| unsafe { cookie.Path(p) });
+                        keys.push((name.clone(), domain.clone(), path.clone()));
+                        if shown.len() < MAX_SITE_COOKIES_SHOWN {
+                            let mut expires = 0f64;
+                            let mut secure = windows_core::BOOL(0);
+                            let mut http_only = windows_core::BOOL(0);
+                            let mut session = windows_core::BOOL(0);
+                            let mut same_site = webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_COOKIE_SAME_SITE_KIND(0);
+                            unsafe {
+                                let _ = cookie.Expires(&mut expires);
+                                let _ = cookie.IsSecure(&mut secure);
+                                let _ = cookie.IsHttpOnly(&mut http_only);
+                                let _ = cookie.IsSession(&mut session);
+                                let _ = cookie.SameSite(&mut same_site);
+                            }
+                            shown.push(CookieInfo {
+                                name,
+                                domain,
+                                path,
+                                expires_unix: if expires.is_finite() && expires > 0.0 {
+                                    Some(expires as i64)
+                                } else {
+                                    None
+                                },
+                                secure: secure.as_bool(),
+                                http_only: http_only.as_bool(),
+                                same_site: Some(same_site.0),
+                                session: session.as_bool(),
+                            });
+                        }
+                    }
+                    Some((total, shown, keys))
+                }
+                _ => None,
+            };
+            let _ = proxy_handler.send_event(UserEvent::SiteCookies(
+                token,
+                id,
+                url_handler.clone(),
+                result,
+            ));
+            Ok(())
+        }));
+        let uri = HSTRING::from(url.as_str());
+        let started = unsafe { manager.GetCookies(&uri, &handler) }.is_ok();
+        if !started {
+            fail(&proxy);
+        }
+    }
+
+    /// Hapus cookie situs ini lewat CookieManager host per
+    /// kunci (nama, domain, path) hasil GetCookies tadi.
+    /// Domain kosong diganti host tab aktif. Mengembalikan
+    /// jumlah panggilan hapus yang diterima host.
+    fn delete_site_cookies(
+        view: &WebView,
+        url: &str,
+        keys: &[(String, String, String)],
+    ) -> usize {
+        use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_2;
+        use windows_core::{HSTRING, Interface};
+        let Ok(manager) = view
+            .webview()
+            .cast::<ICoreWebView2_2>()
+            .and_then(|wv2| unsafe { wv2.CookieManager() })
+        else {
+            return 0;
+        };
+        let host = host_of(url).unwrap_or_default();
+        let mut done = 0usize;
+        for (name, domain, path) in keys {
+            let domain = if domain.is_empty() { host.as_str() } else { domain.as_str() };
+            let path = if path.is_empty() { "/" } else { path.as_str() };
+            let ok = unsafe {
+                manager.DeleteCookiesWithDomainAndPath(
+                    &HSTRING::from(name.as_str()),
+                    &HSTRING::from(domain),
+                    &HSTRING::from(path),
+                )
+            }
+            .is_ok();
+            if ok {
+                done += 1;
+            }
+        }
+        done
+    }
+
     /// Adblock subresource: interceptor WebResourceRequested
     /// memblokir script/gambar/fetch/iframe dari domain iklan &
     /// tracker dengan respons 403 kosong, sebelum jaringan.
@@ -812,6 +1020,29 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
         pip_url: String,
         pip_pending: Option<(u64, u64, String)>,
         pip_seq: u64,
+        /// Info keamanan situs: tab/URL pemilik panel,
+        /// permintaan cookie yang terbang (token, id, URL),
+        /// baris cookie tampil (maks 50, tanpa nilai),
+        /// total jumlah, kunci hapus (nama, domain, path),
+        /// dan konfirmasi hapus dua klik. Memori saja,
+        /// dibersihkan saat panel ditutup/diganti, tab
+        /// navigasi, atau panel dibuka ulang; tidak pernah
+        /// masuk riwayat/sesi/log/disk, termasuk tab
+        /// privat dan Sekali Pakai.
+        site_info_tab: Option<u64>,
+        site_info_url: String,
+        site_info_pending: Option<(u64, u64, String)>,
+        site_info_state: SiteInfoState,
+        site_info_cookies: Vec<CookieInfo>,
+        site_info_total: usize,
+        site_info_keys: Vec<(String, String, String)>,
+        site_info_confirm_delete: bool,
+        site_info_delete_row: Option<usize>,
+        site_info_seq: u64,
+        /// Error sertifikat terakhir per (id tab, host)
+        /// dari host; dibuang saat tab navigasi ke host
+        /// lain atau ditutup. Memori saja.
+        cert_errors: Vec<(u64, String, i32)>,
         /// Cache favicon memori profil aktif, tab normal saja.
         favicon_cache: FaviconCache,
         profile: String,
@@ -1001,6 +1232,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                         install_adblock(&view);
                     }
                     install_favicon(&view, id, self.proxy.clone());
+                    install_cert_watch(&view, id, self.proxy.clone());
                     (Some(view), ctx_owned, data_dir)
                 }
                 Err(e) => {
@@ -1887,6 +2119,13 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             if self.pip_pending.as_ref().map(|(_, id, _)| *id) == Some(tab.id) {
                 self.pip_pending = None;
             }
+            self.cert_errors.retain(|(id, _, _)| *id != tab.id);
+            if self.site_info_tab == Some(tab.id) {
+                self.clear_site_info();
+                if self.panel == Panel::SiteInfo {
+                    self.panel = Panel::None;
+                }
+            }
             if can_reopen_tab(tab.kind.as_str(), &tab.url) {
                 self.closed.push(ClosedTab {
                     title: tab.title.clone(),
@@ -2039,6 +2278,9 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             if self.panel == Panel::Reader && panel != Panel::Reader {
                 self.clear_reader();
             }
+            if self.panel == Panel::SiteInfo && panel != Panel::SiteInfo {
+                self.clear_site_info();
+            }
             self.panel = panel;
         }
 
@@ -2052,6 +2294,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
         /// IPC divalidasi token + id tab + URL saat meminta.
         fn open_reader(&mut self) {
             self.clear_reader();
+            self.clear_site_info();
             self.clear_tab_search();
             self.clear_suggestions();
             let Some(tab) = self.tabs.get(self.active) else {
@@ -2097,6 +2340,116 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 }
                 _ => native::focus_addr(false),
             }
+        }
+
+
+        fn clear_site_info(&mut self) {
+            self.site_info_tab = None;
+            self.site_info_url.clear();
+            self.site_info_pending = None;
+            self.site_info_state = SiteInfoState::Unavailable;
+            self.site_info_cookies.clear();
+            self.site_info_total = 0;
+            self.site_info_keys.clear();
+            self.site_info_confirm_delete = false;
+            self.site_info_delete_row = None;
+        }
+
+        /// Kode error sertifikat host buat tab+host ini,
+        /// bila host pernah melaporkannya.
+        fn cert_error_for(&self, id: u64, url: &str) -> Option<i32> {
+            let host = host_of(url)?;
+            self.cert_errors
+                .iter()
+                .find(|(tab_id, h, _)| *tab_id == id && *h == host)
+                .map(|(_, _, code)| *code)
+        }
+
+        /// Buka info keamanan situs dari menu (tanpa
+        /// shortcut tab baru): panel native overlay, nol
+        /// renderer/proses baru, tanpa fetch jaringan.
+        /// Status dari URL tab aktif + error sertifikat
+        /// host; cookie dari CookieManager host buat URI
+        /// aktif (nilai tidak pernah dibaca). Beranda
+        /// native/tab tanpa webview/skema non-http(s)
+        /// jujur tidak tersedia dan tidak membuat WebView2.
+        fn open_site_info(&mut self) {
+            self.clear_site_info();
+            self.clear_tab_search();
+            self.clear_suggestions();
+            self.clear_reader();
+            let Some(tab) = self.tabs.get(self.active) else {
+                self.panel = Panel::SiteInfo;
+                return;
+            };
+            let (id, url) = (tab.id, tab.url.clone());
+            self.site_info_tab = Some(id);
+            self.site_info_url = url.clone();
+            self.panel = Panel::SiteInfo;
+            native::focus_main(self.hwnd);
+            if url == HOME_URL || tab.view.is_none() || site_origin(&url).is_none() {
+                self.site_info_state = SiteInfoState::Unavailable;
+                return;
+            }
+            self.request_site_cookies_now(id, url);
+        }
+
+        /// Minta cookie situs ke host buat tab/URL panel;
+        /// hasil balik divalidasi token + id tab + URL.
+        fn request_site_cookies_now(&mut self, id: u64, url: String) {
+            self.site_info_seq += 1;
+            let token = self.site_info_seq;
+            self.site_info_pending = Some((token, id, url.clone()));
+            self.site_info_state = SiteInfoState::Loading;
+            let proxy = self.proxy.clone();
+            match self.tabs.iter().find(|t| t.id == id).and_then(|t| t.view.as_ref()) {
+                Some(view) => request_site_cookies(view, token, id, url, proxy),
+                None => {
+                    self.site_info_pending = None;
+                    self.site_info_state = SiteInfoState::Unavailable;
+                }
+            }
+        }
+
+        /// Klik baris panel info keamanan: hanya baris
+        /// hapus cookie yang bertindak, dua klik (klik
+        /// pertama meminta konfirmasi menyebut logout,
+        /// klik kedua menghapus lewat CookieManager host
+        /// lalu memuat ulang daftar dari host). Baris
+        /// lain tidak navigasi dan tidak menyalin apa pun.
+        fn click_site_info_row(&mut self, row: usize) {
+            if self.site_info_delete_row != Some(row)
+                || self.site_info_state != SiteInfoState::Ready
+                || self.site_info_total == 0
+            {
+                return;
+            }
+            if !self.site_info_confirm_delete {
+                self.site_info_confirm_delete = true;
+                return;
+            }
+            self.site_info_confirm_delete = false;
+            let (Some(id), url) = (self.site_info_tab, self.site_info_url.clone()) else {
+                return;
+            };
+            let keys = std::mem::take(&mut self.site_info_keys);
+            let deleted = match self
+                .tabs
+                .iter()
+                .find(|t| t.id == id)
+                .and_then(|t| t.view.as_ref())
+            {
+                Some(view) => delete_site_cookies(view, &url, &keys),
+                None => 0,
+            };
+            if deleted == 0 {
+                self.site_info_keys = keys;
+                self.site_info_state = SiteInfoState::Unavailable;
+                return;
+            }
+            self.site_info_cookies.clear();
+            self.site_info_total = 0;
+            self.request_site_cookies_now(id, url);
         }
 
         /// Picture-in-picture video dari menu (tanpa shortcut
@@ -2163,6 +2516,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             self.clear_suggestions();
             self.clear_tab_search();
             self.clear_reader();
+            self.clear_site_info();
             self.panel = Panel::Tabs;
             native::begin_tab_search();
         }
@@ -2884,6 +3238,188 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                     }
                     (title, rows)
                 }
+                Panel::SiteInfo => {
+                    // Status koneksi + cookie situs aktif
+                    // dari host saja. Nilai cookie tidak
+                    // pernah tampil; detail sertifikat yang
+                    // tidak terbaca host disebut tidak
+                    // tersedia, tidak dikarang. Klik hanya
+                    // baris hapus cookie (dua klik).
+                    let title = if en {
+                        "Site security info"
+                    } else {
+                        "Info keamanan situs"
+                    }
+                    .into();
+                    self.site_info_delete_row = None;
+                    let url = self.site_info_url.clone();
+                    let cert_error = self
+                        .site_info_tab
+                        .and_then(|id| self.cert_error_for(id, &url));
+                    let security = classify_site_security(&url, cert_error);
+                    let origin = site_origin(&url);
+                    let mut rows: Vec<(String, String)> = Vec::new();
+                    rows.push((
+                        site_security_label(security, en),
+                        origin.clone().unwrap_or_default(),
+                    ));
+                    if let Some(origin) = &origin {
+                        let (scheme, authority) =
+                            origin.split_once("://").unwrap_or(("", ""));
+                        let host = clean_untrusted_text(
+                            authority.rsplit('@').next().unwrap_or(""),
+                            128,
+                        );
+                        rows.push((
+                            origin.clone(),
+                            if en {
+                                format!("Scheme {scheme} · host {host}")
+                            } else {
+                                format!("Skema {scheme} · host {host}")
+                            },
+                        ));
+                    }
+                    match security {
+                        SiteSecurity::Encrypted => rows.push((
+                            if en {
+                                "Certificate details are not available from the host".into()
+                            } else {
+                                "Detail sertifikat tidak tersedia dari host".into()
+                            },
+                            if en {
+                                "Only the connection status is read from WebView2; issuer and dates are not shown".into()
+                            } else {
+                                "Hanya status koneksi yang dibaca dari WebView2; penerbit dan tanggal tidak ditampilkan".into()
+                            },
+                        )),
+                        SiteSecurity::InvalidCertificate(code) => rows.push((
+                            if en {
+                                "The host reported an invalid certificate".into()
+                            } else {
+                                "Host melaporkan sertifikat tidak valid".into()
+                            },
+                            cert_error_category(code, en)
+                                .unwrap_or(if en {
+                                    "No category available"
+                                } else {
+                                    "Kategori tidak tersedia"
+                                })
+                                .into(),
+                        )),
+                        SiteSecurity::InsecureHttp | SiteSecurity::LocalHttp => rows.push((
+                            if en {
+                                "No TLS encryption on this connection".into()
+                            } else {
+                                "Tidak ada enkripsi TLS pada koneksi ini".into()
+                            },
+                            String::new(),
+                        )),
+                        SiteSecurity::NotAvailable => {}
+                    }
+                    match self.site_info_state {
+                        SiteInfoState::Loading => rows.push((
+                            if en {
+                                "Loading this site's cookies…".into()
+                            } else {
+                                "Memuat cookie situs ini…".into()
+                            },
+                            String::new(),
+                        )),
+                        SiteInfoState::Unavailable => {
+                            if origin.is_some() {
+                                rows.push((
+                                    if en {
+                                        "This site's cookies are not available from the host".into()
+                                    } else {
+                                        "Cookie situs ini tidak tersedia dari host".into()
+                                    },
+                                    String::new(),
+                                ));
+                            }
+                        }
+                        SiteInfoState::Ready => {
+                            if self.site_info_total == 0 {
+                                rows.push((
+                                    if en {
+                                        "No cookies".into()
+                                    } else {
+                                        "Tidak ada cookie".into()
+                                    },
+                                    String::new(),
+                                ));
+                            } else {
+                                rows.push((
+                                    if en {
+                                        format!("Cookies for this site: {}", self.site_info_total)
+                                    } else {
+                                        format!("Cookie situs ini: {}", self.site_info_total)
+                                    },
+                                    if en {
+                                        "Cookie values are never shown".into()
+                                    } else {
+                                        "Nilai cookie tidak pernah ditampilkan".into()
+                                    },
+                                ));
+                                for info in &self.site_info_cookies {
+                                    rows.push(cookie_row(info, en));
+                                }
+                                if self.site_info_total > self.site_info_cookies.len() {
+                                    rows.push((
+                                        if en {
+                                            format!(
+                                                "Showing {} of {} cookies",
+                                                self.site_info_cookies.len(),
+                                                self.site_info_total
+                                            )
+                                        } else {
+                                            format!(
+                                                "Menampilkan {} dari {} cookie",
+                                                self.site_info_cookies.len(),
+                                                self.site_info_total
+                                            )
+                                        },
+                                        String::new(),
+                                    ));
+                                }
+                                self.site_info_delete_row = Some(rows.len());
+                                rows.push(if self.site_info_confirm_delete {
+                                    (
+                                        if en {
+                                            format!(
+                                                "Click again to delete {} cookies for this site",
+                                                self.site_info_total
+                                            )
+                                        } else {
+                                            format!(
+                                                "Klik lagi untuk menghapus {} cookie situs ini",
+                                                self.site_info_total
+                                            )
+                                        },
+                                        if en {
+                                            "You will be signed out of this site".into()
+                                        } else {
+                                            "Kamu akan keluar (logout) dari situs ini".into()
+                                        },
+                                    )
+                                } else {
+                                    (
+                                        if en {
+                                            "Delete this site's cookies…".into()
+                                        } else {
+                                            "Hapus cookie situs ini…".into()
+                                        },
+                                        if en {
+                                            "You will be signed out of this site".into()
+                                        } else {
+                                            "Kamu akan keluar (logout) dari situs ini".into()
+                                        },
+                                    )
+                                });
+                            }
+                        }
+                    }
+                    (title, rows)
+                }
                 Panel::None => (String::new(), Vec::new()),
             }
         }
@@ -3347,6 +3883,17 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             pip_url: String::new(),
             pip_pending: None,
             pip_seq: 0,
+            site_info_tab: None,
+            site_info_url: String::new(),
+            site_info_pending: None,
+            site_info_state: SiteInfoState::Unavailable,
+            site_info_cookies: Vec::new(),
+            site_info_total: 0,
+            site_info_keys: Vec::new(),
+            site_info_confirm_delete: false,
+            site_info_delete_row: None,
+            site_info_seq: 0,
+            cert_errors: Vec::new(),
             favicon_cache: FaviconCache::default(),
             profile: profile_name(),
             restoring: true,
@@ -3652,6 +4199,36 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                         app.reader_url = sekarang;
                     }
                 }
+                // Error sertifikat host lain tidak lagi
+                // berlaku sesudah tab navigasi; host yang
+                // sama tetap dilabeli tidak valid.
+                if let Some(host) = host_of(&url) {
+                    app.cert_errors
+                        .retain(|(tab_id, h, _)| *tab_id != id || *h == host);
+                } else {
+                    app.cert_errors.retain(|(tab_id, _, _)| *tab_id != id);
+                }
+                // Tab panel info keamanan navigasi ke URL
+                // lain: data cookie lama dibersihkan dan
+                // panel jujur tidak tersedia sampai dibuka
+                // ulang. URL sama persis tidak mengganggu.
+                if app.panel == Panel::SiteInfo && app.site_info_tab == Some(id) {
+                    let sekarang = app
+                        .tabs
+                        .iter()
+                        .find(|t| t.id == id)
+                        .map(|t| t.url.clone())
+                        .unwrap_or_default();
+                    if sekarang != app.site_info_url {
+                        app.site_info_pending = None;
+                        app.site_info_cookies.clear();
+                        app.site_info_total = 0;
+                        app.site_info_keys.clear();
+                        app.site_info_confirm_delete = false;
+                        app.site_info_state = SiteInfoState::Unavailable;
+                        app.site_info_url = sekarang;
+                    }
+                }
                 // Tab pemilik PiP navigasi ke URL lain: halaman
                 // asal dan jendela PiP-nya hilang, status PiP
                 // host dibersihkan biar tabnya kembali boleh
@@ -3687,6 +4264,48 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                     if !sama {
                         app.pip_pending = None;
                     }
+                }
+            }
+            UserEvent::SiteCookies(token, id, _url, result) => {
+                // Hasil cookie host divalidasi token + id
+                // tab + URL tab aktif; basi dibuang.
+                let pending = app
+                    .site_info_pending
+                    .as_ref()
+                    .map(|(t, i, u)| (*t, *i, u.as_str()));
+                let (active_id, active_url) = app
+                    .tabs
+                    .get(app.active)
+                    .map(|t| (t.id, t.url.as_str()))
+                    .unwrap_or((0, ""));
+                if app.panel == Panel::SiteInfo
+                    && site_cookies_current(pending, token, id, active_id, active_url)
+                {
+                    app.site_info_pending = None;
+                    match result {
+                        Some((total, shown, keys)) => {
+                            app.site_info_total = total;
+                            app.site_info_cookies = shown;
+                            app.site_info_keys = keys;
+                            app.site_info_state = SiteInfoState::Ready;
+                        }
+                        None => {
+                            app.site_info_cookies.clear();
+                            app.site_info_total = 0;
+                            app.site_info_keys.clear();
+                            app.site_info_state = SiteInfoState::Unavailable;
+                        }
+                    }
+                }
+            }
+            UserEvent::CertError(id, uri, code) => {
+                // Kategori error sertifikat dari host per
+                // tab+host, memori saja; tindakan bawaan
+                // WebView2 tidak diubah, tidak ada bypass.
+                if let Some(host) = host_of(&uri) {
+                    app.cert_errors
+                        .retain(|(tab_id, h, _)| !(*tab_id == id && *h == host));
+                    app.cert_errors.push((id, host, code));
                 }
             }
             UserEvent::Title(id, title) => {
@@ -4000,6 +4619,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 Panel::Tabs => app.click_tab_search_row(window, i, w, h),
                 // Klik isi mode baca tidak navigasi.
                 Panel::Reader => {}
+                Panel::SiteInfo => app.click_site_info_row(i),
                 _ => {}
             },
             Action::PanelClose => {
@@ -4139,6 +4759,8 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             "reader" => app.open_reader(),
             // Menu saja, tanpa shortcut tab baru.
             "pip" => app.toggle_pip(w, h),
+            // Menu saja, tanpa shortcut tab baru.
+            "siteInfo" => app.open_site_info(),
             "translate" => {
                 let url = app.tabs.get(app.active).map(|t| t.url.clone()).unwrap_or_default();
                 if let Some(t) = translate_url(&url, &app.store.settings.lang) {

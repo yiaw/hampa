@@ -43,6 +43,10 @@ pub enum Panel {
     /// diubah, klik baris tidak navigasi, Esc/tombol tutup
     /// kembali ke halaman asal di posisi scroll yang sama.
     Reader,
+    /// Info keamanan situs: overlay native status koneksi
+    /// + daftar cookie situs aktif dari host. Baris daftar
+    /// biasa; hanya baris hapus cookie yang bisa diklik.
+    SiteInfo,
 }
 
 #[derive(Clone, Debug)]
@@ -1005,6 +1009,7 @@ unsafe fn show_menu(hwnd: HWND, x: i32, y: i32, lang_en: bool, close_others: usi
             ("Search open tabs".into(), "tabSearch".into(), 30),
             ("Reader mode".into(), "reader".into(), 200),
             ("Picture-in-picture video".into(), "pip".into(), 201),
+            ("Site security info".into(), "siteInfo".into(), 202),
             ("Find in page\tCtrl+F".into(), "find".into(), 6),
             ("Zoom in".into(), "zoomIn".into(), 7),
             ("Zoom out".into(), "zoomOut".into(), 8),
@@ -1038,6 +1043,7 @@ unsafe fn show_menu(hwnd: HWND, x: i32, y: i32, lang_en: bool, close_others: usi
             ("Cari tab terbuka".into(), "tabSearch".into(), 30),
             ("Mode baca".into(), "reader".into(), 200),
             ("Picture-in-picture video".into(), "pip".into(), 201),
+            ("Info keamanan situs".into(), "siteInfo".into(), 202),
             ("Cari di halaman\tCtrl+F".into(), "find".into(), 6),
             ("Zoom masuk".into(), "zoomIn".into(), 7),
             ("Zoom keluar".into(), "zoomOut".into(), 8),
@@ -1063,8 +1069,8 @@ unsafe fn show_menu(hwnd: HWND, x: i32, y: i32, lang_en: bool, close_others: usi
     // Item grup tab dinamis sesudah item tetap: buat grup,
     // masuk grup yang ada, keluar, bubarkan. Id mulai 31
     // (1-29 item tetap lama, 30 cari tab terbuka, 200 mode
-    // baca dan 201 picture-in-picture jauh di atas
-    // jangkauan grup dinamis).
+    // baca, 201 picture-in-picture, dan 202 info keamanan
+    // situs jauh di atas jangkauan grup dinamis).
     for (i, (label, action)) in group_items.into_iter().enumerate() {
         items.push((label, action, 31 + i as u32));
     }
