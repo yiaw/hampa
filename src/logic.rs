@@ -1045,6 +1045,16 @@ pub fn can_reopen_tab(kind: &str, url: &str) -> bool {
     kind == "normal" && url != HOME_URL
 }
 
+/// Tab yang boleh dimuat ulang (Ctrl+R/F5, hard reload
+/// Ctrl+Shift+R/Ctrl+F5): hanya tab aktif yang webview-nya
+/// memang hidup dan bukan beranda native, jadi beranda tidak
+/// pernah membuat WebView2 baru dan tab tidur latar tidak
+/// dibangunkan diam-diam (Athena/Bragi). Privat dan sekali
+/// pakai boleh, riwayatnya tetap tidak ditulis.
+pub fn can_reload_tab(url: &str, has_view: bool) -> bool {
+    has_view && url != HOME_URL && !url.is_empty()
+}
+
 /// Target tutup massal (tutup tab lain / tutup tab di kanan)
 /// dari tab jangkar: hanya tab sejenis dengan jangkar (aksi
 /// massal tidak menyeberang batas privat/sekali-pakai, Baldur),
@@ -2279,5 +2289,12 @@ mod tests {
         let semua = vec![g(Some("Kerja")), g(Some("Kerja"))];
         assert_eq!(close_group_plan(&semua, 0, "Kerja"), (vec![1, 0], None));
         assert_eq!(close_group_plan(&groups, 0, "Hantu"), (vec![], Some(0)));
+    }
+    #[test]
+    fn reload_hanya_tab_hidup_bukan_beranda() {
+        assert!(can_reload_tab("https://contoh.id/", true));
+        assert!(!can_reload_tab(HOME_URL, true));
+        assert!(!can_reload_tab("https://contoh.id/", false));
+        assert!(!can_reload_tab("", true));
     }
 }

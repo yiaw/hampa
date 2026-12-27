@@ -213,6 +213,7 @@ mod app {
 document.addEventListener('keydown',function(e){{var k=(e.key||'').toLowerCase();var c=null;
 if(e.ctrlKey&&e.shiftKey&&k==='e')c='newSekaliPakai';else if(e.ctrlKey&&e.shiftKey&&k==='n')c='newPriv';
 else if(e.ctrlKey&&e.shiftKey&&k==='t')c='reopen';else if(e.ctrlKey&&e.shiftKey&&k==='k')c='duplicate';else if(e.ctrlKey&&e.shiftKey&&k==='o')c='bookmarks';else if(e.ctrlKey&&e.shiftKey&&k==='d')c='bookmarkAll';else if(e.ctrlKey&&e.shiftKey&&k==='p')c='pin';else if(e.ctrlKey&&e.shiftKey&&k==='g')c='newGroup';else if(e.ctrlKey&&e.shiftKey&&k==='l')c='toggleCollapse';else if(e.ctrlKey&&e.shiftKey&&k==='pageup')c='moveLeft';else if(e.ctrlKey&&e.shiftKey&&k==='pagedown')c='moveRight';
+else if(e.ctrlKey&&e.shiftKey&&k==='r')c='hardReload';else if(e.ctrlKey&&k==='r')c='reload';else if(k==='f5')c=e.ctrlKey?'hardReload':'reload';
 else if(e.ctrlKey&&k==='t')c='new';else if(e.ctrlKey&&k==='w')c='close';
 else if(e.ctrlKey&&k==='tab')c=e.shiftKey?'cyclePrev':'cycle';
 else if(e.ctrlKey&&k==='l')c='addr';else if(e.ctrlKey&&k==='d')c='bookmark';
@@ -252,6 +253,26 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                     let _ = wv3.Resume();
                 }
             }
+        }
+    }
+
+    /// Hard reload satu webview lewat DevTools Protocol
+    /// Page.reload ignoreCache: cache dilewati buat muatan
+    /// ini saja, cache situs lain utuh (Sigyn). True kalau
+    /// perintah diterima WebView2.
+    fn hard_reload_view(view: &WebView) -> bool {
+        use webview2_com::CallDevToolsProtocolMethodCompletedHandler;
+        use windows_core::HSTRING;
+        unsafe {
+            view.webview()
+                .CallDevToolsProtocolMethod(
+                    &HSTRING::from("Page.reload"),
+                    &HSTRING::from("{\"ignoreCache\":true}"),
+                    &CallDevToolsProtocolMethodCompletedHandler::create(Box::new(
+                        |_hr, _hasil| Ok(()),
+                    )),
+                )
+                .is_ok()
         }
     }
 
@@ -858,6 +879,30 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
         /// Bisukan/bunyikan tab aktif (Ctrl+M). Beranda ditolak
         /// tanpa membuat WebView2 baru; tab tidur cukup flag-nya
         /// dibalik dan diterapkan saat bangun, tidak dibangunkan.
+        /// Muat ulang tab aktif (Ctrl+R/F5) dan hard reload
+        /// lewati cache (Ctrl+Shift+R/Ctrl+F5, Athena/Bragi/
+        /// Sigyn): hanya tab aktif yang webview-nya hidup,
+        /// beranda native diam tanpa WebView2 baru, tab tidur
+        /// latar tidak dibangunkan, nol proses baru. Reload
+        /// tidak dicatat riwayat lagi (skip sekali, pola
+        /// duplikat/pulihkan). Hard reload lewat DevTools
+        /// Page.reload ignoreCache pada tab itu saja;
+        /// Network.clearBrowserCache dilarang karena menghapus
+        /// cache semua situs profil (Sigyn). CDP gagal jatuh
+        /// ke reload biasa, bukan diam (Athena).
+        fn reload_active(&mut self, hard: bool) {
+            let Some(tab) = self.tabs.get_mut(self.active) else { return };
+            if !can_reload_tab(&tab.url, tab.view.is_some()) {
+                return;
+            }
+            tab.skip_history_once = true;
+            let Some(view) = tab.view.as_ref() else { return };
+            if hard && hard_reload_view(view) {
+                return;
+            }
+            let _ = view.reload();
+        }
+
         fn toggle_mute_active(&mut self) {
             let Some(tab) = self.tabs.get_mut(self.active) else { return };
             if tab.url == HOME_URL {
@@ -2166,11 +2211,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                     let _ = view.go_forward();
                 }
             }
-            Action::Reload => {
-                if let Some(view) = app.tabs.get(app.active).and_then(|t| t.view.as_ref()) {
-                    let _ = view.reload();
-                }
-            }
+            Action::Reload => app.reload_active(false),
             Action::Home => app.navigate_active(window, HOME_URL, w, h),
             Action::Star => app.toggle_bookmark_active(),
             Action::SleepOthers => app.sleep_others(),
@@ -2259,6 +2300,8 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             "moveLeft" => app.move_active_tab(-1, w, h),
             "moveRight" => app.move_active_tab(1, w, h),
             "mute" => app.toggle_mute_active(),
+            "reload" => app.reload_active(false),
+            "hardReload" => app.reload_active(true),
             "close" => {
                 let i = app.active;
                 app.close_tab(window, i, w, h);

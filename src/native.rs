@@ -651,6 +651,8 @@ unsafe fn show_menu(hwnd: HWND, x: i32, y: i32, lang_en: bool, close_others: usi
             ("Zoom in".into(), "zoomIn".into(), 7),
             ("Zoom out".into(), "zoomOut".into(), 8),
             ("Zoom 100%".into(), "zoomReset".into(), 9),
+            ("Reload\tCtrl+R".into(), "reload".into(), 23),
+            ("Reload bypassing cache\tCtrl+Shift+R".into(), "hardReload".into(), 24),
             ("Mute tab\tCtrl+M".into(), "mute".into(), 17),
             ("Move tab left\tCtrl+Shift+PageUp".into(), "moveLeft".into(), 21),
             ("Move tab right\tCtrl+Shift+PageDown".into(), "moveRight".into(), 22),
@@ -673,6 +675,8 @@ unsafe fn show_menu(hwnd: HWND, x: i32, y: i32, lang_en: bool, close_others: usi
             ("Zoom masuk".into(), "zoomIn".into(), 7),
             ("Zoom keluar".into(), "zoomOut".into(), 8),
             ("Zoom 100%".into(), "zoomReset".into(), 9),
+            ("Muat ulang\tCtrl+R".into(), "reload".into(), 23),
+            ("Muat ulang lewati cache\tCtrl+Shift+R".into(), "hardReload".into(), 24),
             ("Bisukan tab\tCtrl+M".into(), "mute".into(), 17),
             ("Geser tab ke kiri\tCtrl+Shift+PageUp".into(), "moveLeft".into(), 21),
             ("Geser tab ke kanan\tCtrl+Shift+PageDown".into(), "moveRight".into(), 22),
@@ -923,7 +927,11 @@ fn shift_down() -> bool {
 fn shortcut_for(vk: u32) -> Option<&'static str> {
     let (ctrl, shift) = (ctrl_down(), shift_down());
     if !ctrl {
-        return if vk == 0x7A { Some("fullscreen") } else { None }; // F11
+        return match vk {
+            0x7A => Some("fullscreen"), // F11
+            0x74 => Some("reload"),     // F5
+            _ => None,
+        };
     }
     match (vk, shift) {
         (0x45, true) => Some("newSekaliPakai"),
@@ -948,6 +956,9 @@ fn shortcut_for(vk: u32) -> Option<&'static str> {
         (0x46, false) => Some("find"),
         (0x50, false) => Some("print"),
         (0x4D, false) => Some("mute"),
+        (0x52, false) => Some("reload"),     // Ctrl+R
+        (0x52, true) => Some("hardReload"),  // Ctrl+Shift+R
+        (0x74, false) => Some("hardReload"), // Ctrl+F5
         // Ctrl+1..9 lompat tab (VK '1'..'9'), tanpa Shift supaya
         // Ctrl+Shift+angka layout keyboard tidak ikut lompat.
         (0x31, false) => Some("jump1"),
