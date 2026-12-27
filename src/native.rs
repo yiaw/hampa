@@ -57,6 +57,11 @@ pub struct TabSnap {
     pub muted: bool,
     pub group: Option<String>,
     pub groupable: bool,
+    /// Indeks tab asli; snap hanya berisi tab terlihat, grup
+    /// terlipat tampil satu label di anggota pertamanya.
+    pub real_index: usize,
+    /// Some(jumlah anggota) kalau entri ini label grup terlipat.
+    pub collapsed_count: Option<usize>,
 }
 
 #[derive(Clone)]
@@ -346,22 +351,29 @@ unsafe fn paint(hwnd: HWND, sh: &Shared) {
         // seterusnya sebagai awalan nama grup; bukan chip
         // terpisah, jadi lebar tab bar tidak berubah dan
         // lompat tab tetap menghitung tab saja.
-        let mut label = match &tab.group {
-            Some(g) => format!("[{g}] {}", tab.title),
-            None => tab.title.clone(),
+        let mut label = match (&tab.group, tab.collapsed_count) {
+            (Some(g), Some(n)) => {
+                if snap.lang_en {
+                    format!("[{g}] {n} tabs collapsed")
+                } else {
+                    format!("[{g}] {n} tab terlipat")
+                }
+            }
+            (Some(g), None) => format!("[{g}] {}", tab.title),
+            _ => tab.title.clone(),
         };
-        if tab.pinned {
+        if tab.collapsed_count.is_none() && tab.pinned {
             // teks, bukan emoji pin: glyph emoji belum tentu ada
             // di font tab, akhiran teks sama seperti Privat/tidur
             label.push_str(" · Pin");
         }
-        if tab.muted {
+        if tab.collapsed_count.is_none() && tab.muted {
             label.push_str(if snap.lang_en { " · muted" } else { " · bisu" });
         }
-        if tab.sleeping {
+        if tab.collapsed_count.is_none() && tab.sleeping {
             label.push_str(if snap.lang_en { " · asleep" } else { " · tidur" });
         }
-        if tab.kind == "private" {
+        if tab.collapsed_count.is_none() && tab.kind == "private" {
             label.push_str(if snap.lang_en { " · Private" } else { " · Privat" });
         }
         if let Some(left) = tab.left_secs {
@@ -371,11 +383,16 @@ unsafe fn paint(hwnd: HWND, sh: &Shared) {
         // tab ter-pin tidak bisa ditutup: tidak ada tombol ×
         let tr = RECT {
             left: r.left + s(scale, 10),
-            right: r.right - if tab.pinned { s(scale, 10) } else { s(scale, 26) },
+            right: r.right
+                - if tab.pinned || tab.collapsed_count.is_some() {
+                    s(scale, 10)
+                } else {
+                    s(scale, 26)
+                },
             ..*r
         };
         text(mem, &tr, &label, color, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-        if !tab.pinned {
+        if !tab.pinned && tab.collapsed_count.is_none() {
             let xr = RECT { left: r.right - s(scale, 26), ..*r };
             text(mem, &xr, "×", p.muted, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
         }
@@ -705,10 +722,17 @@ unsafe fn on_click(hwnd: HWND, x: i32, y: i32) {
         let tabs = tab_rects(w, snap.tabs.len(), scale);
         for (i, r) in tabs.iter().enumerate() {
             if in_rect(r, x, y) {
-                if x >= r.right - s(scale, 26) && !snap.tabs[i].pinned {
-                    push_action(Action::Close(i));
+                // Snap hanya tab terlihat; aksi memakai indeks
+                // tab asli. Label grup terlipat tidak punya x,
+                // kliknya membuka lipatan lewat Activate.
+                let real = snap.tabs[i].real_index;
+                if x >= r.right - s(scale, 26)
+                    && !snap.tabs[i].pinned
+                    && snap.tabs[i].collapsed_count.is_none()
+                {
+                    push_action(Action::Close(real));
                 } else {
-                    push_action(Action::Activate(i));
+                    push_action(Action::Activate(real));
                 }
                 return;
             }
@@ -779,6 +803,20 @@ unsafe fn on_click(hwnd: HWND, x: i32, y: i32) {
                                     }
                                 }
                                 if let Some(g) = &at.group {
+                                    group_items.push((
+                                        if at.collapsed_count.is_some() {
+                                            if snap.lang_en {
+                                                format!("Expand {g}\tCtrl+Shift+L")
+                                            } else {
+                                                format!("Buka lipatan {g}\tCtrl+Shift+L")
+                                            }
+                                        } else if snap.lang_en {
+                                            format!("Collapse {g}\tCtrl+Shift+L")
+                                        } else {
+                                            format!("Lipat {g}\tCtrl+Shift+L")
+                                        },
+                                        "toggleCollapse".into(),
+                                    ));
                                     group_items.push((
                                         if snap.lang_en {
                                             format!("Remove tab from {g}")
@@ -869,6 +907,7 @@ fn shortcut_for(vk: u32) -> Option<&'static str> {
         (0x4B, true) => Some("duplicate"),
         (0x50, true) => Some("pin"),
         (0x47, true) => Some("newGroup"),
+        (0x4C, true) => Some("toggleCollapse"),
         (0x54, false) => Some("new"),
         (0x57, false) => Some("close"),
         (0x09, false) => Some("cycle"),

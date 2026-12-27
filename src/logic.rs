@@ -1146,6 +1146,76 @@ pub fn group_join_index(
     if active < last { last } else { last + 1 }
 }
 
+/// Indeks tab yang tampil di tab bar sesudah grup terlipat
+/// disembunyikan (Athena/Fenrir 27 Des 08.01): anggota
+/// pertama grup terlipat tetap tampil sebagai label grup,
+/// anggota sisanya tersembunyi tapi tetap hidup/tidur apa
+/// adanya. Urutan tab tidak berubah, nol proses baru.
+pub fn visible_tab_indices(
+    groups: &[Option<String>],
+    collapsed: &[String],
+) -> Vec<usize> {
+    let mut label_sudah: Vec<&str> = Vec::new();
+    let mut tampil = Vec::new();
+    for (i, g) in groups.iter().enumerate() {
+        match g {
+            Some(nama) if collapsed.iter().any(|c| c == nama) => {
+                if !label_sudah.contains(&nama.as_str()) {
+                    label_sudah.push(nama.as_str());
+                    tampil.push(i);
+                }
+            }
+            _ => tampil.push(i),
+        }
+    }
+    tampil
+}
+
+/// Jumlah anggota grup bernama itu, buat label grup terlipat.
+pub fn group_member_count(groups: &[Option<String>], nama: &str) -> usize {
+    groups.iter().filter(|g| g.as_deref() == Some(nama)).count()
+}
+
+/// Daftar grup terlipat dari sesi dibersihkan (Frigg): hanya
+/// nama sah yang grupnya benar-benar ada, tanpa duplikat;
+/// nilai rusak berarti grup itu terbuka, anggota utuh.
+pub fn sanitize_collapsed_groups(
+    raw: &[String],
+    groups: &[Option<String>],
+) -> Vec<String> {
+    let mut hasil: Vec<String> = Vec::new();
+    for nama in raw {
+        if let Some(bersih) = sanitize_group_name(Some(nama)) {
+            if group_member_count(groups, &bersih) > 0 && !hasil.contains(&bersih) {
+                hasil.push(bersih);
+            }
+        }
+    }
+    hasil
+}
+
+/// Tab terlihat berikutnya buat Ctrl+Tab: anggota tersembunyi
+/// grup terlipat dilewati (Athena). Active yang tersembunyi
+/// mulai dari label grupnya.
+pub fn next_visible_index(
+    groups: &[Option<String>],
+    collapsed: &[String],
+    active: usize,
+    dir: i64,
+) -> Option<usize> {
+    let tampil = visible_tab_indices(groups, collapsed);
+    if tampil.is_empty() {
+        return None;
+    }
+    let posisi = tampil
+        .iter()
+        .position(|i| *i == active)
+        .or_else(|| tampil.iter().rposition(|i| *i < active))
+        .unwrap_or(0);
+    let n = tampil.len() as i64;
+    Some(tampil[(posisi as i64 + dir).rem_euclid(n) as usize])
+}
+
 pub fn ram_ratio(ram_mb: u64, ram_limit_mb: u64) -> f64 {
     if ram_limit_mb == 0 {
         return 0.0;
@@ -1905,6 +1975,34 @@ mod tests {
         assert_eq!(tab_index_for_digit(1, 0), None);
         assert_eq!(tab_index_for_digit(0, 5), None);
         assert_eq!(tab_index_for_digit(10, 20), None);
+    }
+
+    #[test]
+    fn lipat_grup_tab_aturan() {
+        let g = |n: Option<&str>| n.map(|x| x.to_string());
+        let groups = vec![g(None), g(Some("Grup 1")), g(Some("Grup 1")), g(Some("Grup 1")), g(None), g(Some("Grup 2")), g(Some("Grup 2"))];
+        // tanpa lipat semua tampil; Grup 1 dilipat: label di
+        // anggota pertama, dua anggota lain tersembunyi
+        assert_eq!(visible_tab_indices(&groups, &[]), vec![0, 1, 2, 3, 4, 5, 6]);
+        assert_eq!(
+            visible_tab_indices(&groups, &["Grup 1".to_string()]),
+            vec![0, 1, 4, 5, 6]
+        );
+        assert_eq!(group_member_count(&groups, "Grup 1"), 3);
+        // sesi rusak: nama tidak ada/duplikat/kontrol dibuang
+        assert_eq!(
+            sanitize_collapsed_groups(
+                &["Grup 1".into(), "Grup 1".into(), "Hantu".into(), "a\nb".into()],
+                &groups,
+            ),
+            vec!["Grup 1".to_string()]
+        );
+        // Ctrl+Tab melewati tersembunyi dua arah
+        let lipat = vec!["Grup 1".to_string()];
+        assert_eq!(next_visible_index(&groups, &lipat, 1, 1), Some(4));
+        assert_eq!(next_visible_index(&groups, &lipat, 4, -1), Some(1));
+        assert_eq!(next_visible_index(&groups, &lipat, 6, 1), Some(0));
+        assert_eq!(next_visible_index(&[], &lipat, 0, 1), None);
     }
 
     #[test]

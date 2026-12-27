@@ -212,7 +212,7 @@ mod app {
             r#"(function(){{if(window.__hampaKeys)return;window.__hampaKeys=1;
 document.addEventListener('keydown',function(e){{var k=(e.key||'').toLowerCase();var c=null;
 if(e.ctrlKey&&e.shiftKey&&k==='e')c='newSekaliPakai';else if(e.ctrlKey&&e.shiftKey&&k==='n')c='newPriv';
-else if(e.ctrlKey&&e.shiftKey&&k==='t')c='reopen';else if(e.ctrlKey&&e.shiftKey&&k==='k')c='duplicate';else if(e.ctrlKey&&e.shiftKey&&k==='o')c='bookmarks';else if(e.ctrlKey&&e.shiftKey&&k==='d')c='bookmarkAll';else if(e.ctrlKey&&e.shiftKey&&k==='p')c='pin';else if(e.ctrlKey&&e.shiftKey&&k==='g')c='newGroup';
+else if(e.ctrlKey&&e.shiftKey&&k==='t')c='reopen';else if(e.ctrlKey&&e.shiftKey&&k==='k')c='duplicate';else if(e.ctrlKey&&e.shiftKey&&k==='o')c='bookmarks';else if(e.ctrlKey&&e.shiftKey&&k==='d')c='bookmarkAll';else if(e.ctrlKey&&e.shiftKey&&k==='p')c='pin';else if(e.ctrlKey&&e.shiftKey&&k==='g')c='newGroup';else if(e.ctrlKey&&e.shiftKey&&k==='l')c='toggleCollapse';
 else if(e.ctrlKey&&k==='t')c='new';else if(e.ctrlKey&&k==='w')c='close';
 else if(e.ctrlKey&&k==='tab')c=e.shiftKey?'cyclePrev':'cycle';
 else if(e.ctrlKey&&k==='l')c='addr';else if(e.ctrlKey&&k==='d')c='bookmark';
@@ -390,6 +390,9 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
         ram: u64,
         downloads: Vec<Download>,
         closed: Vec<ClosedTab>,
+        /// Nama grup tab yang dilipat: anggota selain yang
+        /// pertama tersembunyi dari tab bar, tetap hidup/tidur.
+        collapsed_groups: Vec<String>,
         proxy: EventLoopProxy<UserEvent>,
         shared_ctx: Option<WebContext>,
         hwnd: isize,
@@ -688,6 +691,11 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 restore_scroll: false,
             });
             self.active = at;
+            // Duplikat masuk grup terlipat membuka lipatannya,
+            // hasil duplikat selalu terlihat (Athena).
+            if let Some(g) = self.tabs[at].group.clone() {
+                self.collapsed_groups.retain(|c| c != &g);
+            }
             self.panel = Panel::None;
             self.layout(w, h);
             if self.tabs[at].url == HOME_URL {
@@ -746,6 +754,12 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
         fn activate(&mut self, window: &tao::window::Window, index: usize, w: f64, h: f64) {
             if index >= self.tabs.len() {
                 return;
+            }
+            // Klik label grup terlipat (anggota pertamanya) atau
+            // mengaktifkan anggota tersembunyi membuka lipatan
+            // grup itu dulu, hasilnya selalu terlihat (Athena).
+            if let Some(g) = self.tabs[index].group.clone() {
+                self.collapsed_groups.retain(|c| c != &g);
             }
             if self.active < self.tabs.len() && self.active != index {
                 self.tabs[self.active].last_active = Instant::now();
@@ -865,6 +879,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             let at = at.min(self.tabs.len());
             self.tabs.insert(at, tab);
             self.active = at;
+            self.collapsed_groups.retain(|c| c != target);
             self.layout(w, h);
             self.save_session();
         }
@@ -877,6 +892,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             if tab.group.take().is_none() {
                 return;
             }
+            self.prune_collapsed();
             self.layout(w, h);
             self.save_session();
         }
@@ -896,8 +912,66 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                     tab.group = None;
                 }
             }
+            self.prune_collapsed();
             self.layout(w, h);
             self.save_session();
+        }
+
+        /// Lipat/buka lipatan grup tab aktif (Ctrl+Shift+L /
+        /// menu). Melipat menyembunyikan anggota selain label
+        /// pertama tanpa membangunkan tab tidur dan tanpa
+        /// proses baru; tab aktif di dalam grup fokusnya pindah
+        /// ke tab terlihat terdekat kanan grup, kalau tidak ada
+        /// ke kiri. Tidak ada tab terlihat di luar grup: lipat
+        /// ditolak, tab aktif tidak boleh hilang dari tab bar.
+        fn toggle_collapse_active(&mut self, window: &tao::window::Window, w: f64, h: f64) {
+            let Some(nama) = self
+                .tabs
+                .get(self.active)
+                .and_then(|t| t.group.clone())
+            else {
+                return;
+            };
+            if self.collapsed_groups.contains(&nama) {
+                self.collapsed_groups.retain(|c| c != &nama);
+                self.layout(w, h);
+                self.save_session();
+                return;
+            }
+            let groups: Vec<Option<String>> =
+                self.tabs.iter().map(|t| t.group.clone()).collect();
+            let mut calon = self.collapsed_groups.clone();
+            calon.push(nama.clone());
+            let tampil = visible_tab_indices(&groups, &calon);
+            // Label grup sendiri tidak dihitung tab terlihat
+            // buat fokus: harus ada tab lain di luar grup.
+            let luar: Vec<usize> = tampil
+                .into_iter()
+                .filter(|i| self.tabs[*i].group.as_deref() != Some(nama.as_str()))
+                .collect();
+            if luar.is_empty() {
+                return;
+            }
+            self.collapsed_groups.push(nama.clone());
+            let aktif_di_grup =
+                self.tabs[self.active].group.as_deref() == Some(nama.as_str());
+            if aktif_di_grup {
+                let kanan = luar.iter().copied().find(|i| *i > self.active);
+                let tujuan = kanan.or_else(|| luar.last().copied()).unwrap();
+                self.activate(window, tujuan, w, h);
+            } else {
+                self.layout(w, h);
+                self.save_session();
+            }
+        }
+
+        /// Bersihkan keadaan lipat grup yang sudah tidak punya
+        /// anggota (bubarkan/keluar/tutup anggota terakhir).
+        fn prune_collapsed(&mut self) {
+            let groups: Vec<Option<String>> =
+                self.tabs.iter().map(|t| t.group.clone()).collect();
+            self.collapsed_groups =
+                sanitize_collapsed_groups(&self.collapsed_groups.clone(), &groups);
         }
 
         /// Pulihkan tab tertutup terakhir (Ctrl+Shift+T) di
@@ -954,6 +1028,9 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 restore_scroll: false,
             });
             self.active = at;
+            if let Some(g) = &self.tabs[at].group.clone() {
+                self.collapsed_groups.retain(|c| c != g);
+            }
             self.panel = Panel::None;
             self.layout(w, h);
             self.save_session();
@@ -1035,7 +1112,16 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
         fn close_other_tabs(&mut self, window: &tao::window::Window, right_only: bool, w: f64, h: f64) {
             let kinds: Vec<&str> = self.tabs.iter().map(|t| t.kind.as_str()).collect();
             let pinned: Vec<bool> = self.tabs.iter().map(|t| t.pinned).collect();
-            let targets = close_tab_targets(&kinds, &pinned, self.active, right_only);
+            let mut targets = close_tab_targets(&kinds, &pinned, self.active, right_only);
+            // Anggota grup terlipat tidak tertutup diam-diam
+            // (Athena): buka lipatan atau bubarkan grup dulu.
+            targets.retain(|i| {
+                self.tabs[*i]
+                    .group
+                    .as_ref()
+                    .map(|g| !self.collapsed_groups.contains(g))
+                    .unwrap_or(true)
+            });
             if targets.is_empty() {
                 return;
             }
@@ -1121,6 +1207,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                         },
                     })
                     .collect(),
+                collapsed_groups: self.collapsed_groups.clone(),
                 active: self
                     .tabs
                     .iter()
@@ -1363,11 +1450,25 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             let now = now_unix();
             let active_tab = self.tabs.get(self.active);
             let (panel_title, panel_rows) = self.panel_rows();
+            let groups_now: Vec<Option<String>> =
+                self.tabs.iter().map(|t| t.group.clone()).collect();
+            let tampil = visible_tab_indices(&groups_now, &self.collapsed_groups);
+            let active_tampil = tampil
+                .iter()
+                .position(|i| *i == self.active)
+                .unwrap_or(0);
             let snap = Snap {
-                tabs: self
-                    .tabs
+                tabs: tampil
                     .iter()
-                    .map(|t| TabSnap {
+                    .map(|i| {
+                        let t = &self.tabs[*i];
+                        TabSnap {
+                        real_index: *i,
+                        collapsed_count: t.group.as_ref().and_then(|g| {
+                            self.collapsed_groups
+                                .contains(g)
+                                .then(|| group_member_count(&groups_now, g))
+                        }),
                         title: t.title.clone(),
                         kind: t.kind.as_str().to_string(),
                         sleeping: t.view.is_none() && t.url != HOME_URL,
@@ -1384,9 +1485,10 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                         muted: t.muted,
                         group: t.group.clone(),
                         groupable: can_group_tab(t.kind.as_str(), &t.url, t.pinned),
+                        }
                     })
                     .collect(),
-                active: self.active,
+                active: active_tampil,
                 url: active_tab.map(|t| display_url(&t.url)).unwrap_or_default(),
                 ram_mb: self.ram,
                 ram_limit_mb: self.store.settings.memory_limit_mb,
@@ -1642,6 +1744,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             ram: 0,
             downloads: Vec::new(),
             closed: Vec::new(),
+            collapsed_groups: Vec::new(),
             proxy: proxy.clone(),
             shared_ctx: None,
             hwnd,
@@ -1707,6 +1810,22 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 }
             }
             app.active = active_new;
+            // Keadaan lipat dipulihkan; nilai rusak jadi grup
+            // terbuka. Grup terlipat yang berisi tab aktif
+            // dibuka, tab aktif tidak boleh tersembunyi (Frigg).
+            let groups_pulih: Vec<Option<String>> =
+                app.tabs.iter().map(|t| t.group.clone()).collect();
+            app.collapsed_groups = sanitize_collapsed_groups(
+                &app.store.session.collapsed_groups.clone(),
+                &groups_pulih,
+            );
+            if let Some(g) = app
+                .tabs
+                .get(app.active)
+                .and_then(|t| t.group.clone())
+            {
+                app.collapsed_groups.retain(|c| c != &g);
+            }
         }
         // WebView situs pertama dibuat sesudah event loop jalan:
         // dibuat sebelum itu gagal state 0x8007139F di Windows asli
@@ -2037,16 +2156,21 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             "newGroup" => app.new_group_active(w, h),
             "leaveGroup" => app.leave_group_active(w, h),
             "dissolveGroup" => app.dissolve_group_active(w, h),
+            "toggleCollapse" => app.toggle_collapse_active(window, w, h),
             "mute" => app.toggle_mute_active(),
             "close" => {
                 let i = app.active;
                 app.close_tab(window, i, w, h);
             }
             "cycle" | "cyclePrev" => {
+                // Ctrl+Tab melewati anggota tersembunyi grup
+                // terlipat (Athena).
                 let dir: i64 = if action == "cycle" { 1 } else { -1 };
-                let n = app.tabs.len() as i64;
-                if n > 0 {
-                    let next = (app.active as i64 + dir).rem_euclid(n) as usize;
+                let groups: Vec<Option<String>> =
+                    app.tabs.iter().map(|t| t.group.clone()).collect();
+                if let Some(next) =
+                    next_visible_index(&groups, &app.collapsed_groups, app.active, dir)
+                {
                     app.activate(window, next, w, h);
                 }
             }
@@ -2056,9 +2180,13 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 // baru, tab tidur tujuan bangun seperti diklik,
                 // beranda tidak membuat WebView2 (Athena/Fenrir).
                 let digit = action.as_bytes()[4] - b'0';
-                if let Some(index) =
-                    tab_index_for_digit(digit as u32, app.tabs.len())
-                {
+                // Ctrl+1..9 menghitung tab terlihat saja, label
+                // grup terlipat dihitung satu (Athena).
+                let groups: Vec<Option<String>> =
+                    app.tabs.iter().map(|t| t.group.clone()).collect();
+                let tampil = visible_tab_indices(&groups, &app.collapsed_groups);
+                if let Some(pos) = tab_index_for_digit(digit as u32, tampil.len()) {
+                    let index = tampil[pos];
                     if index != app.active {
                         app.activate(window, index, w, h);
                     }

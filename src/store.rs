@@ -20,6 +20,10 @@ pub struct HistoryEntry {
 pub struct Session {
     pub tabs: Vec<SessionTab>,
     pub active: usize,
+    /// Nama grup tab yang dilipat; sesi lama tanpa field ini
+    /// muat semua grup terbuka. Dibersihkan saat dipulihkan.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub collapsed_groups: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -303,6 +307,7 @@ mod tests {
         assert!(!lama.tabs[0].pinned);
         assert!(!lama.tabs[1].pinned);
         assert_eq!(lama.active, 1);
+        assert!(lama.collapsed_groups.is_empty());
         // sesi baru: pinned tersimpan dan terbaca balik
         let baru = Session {
             tabs: vec![
@@ -310,6 +315,7 @@ mod tests {
                 SessionTab { title: "B".into(), url: "https://b.com".into(), pinned: false, muted: false, group: Some("Grup 1".into()) },
             ],
             active: 0,
+            collapsed_groups: vec!["Grup 1".into()],
         };
         let json = serde_json::to_string(&baru).unwrap();
         assert!(json.contains(r#""pinned":true"#));
