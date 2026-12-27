@@ -220,6 +220,7 @@ else if(e.ctrlKey&&k==='l')c='addr';else if(e.ctrlKey&&k==='d')c='bookmark';
 else if(e.ctrlKey&&k==='h')c='history';else if(e.ctrlKey&&k==='j')c='downloads';
 else if(e.ctrlKey&&k==='f')c='find';else if(e.ctrlKey&&k==='p')c='print';else if(e.ctrlKey&&k==='m')c='mute';
 else if(e.ctrlKey&&!e.shiftKey&&!e.altKey&&!e.metaKey&&k>='1'&&k<='9')c='jump'+k;
+else if(e.key==='Escape'&&document.readyState!=='complete'&&!document.fullscreenElement)c='stop';
 else if(e.key==='F11')c='fullscreen';
 if(c){{e.preventDefault();e.stopPropagation();
 window.ipc.postMessage(JSON.stringify({{src:'tab',id:{id},cmd:'shortcut',action:c}}));}}}},true);
@@ -901,6 +902,23 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 return;
             }
             let _ = view.reload();
+        }
+
+        /// Hentikan muatan tab aktif (Esc/menu): Stop tingkat
+        /// WebView2 memutus muatan halaman ini saja, unduhan
+        /// berkas eksplisit tetap jalan (Hermod), url/judul
+        /// dan riwayat tidak berubah (Athena), beranda dan
+        /// tab tidur tidak disentuh, nol proses baru.
+        fn stop_active(&mut self) {
+            let Some(tab) = self.tabs.get(self.active) else { return };
+            if !can_stop_tab(&tab.url, tab.view.is_some()) {
+                return;
+            }
+            if let Some(view) = &tab.view {
+                unsafe {
+                    let _ = view.webview().Stop();
+                }
+            }
         }
 
         fn toggle_mute_active(&mut self) {
@@ -2300,6 +2318,15 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             "moveLeft" => app.move_active_tab(-1, w, h),
             "moveRight" => app.move_active_tab(1, w, h),
             "mute" => app.toggle_mute_active(),
+            "stop" => {
+                // Satu Esc satu tingkat teratas (Athena/Hoenir):
+                // panel terbuka ditutup dulu, baru stop muatan.
+                if app.panel != Panel::None {
+                    app.panel = Panel::None;
+                } else {
+                    app.stop_active();
+                }
+            }
             "reload" => app.reload_active(false),
             "hardReload" => app.reload_active(true),
             "close" => {

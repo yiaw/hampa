@@ -1055,6 +1055,17 @@ pub fn can_reload_tab(url: &str, has_view: bool) -> bool {
     has_view && url != HOME_URL && !url.is_empty()
 }
 
+/// Tab yang boleh dihentikan muatannya (Esc/menu, Athena/
+/// Hoenir/Hermod 27 Des 13.01): sama batas reload, hanya
+/// tab aktif yang webview-nya hidup dan bukan beranda, jadi
+/// beranda tidak membuat WebView2 baru dan tab tidur latar
+/// tidak dibangunkan. Stop tidak mengubah url/judul dan
+/// tidak dicatat riwayat; unduhan berkas eksplisit yang
+/// sudah jalan tidak ikut dibatalkan (Hermod).
+pub fn can_stop_tab(url: &str, has_view: bool) -> bool {
+    can_reload_tab(url, has_view)
+}
+
 /// Target tutup massal (tutup tab lain / tutup tab di kanan)
 /// dari tab jangkar: hanya tab sejenis dengan jangkar (aksi
 /// massal tidak menyeberang batas privat/sekali-pakai, Baldur),
@@ -2296,5 +2307,8 @@ mod tests {
         assert!(!can_reload_tab(HOME_URL, true));
         assert!(!can_reload_tab("https://contoh.id/", false));
         assert!(!can_reload_tab("", true));
+        assert!(can_stop_tab("https://contoh.id/", true));
+        assert!(!can_stop_tab(HOME_URL, true));
+        assert!(!can_stop_tab("https://contoh.id/", false));
     }
 }

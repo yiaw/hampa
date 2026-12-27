@@ -653,6 +653,7 @@ unsafe fn show_menu(hwnd: HWND, x: i32, y: i32, lang_en: bool, close_others: usi
             ("Zoom 100%".into(), "zoomReset".into(), 9),
             ("Reload\tCtrl+R".into(), "reload".into(), 23),
             ("Reload bypassing cache\tCtrl+Shift+R".into(), "hardReload".into(), 24),
+            ("Stop loading\tEsc".into(), "stop".into(), 25),
             ("Mute tab\tCtrl+M".into(), "mute".into(), 17),
             ("Move tab left\tCtrl+Shift+PageUp".into(), "moveLeft".into(), 21),
             ("Move tab right\tCtrl+Shift+PageDown".into(), "moveRight".into(), 22),
@@ -677,6 +678,7 @@ unsafe fn show_menu(hwnd: HWND, x: i32, y: i32, lang_en: bool, close_others: usi
             ("Zoom 100%".into(), "zoomReset".into(), 9),
             ("Muat ulang\tCtrl+R".into(), "reload".into(), 23),
             ("Muat ulang lewati cache\tCtrl+Shift+R".into(), "hardReload".into(), 24),
+            ("Hentikan muatan\tEsc".into(), "stop".into(), 25),
             ("Bisukan tab\tCtrl+M".into(), "mute".into(), 17),
             ("Geser tab ke kiri\tCtrl+Shift+PageUp".into(), "moveLeft".into(), 21),
             ("Geser tab ke kanan\tCtrl+Shift+PageDown".into(), "moveRight".into(), 22),
@@ -1032,7 +1034,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
         WM_KEYDOWN => {
             if wparam as u32 == 0x1B {
-                push_action(Action::PanelClose);
+                // Esc: panel dulu, baru hentikan muatan
+                // (prioritas Athena/Hoenir, diputuskan main).
+                push_action(Action::Shortcut("stop".to_string()));
                 return 0;
             }
             if let Some(action) = shortcut_for(wparam as u32) {
@@ -1096,14 +1100,15 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
                 // tetap, kolom alamat kembali ke URL.
                 let batal = SHARED.with(|cell| {
                     cell.borrow_mut().as_mut().map(|sh| {
-                        let ada = sh.rename_mode.take().is_some();
+                        let ada = sh.rename_mode.take().is_some() || sh.find_mode;
+                        sh.find_mode = false;
                         (ada, sh.snap.url.clone())
                     }).unwrap_or((false, String::new()))
                 });
                 if batal.0 {
                     SetWindowTextW(hwnd, wide(&batal.1).as_ptr());
                 } else {
-                    push_action(Action::PanelClose);
+                    push_action(Action::Shortcut("stop".to_string()));
                 }
                 return 0;
             }
