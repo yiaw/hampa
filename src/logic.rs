@@ -429,6 +429,171 @@ pub fn host_of(url: &str) -> Option<String> {
     }
 }
 
+/// Satu saran alamat dari bookmark/riwayat lokal profil aktif.
+/// `bookmarked` true bila URL yang sama ada di bookmark, juga
+/// bila entri riwayatnya yang cocok lebih dulu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AddressSuggestion {
+    pub title: String,
+    pub url: String,
+    pub bookmarked: bool,
+}
+
+/// Batas saran alamat: tampil maks 8, pindai bookmark maks
+/// 1.000 dan riwayat maks 2.000 entri terbaru per ketikan,
+/// jadi mengetik tidak pernah memindai tanpa batas.
+pub const MAX_ADDRESS_SUGGESTIONS: usize = 8;
+pub const MAX_SUGGESTION_BOOKMARK_SCAN: usize = 1000;
+pub const MAX_SUGGESTION_HISTORY_SCAN: usize = 2000;
+
+/// Kunci dedupe saran: skema+host huruf kecil, path apa adanya
+/// (huruf besar/kecil di path bisa beda halaman), garis miring
+/// ekor dibuang supaya example.com dan example.com/ satu saran.
+fn suggestion_key(url: &str) -> String {
+    let u = url.trim().trim_end_matches('/');
+    match u.find("://") {
+        Some(i) => {
+            let (scheme, rest) = u.split_at(i + 3);
+            let host_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+            format!(
+                "{}{}{}",
+                scheme.to_ascii_lowercase(),
+                rest[..host_end].to_ascii_lowercase(),
+                &rest[host_end..]
+            )
+        }
+        None => u.to_string(),
+    }
+}
+
+/// Peringkat kecocokan satu entri, kecil lebih dulu: awalan
+/// host, host mengandung, awalan judul, judul mengandung,
+/// lalu path/query mengandung. Skema tidak ikut dicocokkan,
+/// jadi mengetik "h" tidak menyarankan semua situs https.
+/// Awalan "www." di host dan skema/"www." yang diketik user
+/// sama-sama ditoleransi. None bila tidak cocok sama sekali.
+fn suggestion_rank(query: &str, title: &str, url: &str) -> Option<u8> {
+    let host = host_of(url)?;
+    let host_bare = host.strip_prefix("www.").unwrap_or(&host);
+    let q = query
+        .strip_prefix("https://")
+        .or_else(|| query.strip_prefix("http://"))
+        .unwrap_or(query);
+    let q_bare = q.strip_prefix("www.").unwrap_or(q);
+    if host.starts_with(q) || host_bare.starts_with(q_bare) {
+        return Some(0);
+    }
+    if host.contains(q) || host_bare.contains(q_bare) {
+        return Some(1);
+    }
+    // Judul baru di-lowercase kalau host tidak cocok, supaya
+    // ketikan tidak mengalokasi judul semua entri.
+    let title_lower = title.trim().to_lowercase();
+    if title_lower.starts_with(query) {
+        return Some(2);
+    }
+    if title_lower.contains(query) {
+        return Some(3);
+    }
+    // URL tanpa skema mengandung: path/query/fragmen, juga
+    // ketikan host+path utuh seperti "example.com/halaman".
+    // Skema sendiri tidak ikut, "https" tidak cocok semua.
+    let rest = url.split("://").nth(1).unwrap_or("");
+    if rest.to_ascii_lowercase().contains(q) {
+        return Some(4);
+    }
+    None
+}
+
+/// Saran alamat lokal saat mengetik di kolom alamat, dari
+/// bookmark dan riwayat profil aktif saja: tanpa jaringan,
+/// tanpa saran mesin pencari, nol proses/renderer baru.
+/// Query kosong atau spasi saja tidak menghasilkan saran;
+/// minimal 1 karakter bukan spasi. Urutan: bookmark
+/// mendahului riwayat; di dalam kelompok peringkat
+/// kecocokan (lihat suggestion_rank), riwayat seri yang
+/// terbaru dulu, bookmark seri urutan tersimpannya. URL
+/// sama tampil satu (dedupe garis miring ekor) dan entri
+/// bookmark yang menang. Hanya http/https yang disarankan.
+/// `history` urutan tersimpan lama ke baru (at_unix detik);
+/// yang dipindai maks 2.000 terbaru, bookmark maks 1.000
+/// pertama. Hasil dipotong `limit` sesudah dedupe+urut.
+/// Tab privat dan sekali pakai tidak pernah memanggil ini:
+/// pemanggil menahan saran sama sekali di tab itu, termasuk
+/// bookmark (keputusan Athena, bukan usul bookmark di privat).
+pub fn address_suggestions(
+    query: &str,
+    bookmarks: &[(&str, &str)],
+    history: &[(&str, &str, u64)],
+    limit: usize,
+) -> Vec<AddressSuggestion> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() || limit == 0 {
+        return Vec::new();
+    }
+    // (bookmarked, peringkat, at_unix, indeks asal, judul, url)
+    let mut candidates: Vec<(bool, u8, u64, usize, &str, &str)> = Vec::new();
+    for (i, (title, url)) in bookmarks
+        .iter()
+        .take(MAX_SUGGESTION_BOOKMARK_SCAN)
+        .enumerate()
+    {
+        let lower = url.to_ascii_lowercase();
+        if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+            continue;
+        }
+        if let Some(rank) = suggestion_rank(&q, title, url) {
+            candidates.push((true, rank, 0, i, title, url));
+        }
+    }
+    // Riwayat terbaru dulu supaya batas pindai memotong yang
+    // paling lama, bukan yang paling baru.
+    for (i, (title, url, at)) in history
+        .iter()
+        .rev()
+        .take(MAX_SUGGESTION_HISTORY_SCAN)
+        .enumerate()
+    {
+        let lower = url.to_ascii_lowercase();
+        if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+            continue;
+        }
+        if let Some(rank) = suggestion_rank(&q, title, url) {
+            candidates.push((false, rank, *at, i, title, url));
+        }
+    }
+    candidates.sort_by(|a, b| {
+        // Bookmark dulu, lalu peringkat; riwayat seri terbaru
+        // dulu (at besar, lalu indeks dari belakang kecil =
+        // lebih baru), bookmark seri urutan tersimpan.
+        b.0.cmp(&a.0)
+            .then(a.1.cmp(&b.1))
+            .then(if a.0 { a.3.cmp(&b.3) } else { b.2.cmp(&a.2).then(a.3.cmp(&b.3)) })
+    });
+    let mut seen: Vec<String> = Vec::new();
+    let mut out: Vec<AddressSuggestion> = Vec::new();
+    for (bookmarked, _, _, _, title, url) in candidates {
+        if out.len() >= limit {
+            break;
+        }
+        let key = suggestion_key(url);
+        if seen.contains(&key) {
+            continue;
+        }
+        seen.push(key);
+        out.push(AddressSuggestion {
+            title: if title.trim().is_empty() {
+                host_of(url).unwrap_or_else(|| url.to_string())
+            } else {
+                title.to_string()
+            },
+            url: url.to_string(),
+            bookmarked,
+        });
+    }
+    out
+}
+
 /// Domain iklan/tracker pihak ketiga umum. Titik integrasi blocking:
 /// wry tidak mengekspos WebResourceRequested, jadi daftar ini dipakai
 /// untuk memblokir navigasi main-frame + disiapkan untuk interceptor.
@@ -2892,5 +3057,176 @@ mod tests {
         assert_eq!(char_index_for_utf16(&t, 3), 3);
         assert_eq!(char_index_for_utf16(&t, 5), 4);
         assert_eq!(char_index_for_utf16(&t, 99), 4);
+    }
+
+    #[test]
+    fn saran_alamat_kosong_dan_spasi_tidak_ada() {
+        let bm = [("Example", "https://example.com")];
+        let hist = [("Example", "https://example.com", 10)];
+        assert!(address_suggestions("", &bm, &hist, 8).is_empty());
+        assert!(address_suggestions("   ", &bm, &hist, 8).is_empty());
+        assert!(address_suggestions("\t ", &bm, &hist, 8).is_empty());
+        // satu karakter bukan spasi sudah mulai menyarankan
+        assert_eq!(address_suggestions("e", &bm, &hist, 8).len(), 1);
+        assert!(address_suggestions("e", &bm, &hist, 0).is_empty());
+    }
+
+    #[test]
+    fn saran_alamat_urutan_bookmark_lalu_peringkat() {
+        // Bookmark selalu mendahului riwayat, walau peringkat
+        // riwayat lebih bagus; di dalam kelompok: awalan host
+        // > host mengandung > awalan judul > judul mengandung
+        // > path mengandung.
+        let bm = [
+            ("Judul Biasa", "https://lain.example/rust"),
+            ("Rust Lang", "https://www.rust-lang.org"),
+        ];
+        let hist = [
+            ("Path Saja", "https://situs.example/belajar-rust", 50),
+            ("Belajar Rust", "https://belajar.example", 40),
+            ("Rust Book", "https://doc.example", 30),
+            ("Komunitas", "https://forum-rust.example", 20),
+            ("Buku", "https://rust.example", 10),
+        ];
+        let out = address_suggestions("rust", &bm, &hist, 8);
+        let urls: Vec<&str> = out.iter().map(|s| s.url.as_str()).collect();
+        assert_eq!(
+            urls,
+            [
+                // bookmark: awalan host (www ditoleransi), lalu path
+                "https://www.rust-lang.org",
+                "https://lain.example/rust",
+                // riwayat: awalan host, host mengandung, awalan
+                // judul, judul mengandung, path mengandung
+                "https://rust.example",
+                "https://forum-rust.example",
+                "https://doc.example",
+                "https://belajar.example",
+                "https://situs.example/belajar-rust",
+            ]
+        );
+        assert!(out[0].bookmarked && out[1].bookmarked);
+        assert!(out[2..].iter().all(|s| !s.bookmarked));
+    }
+
+    #[test]
+    fn saran_alamat_riwayat_seri_terbaru_dulu() {
+        let hist = [
+            ("Lama", "https://sama.example/lama", 10),
+            ("Baru", "https://sama.example/baru", 99),
+            ("Tengah", "https://sama.example/tengah", 50),
+        ];
+        let out = address_suggestions("sama", &[], &hist, 8);
+        let titles: Vec<&str> = out.iter().map(|s| s.title.as_str()).collect();
+        assert_eq!(titles, ["Baru", "Tengah", "Lama"]);
+        // at_unix sama: entri tersimpan paling akhir (terbaru) dulu
+        let hist = [
+            ("Dulu", "https://sama.example/dulu", 10),
+            ("Kemudian", "https://sama.example/kemudian", 10),
+        ];
+        let out = address_suggestions("sama", &[], &hist, 8);
+        assert_eq!(out[0].title, "Kemudian");
+    }
+
+    #[test]
+    fn saran_alamat_dedupe_bookmark_menang_garis_miring_ekor() {
+        let bm = [("Tersimpan", "https://Example.com")];
+        let hist = [
+            ("Kunjungan", "https://example.com/", 99),
+            ("Kunjungan Lagi", "https://example.com", 100),
+        ];
+        let out = address_suggestions("example", &bm, &hist, 8);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].title, "Tersimpan");
+        assert_eq!(out[0].url, "https://Example.com");
+        assert!(out[0].bookmarked);
+        // path beda huruf besar/kecil bukan duplikat
+        let hist = [
+            ("A", "https://example.com/Halaman", 1),
+            ("B", "https://example.com/halaman", 2),
+        ];
+        assert_eq!(address_suggestions("example", &[], &hist, 8).len(), 2);
+    }
+
+    #[test]
+    fn saran_alamat_maks_delapan_sesudah_dedupe() {
+        let bm: Vec<(String, String)> = (0..6)
+            .map(|i| (format!("Situs {i}"), format!("https://situs{i}.example")))
+            .collect();
+        let hist: Vec<(String, String, u64)> = (0..10)
+            .map(|i| {
+                (
+                    format!("Situs H{i}"),
+                    format!("https://situs-h{i}.example"),
+                    i as u64,
+                )
+            })
+            .collect();
+        let bm_ref: Vec<(&str, &str)> =
+            bm.iter().map(|(t, u)| (t.as_str(), u.as_str())).collect();
+        let hist_ref: Vec<(&str, &str, u64)> =
+            hist.iter().map(|(t, u, a)| (t.as_str(), u.as_str(), *a)).collect();
+        let out = address_suggestions("situs", &bm_ref, &hist_ref, MAX_ADDRESS_SUGGESTIONS);
+        assert_eq!(out.len(), 8);
+        // 6 bookmark dulu, sisa 2 riwayat terbaru
+        assert!(out[..6].iter().all(|s| s.bookmarked));
+        assert_eq!(out[6].url, "https://situs-h9.example");
+        assert_eq!(out[7].url, "https://situs-h8.example");
+    }
+
+    #[test]
+    fn saran_alamat_batas_pindai_bookmark_dan_riwayat() {
+        // Bookmark ke-1.001 tidak dipindai
+        let mut bm: Vec<(String, String)> = (0..MAX_SUGGESTION_BOOKMARK_SCAN)
+            .map(|i| (format!("Lain {i}"), format!("https://lain{i}.example")))
+            .collect();
+        bm.push(("Target".into(), "https://target.example".into()));
+        let bm_ref: Vec<(&str, &str)> =
+            bm.iter().map(|(t, u)| (t.as_str(), u.as_str())).collect();
+        assert!(address_suggestions("target", &bm_ref, &[], 8).is_empty());
+        // Riwayat: hanya 2.000 terbaru dipindai, yang paling
+        // lama (satu-satunya cocok) tidak ikut
+        let mut hist: Vec<(String, String, u64)> =
+            vec![("Target".into(), "https://target.example".into(), 0)];
+        hist.extend((0..MAX_SUGGESTION_HISTORY_SCAN).map(|i| {
+            (
+                format!("Lain {i}"),
+                format!("https://lain{i}.example"),
+                (i + 1) as u64,
+            )
+        }));
+        let hist_ref: Vec<(&str, &str, u64)> =
+            hist.iter().map(|(t, u, a)| (t.as_str(), u.as_str(), *a)).collect();
+        assert!(address_suggestions("target", &[], &hist_ref, 8).is_empty());
+        // entri terbaru tetap ketemu
+        let out = address_suggestions("lain1999", &[], &hist_ref, 8);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].url, "https://lain1999.example");
+    }
+
+    #[test]
+    fn saran_alamat_skema_dan_judul_kosong() {
+        // skema yang diketik dan www ditoleransi; skema di URL
+        // tidak ikut dicocokkan ("h" bukan semua https)
+        let bm = [("", "https://www.example.com"), ("Lain", "https://lain.test")];
+        let out = address_suggestions("https://exa", &bm, &[], 8);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].title, "www.example.com");
+        assert!(address_suggestions("https", &bm, &[], 8).is_empty());
+        // ketikan host+path utuh cocok lewat peringkat url
+        let bm = [("Halaman", "https://example.com/halaman")];
+        assert_eq!(address_suggestions("example.com/ha", &bm, &[], 8).len(), 1);
+        assert_eq!(
+            address_suggestions("https://example.com/ha", &bm, &[], 8).len(),
+            1
+        );
+        // entri bukan http/https tidak disarankan
+        let hist = [
+            ("Berkas", "file:///C:/contoh.html", 3),
+            ("Skrip", "javascript:contoh()", 2),
+            ("Dalam", "hampa://beranda", 1),
+        ];
+        assert!(address_suggestions("contoh", &[], &hist, 8).is_empty());
+        assert!(address_suggestions("beranda", &[], &hist, 8).is_empty());
     }
 }

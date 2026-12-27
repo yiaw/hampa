@@ -59,6 +59,10 @@ pub enum Action {
     Shortcut(String),
     /// Ganti nama grup: (nama lama, nama baru mentah).
     RenameGroup(String, String),
+    /// Teks kolom alamat berubah oleh pengguna (ketik, hapus,
+    /// tempel, potong): main menghitung saran alamat lokal.
+    /// Perubahan programatis tidak pernah mengirim ini.
+    AddressEdited(String),
 }
 
 #[derive(Clone, Default)]
@@ -95,6 +99,10 @@ pub struct Snap {
     pub panel_rows: Vec<(String, String)>,
     pub downloads_active: usize,
     pub scale: f64,
+    /// Saran alamat (judul, url, ter-bookmark) maks 8 dari
+    /// bookmark+riwayat profil aktif, dihitung main. Kosong
+    /// di tab privat/sekali pakai dan mode cari/ganti nama.
+    pub suggestions: Vec<(String, String, bool)>,
 }
 
 impl Default for Snap {
@@ -115,6 +123,7 @@ impl Default for Snap {
             panel_rows: Vec::new(),
             downloads_active: 0,
             scale: 1.0,
+            suggestions: Vec::new(),
         }
     }
 }
@@ -126,6 +135,24 @@ struct Shared {
     edit: HWND,
     old_proc: isize,
     old_edit_proc: isize,
+    /// Daftar saran alamat native (LISTBOX popup) dibuat
+    /// sekali di install, disembunyikan sampai ada saran.
+    /// Nol proses/renderer baru, fokus tetap di EDIT.
+    list: HWND,
+    old_list_proc: isize,
+    /// Pilihan saran aktif; None = teks ketikan asli.
+    suggest_sel: Option<usize>,
+    /// Teks ketikan asli sebelum pratinjau panah, dipulihkan
+    /// Esc dan panah yang memutar kembali ke awal.
+    suggest_query: String,
+    /// Daftar boleh tampil hanya sesudah pengguna mengedit
+    /// teks; Esc/klik luar/kehilangan fokus mematikannya
+    /// supaya daftar tidak muncul lagi tanpa mengetik.
+    suggest_armed: bool,
+    /// Penekan EN_CHANGE saat teks EDIT diubah programatis
+    /// (sync URL, pratinjau panah, pulih Esc, mode cari/
+    /// ganti nama): perubahan itu bukan ketikan pengguna.
+    suppress_edit_change: bool,
     font: HFONT,
     font_big: HFONT,
     brush_field: HBRUSH,
@@ -658,6 +685,114 @@ fn push_action(action: Action) {
     });
 }
 
+/// Teks EDIT saat ini. Borrow SHARED tidak boleh dipegang
+/// pemanggil: GetWindowTextW mengirim WM_GETTEXT ke edit_proc.
+unsafe fn edit_text(edit: HWND) -> String {
+    let mut buf = [0u16; 4096];
+    let n = GetWindowTextW(edit, buf.as_mut_ptr(), buf.len() as i32);
+    String::from_utf16_lossy(&buf[..n.max(0) as usize])
+}
+
+/// Ubah teks EDIT secara programatis tanpa memicu saran:
+/// EN_CHANGE yang dikirim SetWindowTextW ditekan flag ini.
+unsafe fn set_edit_text(edit: HWND, text: &str) {
+    SHARED.with(|cell| {
+        if let Some(sh) = cell.borrow_mut().as_mut() {
+            sh.suppress_edit_change = true;
+        }
+    });
+    SetWindowTextW(edit, wide(text).as_ptr());
+    SHARED.with(|cell| {
+        if let Some(sh) = cell.borrow_mut().as_mut() {
+            sh.suppress_edit_change = false;
+        }
+    });
+}
+
+/// Sembunyikan daftar saran. disarm=true juga mematikan izin
+/// tampil sampai pengguna mengedit teks lagi (Esc, klik
+/// luar, kehilangan fokus, Enter, klik saran, mode cari/
+/// ganti nama); daftar kosong karena tidak ada yang cocok
+/// tidak perlu disarm, ketikan berikutnya menghidupkan lagi.
+unsafe fn hide_suggestions(disarm: bool) {
+    let list = SHARED.with(|cell| {
+        cell.borrow_mut().as_mut().map(|sh| {
+            if disarm {
+                sh.suggest_armed = false;
+            }
+            sh.suggest_sel = None;
+            sh.list
+        })
+    });
+    if let Some(list) = list {
+        if !list.is_null() && IsWindowVisible(list) != 0 {
+            ShowWindow(list, SW_HIDE);
+        }
+    }
+}
+
+/// Label satu baris saran: bintang bookmark, judul, url.
+/// Tab/newline judul diratakan supaya satu saran satu baris.
+fn suggestion_label(title: &str, url: &str, bookmarked: bool) -> String {
+    let clean: String = title
+        .chars()
+        .map(|c| if matches!(c, '\t' | '\r' | '\n') { ' ' } else { c })
+        .collect();
+    let star = if bookmarked { "★ " } else { "" };
+    if clean.trim().is_empty() || clean == url {
+        format!("{star}{url}")
+    } else {
+        format!("{star}{clean} — {url}")
+    }
+}
+
+/// Posisikan daftar saran tepat di bawah kolom alamat,
+/// selebar kolomnya, tinggi per item diskala. show=true
+/// menampilkannya tanpa mengambil fokus; show=false hanya
+/// memindahkan yang sudah tampil (resize). Rect sama dan
+/// sudah tampil: tidak disentuh, sync berkala tidak berkedip.
+unsafe fn layout_suggestions(hwnd: HWND, show: bool) {
+    let got = SHARED.with(|cell| {
+        cell.borrow().as_ref().map(|sh| {
+            (sh.list, sh.snap.scale, sh.snap.suggestions.len())
+        })
+    });
+    let Some((list, scale, count)) = got else { return };
+    if list.is_null() || count == 0 {
+        return;
+    }
+    let visible = IsWindowVisible(list) != 0;
+    if !show && !visible {
+        return;
+    }
+    let mut client: RECT = std::mem::zeroed();
+    GetClientRect(hwnd, &mut client);
+    let er = edit_rect(client.right, scale);
+    let mut pt = windows_sys::Win32::Foundation::POINT {
+        x: er.left,
+        y: er.bottom + s(scale, 2),
+    };
+    ClientToScreen(hwnd, &mut pt);
+    let w = (er.right - er.left).max(40);
+    let h = s(scale, 28) * count as i32 + 2;
+    if visible {
+        let mut cur: RECT = std::mem::zeroed();
+        GetWindowRect(list, &mut cur);
+        if cur.left == pt.x && cur.top == pt.y && cur.right - cur.left == w && cur.bottom - cur.top == h {
+            return;
+        }
+    }
+    SetWindowPos(
+        list,
+        HWND_TOP,
+        pt.x,
+        pt.y,
+        w,
+        h,
+        SWP_NOACTIVATE | SWP_SHOWWINDOW,
+    );
+}
+
 unsafe fn show_menu(hwnd: HWND, x: i32, y: i32, lang_en: bool, close_others: usize, close_right: usize, group_items: Vec<(String, String)>) {
     let menu = CreatePopupMenu();
     // Label tutup massal menyebut jumlah persis yang akan
@@ -1120,10 +1255,62 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             0
         }
         WM_LBUTTONDOWN => {
+            // Klik di chrome/jendela utama = klik di luar
+            // daftar saran: tutup dulu, baru kliknya jalan.
+            hide_suggestions(true);
             let x = (lparam & 0xffff) as i16 as i32;
             let y = ((lparam >> 16) & 0xffff) as i16 as i32;
             on_click(hwnd, x, y);
             0
+        }
+        WM_ACTIVATE => {
+            if (wparam & 0xffff) as u32 == WA_INACTIVE {
+                hide_suggestions(true);
+            }
+            CallWindowProcW(std::mem::transmute(old), hwnd, msg, wparam, lparam)
+        }
+        WM_COMMAND => {
+            // EN_CHANGE dari EDIT: teks berubah. Ketikan,
+            // hapus, tempel, potong, dan undo semua lewat
+            // sini; perubahan programatis ditekan flag, mode
+            // cari/ganti nama tidak pernah menyarankan.
+            let edit = SHARED.with(|cell| cell.borrow().as_ref().map(|sh| sh.edit));
+            if edit == Some(lparam as HWND)
+                && ((wparam >> 16) & 0xffff) as u32 == EN_CHANGE
+            {
+                let state = SHARED.with(|cell| {
+                    cell.borrow().as_ref().map(|sh| {
+                        (
+                            sh.suppress_edit_change,
+                            sh.find_mode || sh.rename_mode.is_some(),
+                            sh.list,
+                        )
+                    })
+                });
+                if let Some((suppress, editor_mode, list)) = state {
+                    if suppress {
+                        return 0;
+                    }
+                    if editor_mode {
+                        hide_suggestions(true);
+                        return 0;
+                    }
+                    let text = edit_text(lparam as HWND);
+                    SHARED.with(|cell| {
+                        if let Some(sh) = cell.borrow_mut().as_mut() {
+                            sh.suggest_query = text.clone();
+                            sh.suggest_sel = None;
+                            sh.suggest_armed = true;
+                        }
+                    });
+                    if !list.is_null() {
+                        SendMessageW(list, LB_SETCURSEL, usize::MAX, 0);
+                    }
+                    push_action(Action::AddressEdited(text));
+                }
+                return 0;
+            }
+            CallWindowProcW(std::mem::transmute(old), hwnd, msg, wparam, lparam)
         }
         WM_SYSKEYDOWN => {
             // Kombinasi Alt datang sebagai WM_SYSKEYDOWN, bukan
@@ -1149,7 +1336,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             }
             CallWindowProcW(std::mem::transmute(old), hwnd, msg, wparam, lparam)
         }
-        WM_CTLCOLOREDIT => {
+        WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
+            // Kolom alamat dan daftar saran sewarna palette;
+            // baris terpilih daftar memakai warna sorot sistem.
             SHARED.with(|cell| {
                 if let Some(sh) = cell.borrow().as_ref() {
                     let p = palette(sh.snap.dark);
@@ -1163,6 +1352,12 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         WM_SIZE => {
             layout_edit(hwnd);
             InvalidateRect(hwnd, std::ptr::null(), 0);
+            CallWindowProcW(std::mem::transmute(old), hwnd, msg, wparam, lparam)
+        }
+        WM_MOVE => {
+            // Jendela digeser: daftar popup ikut kolom
+            // alamat, tidak tertinggal di posisi lama.
+            layout_suggestions(hwnd, false);
             CallWindowProcW(std::mem::transmute(old), hwnd, msg, wparam, lparam)
         }
         _ => CallWindowProcW(std::mem::transmute(old), hwnd, msg, wparam, lparam),
@@ -1205,13 +1400,90 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
             return 0;
         }
     }
+    if msg == WM_KILLFOCUS {
+        // Fokus pindah (klik halaman/chrome, ganti tab):
+        // daftar saran tutup dan tidak muncul lagi sendiri.
+        // Klik saran tidak memicu ini: daftar NOACTIVATE.
+        hide_suggestions(true);
+    }
+    if msg == WM_KEYDOWN && matches!(wparam as u32, 0x26 | 0x28)
+        && !ctrl_down() && !alt_down() && !shift_down() && !meta_down()
+    {
+        // Panah atas/bawah memilih saran, memutar konsisten:
+        // teks ketikan asli -> saran 1..n -> kembali ke teks
+        // asli. Pratinjau URL pilihan di kolom alamat tanpa
+        // memicu saran baru. Daftar tidak tampil (termasuk
+        // mode cari/ganti nama): panah jatuh ke proc lama.
+        let list = SHARED.with(|cell| cell.borrow().as_ref().map(|sh| sh.list));
+        if let Some(list) = list {
+            if !list.is_null() && IsWindowVisible(list) != 0 {
+                let down = wparam as u32 == 0x28;
+                let got = SHARED.with(|cell| {
+                    cell.borrow_mut().as_mut().and_then(|sh| {
+                        if sh.find_mode || sh.rename_mode.is_some()
+                            || sh.snap.suggestions.is_empty()
+                        {
+                            return None;
+                        }
+                        let n = sh.snap.suggestions.len();
+                        let sel = match (sh.suggest_sel, down) {
+                            (None, true) => Some(0),
+                            (None, false) => Some(n - 1),
+                            (Some(i), true) if i + 1 < n => Some(i + 1),
+                            (Some(_), true) => None,
+                            (Some(0), false) => None,
+                            (Some(i), false) => Some(i - 1),
+                        };
+                        sh.suggest_sel = sel;
+                        let preview = match sel {
+                            Some(i) => sh.snap.suggestions[i].1.clone(),
+                            None => sh.suggest_query.clone(),
+                        };
+                        Some((sel, preview))
+                    })
+                });
+                if let Some((sel, preview)) = got {
+                    SendMessageW(
+                        list,
+                        LB_SETCURSEL,
+                        sel.map(|i| i as WPARAM).unwrap_or(usize::MAX),
+                        0,
+                    );
+                    set_edit_text(hwnd, &preview);
+                    let end = preview.encode_utf16().count() as isize;
+                    SendMessageW(hwnd, 0x00B1, end as WPARAM, end as LPARAM);
+                    return 0;
+                }
+            }
+        }
+    }
     if msg == WM_KEYDOWN {
         match wparam as u32 {
             0x0D => {
+                // Enter dengan saran terpilih membuka saran
+                // itu di tab aktif yang sama, tidak pernah
+                // tab baru diam-diam. Tanpa pilihan: teks
+                // ketikan seperti biasa.
+                let chosen = SHARED.with(|cell| {
+                    cell.borrow().as_ref().and_then(|sh| {
+                        if sh.find_mode || sh.rename_mode.is_some() {
+                            return None;
+                        }
+                        sh.suggest_sel
+                            .and_then(|i| sh.snap.suggestions.get(i))
+                            .map(|s| (sh.list, s.1.clone()))
+                    })
+                });
+                if let Some((list, url)) = chosen {
+                    if !list.is_null() && IsWindowVisible(list) != 0 {
+                        hide_suggestions(true);
+                        push_action(Action::Navigate(url));
+                        return 0;
+                    }
+                }
+                hide_suggestions(true);
                 // Enter: navigasi / cari
-                let mut buf = [0u16; 4096];
-                let n = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
-                let text = String::from_utf16_lossy(&buf[..n.max(0) as usize]);
+                let text = edit_text(hwnd);
                 let (find, rename) = SHARED.with(|cell| {
                     cell.borrow_mut().as_mut().map(|sh| {
                         let f = sh.find_mode;
@@ -1225,7 +1497,7 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
                     let url = SHARED.with(|cell| {
                         cell.borrow().as_ref().map(|sh| sh.snap.url.clone()).unwrap_or_default()
                     });
-                    SetWindowTextW(hwnd, wide(&url).as_ptr());
+                    set_edit_text(hwnd, &url);
                 } else if find {
                     push_action(Action::Shortcut(format!("findq:{text}")));
                 } else {
@@ -1234,6 +1506,26 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
                 return 0;
             }
             0x1B => {
+                // Esc saat daftar saran tampil: tutup daftar
+                // dan pulihkan teks ketikan asli apa adanya,
+                // bukan menghentikan muatan halaman.
+                let saran = SHARED.with(|cell| {
+                    cell.borrow().as_ref().and_then(|sh| {
+                        if sh.find_mode || sh.rename_mode.is_some() {
+                            return None;
+                        }
+                        Some((sh.list, sh.suggest_query.clone()))
+                    })
+                });
+                if let Some((list, query)) = saran {
+                    if !list.is_null() && IsWindowVisible(list) != 0 {
+                        hide_suggestions(true);
+                        set_edit_text(hwnd, &query);
+                        let end = query.encode_utf16().count() as isize;
+                        SendMessageW(hwnd, 0x00B1, end as WPARAM, end as LPARAM);
+                        return 0;
+                    }
+                }
                 // Esc saat edit nama grup: batal, nama lama
                 // tetap, kolom alamat kembali ke URL.
                 let batal = SHARED.with(|cell| {
@@ -1244,7 +1536,7 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
                     }).unwrap_or((false, String::new()))
                 });
                 if batal.0 {
-                    SetWindowTextW(hwnd, wide(&batal.1).as_ptr());
+                    set_edit_text(hwnd, &batal.1);
                 } else {
                     push_action(Action::Shortcut("stop".to_string()));
                 }
@@ -1303,6 +1595,64 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
     CallWindowProcW(std::mem::transmute(old), hwnd, msg, wparam, lparam)
 }
 
+/// Indeks saran di bawah titik mouse daftar, None bila di
+/// luar item. LB_ITEMFROMPOINT: kata tinggi bukan nol
+/// berarti titik di luar area item.
+unsafe fn suggestion_at(list: HWND, lparam: LPARAM) -> Option<usize> {
+    let r = SendMessageW(list, LB_ITEMFROMPOINT, 0, lparam) as u32;
+    if (r >> 16) != 0 {
+        return None;
+    }
+    let i = (r & 0xffff) as usize;
+    SHARED.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .and_then(|sh| (i < sh.snap.suggestions.len()).then_some(i))
+    })
+}
+
+unsafe extern "system" fn list_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let old = SHARED.with(|cell| cell.borrow().as_ref().map(|sh| sh.old_list_proc).unwrap_or(0));
+    match msg {
+        WM_MOUSEMOVE | WM_LBUTTONDOWN => {
+            // Sorot baris di bawah mouse tanpa mengambil
+            // fokus dari EDIT dan tanpa mengubah teks
+            // ketikan; Enter sesudahnya membuka baris ini.
+            if let Some(i) = suggestion_at(hwnd, lparam) {
+                let changed = SHARED.with(|cell| {
+                    cell.borrow_mut().as_mut().map(|sh| {
+                        let c = sh.suggest_sel != Some(i);
+                        sh.suggest_sel = Some(i);
+                        c
+                    }).unwrap_or(false)
+                });
+                if changed {
+                    SendMessageW(hwnd, LB_SETCURSEL, i as WPARAM, 0);
+                }
+            }
+            0
+        }
+        WM_LBUTTONUP => {
+            // Klik saran membuka di tab aktif yang sama.
+            // Tekan lalu geser keluar daftar: tidak membuka.
+            if let Some(i) = suggestion_at(hwnd, lparam) {
+                let url = SHARED.with(|cell| {
+                    cell.borrow()
+                        .as_ref()
+                        .and_then(|sh| sh.snap.suggestions.get(i).map(|s| s.1.clone()))
+                });
+                if let Some(url) = url {
+                    hide_suggestions(true);
+                    push_action(Action::Navigate(url));
+                }
+            }
+            0
+        }
+        WM_MOUSEWHEEL => 0,
+        _ => CallWindowProcW(std::mem::transmute(old), hwnd, msg, wparam, lparam),
+    }
+}
+
 unsafe fn layout_edit(hwnd: HWND) {
     // Ambil nilai dulu, lepas borrow: MoveWindow memicu pesan
     // reentrant ke edit_proc/wnd_proc yang ikut meminjam SHARED.
@@ -1314,6 +1664,9 @@ unsafe fn layout_edit(hwnd: HWND) {
         GetClientRect(hwnd, &mut client);
         let r = edit_rect(client.right, scale);
         MoveWindow(edit, r.left, r.top, (r.right - r.left).max(40), r.bottom - r.top, 1);
+        // Daftar saran yang lagi tampil ikut kolom alamat
+        // saat jendela berubah ukuran.
+        layout_suggestions(hwnd, false);
     }
 }
 
@@ -1348,6 +1701,27 @@ pub fn install(hwnd_isize: isize, scale: f64, wake: Box<dyn Fn()>) {
         );
         SendMessageW(edit, WM_SETFONT, font as WPARAM, 1);
         let old_edit_proc = SetWindowLongPtrW(edit, GWLP_WNDPROC, edit_proc as *const () as isize);
+        // Daftar saran alamat: LISTBOX popup dibuat sekali,
+        // tersembunyi, tanpa aktivasi supaya fokus tetap di
+        // EDIT saat daftar tampil/diklik. Bukan proses atau
+        // renderer baru, cuma satu kontrol native.
+        let list = CreateWindowExW(
+            WS_EX_NOACTIVATE,
+            wide("LISTBOX").as_ptr(),
+            wide("").as_ptr(),
+            WS_POPUP | WS_BORDER | LBS_NOTIFY as u32 | LBS_NOINTEGRALHEIGHT as u32,
+            0,
+            0,
+            10,
+            10,
+            hwnd,
+            0 as _,
+            GetModuleHandleW(std::ptr::null()),
+            std::ptr::null(),
+        );
+        SendMessageW(list, WM_SETFONT, font as WPARAM, 1);
+        SendMessageW(list, LB_SETITEMHEIGHT, 0, s(scale, 28) as LPARAM);
+        let old_list_proc = SetWindowLongPtrW(list, GWLP_WNDPROC, list_proc as *const () as isize);
         let old_proc = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, wnd_proc as *const () as isize);
         SHARED.with(|cell| {
             *cell.borrow_mut() = Some(Shared {
@@ -1357,6 +1731,12 @@ pub fn install(hwnd_isize: isize, scale: f64, wake: Box<dyn Fn()>) {
                 edit,
                 old_proc,
                 old_edit_proc,
+                list,
+                old_list_proc,
+                suggest_sel: None,
+                suggest_query: String::new(),
+                suggest_armed: false,
+                suppress_edit_change: false,
                 font,
                 font_big,
                 brush_field: CreateSolidBrush(palette(true).field),
@@ -1392,25 +1772,64 @@ pub fn sync(hwnd_isize: isize, snap: Snap) {
             borrow.as_mut().map(|sh| {
                 let dark_changed = sh.snap.dark != snap.dark;
                 let editing_rename = sh.rename_mode.is_some();
+                // Panel terbuka juga menutup daftar dan
+                // mematikannya, tidak muncul lagi saat panel
+                // ditutup tanpa mengetik ulang.
+                let editor_mode =
+                    editing_rename || sh.find_mode || snap.panel != Panel::None;
+                let suggestions_changed = sh.snap.suggestions != snap.suggestions;
+                if suggestions_changed {
+                    // Hasil ketikan baru: pilihan lama batal,
+                    // teks ketikan asli tetap suggest_query.
+                    sh.suggest_sel = None;
+                }
                 sh.snap = snap;
                 if dark_changed {
                     DeleteObject(sh.brush_field as _);
                     sh.brush_field = CreateSolidBrush(palette(sh.snap.dark).field);
                 }
-                (sh.edit, sh.snap.url.clone(), editing_rename)
+                (
+                    sh.edit,
+                    sh.list,
+                    sh.snap.url.clone(),
+                    editing_rename,
+                    editor_mode,
+                    suggestions_changed,
+                    sh.snap.suggestions.clone(),
+                    sh.suggest_armed,
+                    dark_changed,
+                )
             })
         });
-        if let Some((edit, url, editing_rename)) = got {
-            if !editing_rename && GetFocus() != edit {
-                let mut buf = [0u16; 4096];
-                let n = GetWindowTextW(edit, buf.as_mut_ptr(), buf.len() as i32);
-                let cur = String::from_utf16_lossy(&buf[..n.max(0) as usize]);
-                if cur != url {
-                    SetWindowTextW(edit, wide(&url).as_ptr());
-                }
+        if let Some((edit, list, url, editing_rename, editor_mode, changed, suggestions, armed, dark_changed)) = got {
+            if dark_changed && !list.is_null() && IsWindowVisible(list) != 0 {
+                InvalidateRect(list, std::ptr::null(), 1);
             }
+            if !editing_rename && GetFocus() != edit && edit_text(edit) != url {
+                set_edit_text(edit, &url);
+            }
+            if changed && !list.is_null() {
+                SendMessageW(list, LB_RESETCONTENT, 0, 0);
+                for (title, url, bookmarked) in &suggestions {
+                    let label = suggestion_label(title, url, *bookmarked);
+                    SendMessageW(list, LB_ADDSTRING, 0, wide(&label).as_ptr() as LPARAM);
+                }
+                SendMessageW(list, LB_SETCURSEL, usize::MAX, 0);
+            }
+            layout_edit(hwnd);
+            // Daftar hanya tampil sesudah pengguna mengetik,
+            // selama fokus di kolom alamat, dan tidak pernah
+            // di mode cari/ganti nama. Main sudah mengosongkan
+            // saran di tab privat/sekali pakai.
+            let focused = GetFocus() == edit;
+            if armed && focused && !editor_mode && !suggestions.is_empty() {
+                layout_suggestions(hwnd, true);
+            } else {
+                hide_suggestions(editor_mode || !focused);
+            }
+        } else {
+            layout_edit(hwnd);
         }
-        layout_edit(hwnd);
         InvalidateRect(hwnd, std::ptr::null(), 0);
     }
 }
@@ -1437,7 +1856,9 @@ pub fn set_find_mode() {
     });
     if let Some(edit) = edit {
         unsafe {
-            SetWindowTextW(edit, wide("").as_ptr());
+            // Mode cari: saran alamat tidak tampil.
+            hide_suggestions(true);
+            set_edit_text(edit, "");
             SetFocus(edit);
         }
     }
@@ -1458,7 +1879,9 @@ pub fn set_rename_mode(old: &str) {
     });
     if let Some(edit) = edit {
         unsafe {
-            SetWindowTextW(edit, wide(old).as_ptr());
+            // Mode ganti nama grup: saran alamat tidak tampil.
+            hide_suggestions(true);
+            set_edit_text(edit, old);
             SetFocus(edit);
             SendMessageW(edit, 0x00B1, 0, -1);
         }

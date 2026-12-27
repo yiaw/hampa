@@ -419,6 +419,11 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
         /// Nama grup tab yang dilipat: anggota selain yang
         /// pertama tersembunyi dari tab bar, tetap hidup/tidur.
         collapsed_groups: Vec<String>,
+        /// Saran alamat terakhir (judul, url, ter-bookmark)
+        /// buat tab `suggestions_tab`; kosong di tab privat/
+        /// sekali pakai, sesudah navigasi, dan ganti tab.
+        suggestions: Vec<(String, String, bool)>,
+        suggestions_tab: Option<u64>,
         proxy: EventLoopProxy<UserEvent>,
         shared_ctx: Option<WebContext>,
         hwnd: isize,
@@ -608,6 +613,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             h: f64,
             activate: bool,
         ) {
+            self.clear_suggestions();
             let id = self.next_id;
             self.next_id += 1;
             let (mut view, mut ctx, mut data_dir) = if activate {
@@ -782,6 +788,8 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             if index >= self.tabs.len() {
                 return;
             }
+            // Ganti tab menutup daftar saran tab sebelumnya.
+            self.clear_suggestions();
             // Klik label grup terlipat (anggota pertamanya) atau
             // mengaktifkan anggota tersembunyi membuka lipatan
             // grup itu dulu, hasilnya selalu terlihat (Athena).
@@ -1547,7 +1555,65 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             }
         }
 
+        fn clear_suggestions(&mut self) {
+            self.suggestions.clear();
+            self.suggestions_tab = None;
+        }
+
+        /// Saran alamat saat mengetik: bookmark + riwayat
+        /// profil aktif saja, lokal tanpa jaringan dan tanpa
+        /// saran mesin pencari, maks 8, pindai terbatas di
+        /// address_suggestions. Tab privat dan sekali pakai
+        /// tidak dapat saran sama sekali, termasuk bookmark
+        /// (kontrak Athena menang atas usul bookmark tetap
+        /// tampil di privat). Mode cari/ganti nama ditahan
+        /// native, tidak pernah sampai sini.
+        fn address_edited(&mut self, text: &str) {
+            let Some(tab) = self.tabs.get(self.active) else {
+                self.clear_suggestions();
+                return;
+            };
+            if tab.kind != Kind::Normal || self.panel != Panel::None {
+                self.clear_suggestions();
+                return;
+            }
+            let tab_id = tab.id;
+            // Referensi saja, tanpa kloning string, dan
+            // dibatasi batas pindai yang sama supaya ketikan
+            // tidak mengalokasi sebesar isi file data.
+            let bookmarks: Vec<(&str, &str)> = self
+                .store
+                .bookmarks
+                .iter()
+                .take(MAX_SUGGESTION_BOOKMARK_SCAN)
+                .map(|b| (b.title.as_str(), b.url.as_str()))
+                .collect();
+            let history_skip = self
+                .store
+                .history
+                .len()
+                .saturating_sub(MAX_SUGGESTION_HISTORY_SCAN);
+            let history: Vec<(&str, &str, u64)> = self
+                .store
+                .history
+                .iter()
+                .skip(history_skip)
+                .map(|h| (h.title.as_str(), h.url.as_str(), h.at_unix))
+                .collect();
+            self.suggestions = address_suggestions(
+                text,
+                &bookmarks,
+                &history,
+                MAX_ADDRESS_SUGGESTIONS,
+            )
+            .into_iter()
+            .map(|s| (s.title, s.url, s.bookmarked))
+            .collect();
+            self.suggestions_tab = Some(tab_id);
+        }
+
         fn navigate_active(&mut self, window: &tao::window::Window, input: &str, w: f64, h: f64) {
+            self.clear_suggestions();
             // view-source: skema selain http/https yang diketik
             // manual ditolak di tempat: toast singkat, tab dan
             // draft kolom alamat tidak berubah, bukan pencarian.
@@ -1906,6 +1972,20 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 panel_rows,
                 downloads_active: self.downloads.iter().filter(|d| d.state == "jalan").count(),
                 scale: self.scale,
+                // Saran hanya buat tab normal yang sama dengan
+                // yang mengetik dan tanpa panel terbuka; jalur
+                // tab baru duplikat/tempel/sumber yang tidak
+                // lewat activate ikut tertahan penjaga id ini.
+                suggestions: match active_tab {
+                    Some(tab)
+                        if tab.kind == Kind::Normal
+                            && self.panel == Panel::None
+                            && self.suggestions_tab == Some(tab.id) =>
+                    {
+                        self.suggestions.clone()
+                    }
+                    _ => Vec::new(),
+                },
             };
             native::sync(self.hwnd, snap);
         }
@@ -2145,6 +2225,8 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             downloads: Vec::new(),
             closed: Vec::new(),
             collapsed_groups: Vec::new(),
+            suggestions: Vec::new(),
+            suggestions_tab: None,
             proxy: proxy.clone(),
             shared_ctx: None,
             hwnd,
@@ -2519,6 +2601,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             Action::RenameGroup(old, new_raw) => {
                 app.rename_group_active(&old, &new_raw, w, h)
             }
+            Action::AddressEdited(text) => app.address_edited(&text),
         }
     }
 
@@ -2535,6 +2618,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             return;
         }
         if let Some(nama) = action.strip_prefix("renameGroup:") {
+            app.clear_suggestions();
             native::set_rename_mode(nama);
             return;
         }
@@ -2623,7 +2707,10 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                     app.navigate_active(window, &t, w, h);
                 }
             }
-            "find" => native::set_find_mode(),
+            "find" => {
+                app.clear_suggestions();
+                native::set_find_mode();
+            }
             "sleepOthers" => app.sleep_others(),
             "print" => {
                 if let Some(view) = app.tabs.get(app.active).and_then(|t| t.view.as_ref()) {
