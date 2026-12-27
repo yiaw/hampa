@@ -45,6 +45,8 @@ pub enum Action {
     InstallExtension,
     OpenExtensionsFolder,
     Shortcut(String),
+    /// Ganti nama grup: (nama lama, nama baru mentah).
+    RenameGroup(String, String),
 }
 
 #[derive(Clone, Default)]
@@ -116,6 +118,9 @@ struct Shared {
     font_big: HFONT,
     brush_field: HBRUSH,
     find_mode: bool,
+    /// Some(nama grup lama) selama kolom alamat dipakai
+    /// mengedit nama grup; Enter menerapkan, Esc batal.
+    rename_mode: Option<String>,
     panel_scroll: i32,
     hover: (i32, i32),
 }
@@ -819,6 +824,14 @@ unsafe fn on_click(hwnd: HWND, x: i32, y: i32) {
                                     ));
                                     group_items.push((
                                         if snap.lang_en {
+                                            format!("Rename {g}")
+                                        } else {
+                                            format!("Ganti nama {g}")
+                                        },
+                                        format!("renameGroup:{g}"),
+                                    ));
+                                    group_items.push((
+                                        if snap.lang_en {
                                             format!("Remove tab from {g}")
                                         } else {
                                             format!("Keluarkan tab dari {g}")
@@ -1031,14 +1044,21 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
                 let mut buf = [0u16; 4096];
                 let n = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
                 let text = String::from_utf16_lossy(&buf[..n.max(0) as usize]);
-                let find = SHARED.with(|cell| {
+                let (find, rename) = SHARED.with(|cell| {
                     cell.borrow_mut().as_mut().map(|sh| {
                         let f = sh.find_mode;
                         sh.find_mode = false;
-                        f
-                    }).unwrap_or(false)
+                        (f, sh.rename_mode.take())
+                    }).unwrap_or((false, None))
                 });
-                if find {
+                if let Some(old) = rename {
+                    push_action(Action::RenameGroup(old, text));
+                    // Kolom alamat kembali ke URL tab aktif.
+                    let url = SHARED.with(|cell| {
+                        cell.borrow().as_ref().map(|sh| sh.snap.url.clone()).unwrap_or_default()
+                    });
+                    SetWindowTextW(hwnd, wide(&url).as_ptr());
+                } else if find {
                     push_action(Action::Shortcut(format!("findq:{text}")));
                 } else {
                     push_action(Action::Navigate(text));
@@ -1046,7 +1066,19 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
                 return 0;
             }
             0x1B => {
-                push_action(Action::PanelClose);
+                // Esc saat edit nama grup: batal, nama lama
+                // tetap, kolom alamat kembali ke URL.
+                let batal = SHARED.with(|cell| {
+                    cell.borrow_mut().as_mut().map(|sh| {
+                        let ada = sh.rename_mode.take().is_some();
+                        (ada, sh.snap.url.clone())
+                    }).unwrap_or((false, String::new()))
+                });
+                if batal.0 {
+                    SetWindowTextW(hwnd, wide(&batal.1).as_ptr());
+                } else {
+                    push_action(Action::PanelClose);
+                }
                 return 0;
             }
             _ => {
@@ -1131,6 +1163,7 @@ pub fn install(hwnd_isize: isize, scale: f64, wake: Box<dyn Fn()>) {
                 font_big,
                 brush_field: CreateSolidBrush(palette(true).field),
                 find_mode: false,
+                rename_mode: None,
                 panel_scroll: 0,
                 hover: (-1, -1),
             });
@@ -1159,16 +1192,17 @@ pub fn sync(hwnd_isize: isize, snap: Snap) {
             let mut borrow = cell.borrow_mut();
             borrow.as_mut().map(|sh| {
                 let dark_changed = sh.snap.dark != snap.dark;
+                let editing_rename = sh.rename_mode.is_some();
                 sh.snap = snap;
                 if dark_changed {
                     DeleteObject(sh.brush_field as _);
                     sh.brush_field = CreateSolidBrush(palette(sh.snap.dark).field);
                 }
-                (sh.edit, sh.snap.url.clone())
+                (sh.edit, sh.snap.url.clone(), editing_rename)
             })
         });
-        if let Some((edit, url)) = got {
-            if GetFocus() != edit {
+        if let Some((edit, url, editing_rename)) = got {
+            if !editing_rename && GetFocus() != edit {
                 let mut buf = [0u16; 4096];
                 let n = GetWindowTextW(edit, buf.as_mut_ptr(), buf.len() as i32);
                 let cur = String::from_utf16_lossy(&buf[..n.max(0) as usize]);
@@ -1210,3 +1244,24 @@ pub fn set_find_mode() {
     }
 }
 
+
+/// Mulai edit nama grup di kolom alamat: nama lama terisi dan
+/// terseleksi, Enter menerapkan lewat Action::RenameGroup,
+/// Esc membatalkan. Nol proses/renderer baru.
+pub fn set_rename_mode(old: &str) {
+    let edit = SHARED.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        borrow.as_mut().map(|sh| {
+            sh.rename_mode = Some(old.to_string());
+            sh.find_mode = false;
+            sh.edit
+        })
+    });
+    if let Some(edit) = edit {
+        unsafe {
+            SetWindowTextW(edit, wide(old).as_ptr());
+            SetFocus(edit);
+            SendMessageW(edit, 0x00B1, 0, -1);
+        }
+    }
+}

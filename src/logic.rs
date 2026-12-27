@@ -1146,6 +1146,47 @@ pub fn group_join_index(
     if active < last { last } else { last + 1 }
 }
 
+/// Ganti nama grup tab (Athena/Set/Sigyn 27 Des 09.01).
+/// Grup diidentifikasi namanya persis, jadi nama baru yang
+/// bentrok dengan grup lain ditolak: kalau diterima dua grup
+/// menyatu diam-diam dan anggota/lipatannya tercampur. Nama
+/// kosong, cuma spasi, atau berkarakter kontrol ditolak;
+/// kelebihan panjang dipotong MAX_GROUP_NAME_CHARS sama
+/// seperti nama dari sesi. Nama sama persis sesudah trim
+/// adalah no-op yang sah. Grup terlipat ikut berganti nama.
+/// Urutan tab dan keadaan tidur tidak disentuh: nol proses
+/// atau renderer baru. None berarti ditolak, tidak ada yang
+/// berubah.
+pub fn rename_tab_group(
+    groups: &[Option<String>],
+    collapsed: &[String],
+    old: &str,
+    new_raw: &str,
+) -> Option<(Vec<Option<String>>, Vec<String>)> {
+    if group_member_count(groups, old) == 0 {
+        return None;
+    }
+    let new = sanitize_group_name(Some(new_raw))?;
+    if new != old && group_member_count(groups, &new) > 0 {
+        return None;
+    }
+    let groups = groups
+        .iter()
+        .map(|g| {
+            if g.as_deref() == Some(old) {
+                Some(new.clone())
+            } else {
+                g.clone()
+            }
+        })
+        .collect();
+    let collapsed = collapsed
+        .iter()
+        .map(|c| if c == old { new.clone() } else { c.clone() })
+        .collect();
+    Some((groups, collapsed))
+}
+
 /// Indeks tab yang tampil di tab bar sesudah grup terlipat
 /// disembunyikan (Athena/Fenrir 27 Des 08.01): anggota
 /// pertama grup terlipat tetap tampil sebagai label grup,
@@ -2046,5 +2087,34 @@ mod tests {
         assert_eq!(group_join_index(&groups, 1, "Grup 1"), 2);
         assert_eq!(group_join_index(&groups, 1, "Grup 9"), 1);
         assert_eq!(group_join_index(&groups, 2, "Grup 1"), 2);
+    }
+
+    #[test]
+    fn ganti_nama_grup_tab_aturan() {
+        let g = |n: Option<&str>| n.map(|x| x.to_string());
+        let groups = vec![g(Some("Grup 1")), g(Some("Grup 1")), g(None), g(Some("Grup 2"))];
+        let lipat = vec!["Grup 1".to_string()];
+        // ganti nama: anggota dan daftar lipat ikut, urutan sama
+        let (baru, lipat_baru) =
+            rename_tab_group(&groups, &lipat, "Grup 1", "  Kerja  ").unwrap();
+        assert_eq!(baru, vec![g(Some("Kerja")), g(Some("Kerja")), g(None), g(Some("Grup 2"))]);
+        assert_eq!(lipat_baru, vec!["Kerja".to_string()]);
+        // bentrok grup lain ditolak, tidak menyatu diam-diam
+        assert_eq!(rename_tab_group(&groups, &lipat, "Grup 1", "Grup 2"), None);
+        // kosong/spasi/kontrol ditolak
+        assert_eq!(rename_tab_group(&groups, &lipat, "Grup 1", "   "), None);
+        assert_eq!(rename_tab_group(&groups, &lipat, "Grup 1", "a\nb"), None);
+        // grup tidak ada ditolak
+        assert_eq!(rename_tab_group(&groups, &lipat, "Hantu", "Kerja"), None);
+        // nama sama sesudah trim: no-op sah
+        let (sama, _) = rename_tab_group(&groups, &lipat, "Grup 1", " Grup 1 ").unwrap();
+        assert_eq!(sama, groups);
+        // kepanjangan dipotong batas nama grup
+        let (panjang, _) =
+            rename_tab_group(&groups, &lipat, "Grup 1", &"x".repeat(40)).unwrap();
+        assert_eq!(panjang[0].as_ref().unwrap().chars().count(), MAX_GROUP_NAME_CHARS);
+        // nama otomatis berikutnya bebas memakai nama lama yang
+        // sudah ditinggalkan, dan tidak bentrok nama hasil rename
+        assert_eq!(new_group_name(&baru), Some("Grup 1".to_string()));
     }
 }

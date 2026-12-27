@@ -884,6 +884,34 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             self.save_session();
         }
 
+        /// Ganti nama grup tab aktif. Nama bentrok, kosong,
+        /// atau berkarakter kontrol ditolak tanpa mengubah
+        /// apa pun (rename_tab_group); grup terlipat ikut
+        /// berganti nama, tab tidur tidak dibangunkan, nol
+        /// proses/renderer baru.
+        fn rename_group_active(&mut self, old: &str, new_raw: &str, w: f64, h: f64) {
+            let aktif = self
+                .tabs
+                .get(self.active)
+                .and_then(|t| t.group.clone());
+            if aktif.as_deref() != Some(old) {
+                return;
+            }
+            let groups: Vec<Option<String>> =
+                self.tabs.iter().map(|t| t.group.clone()).collect();
+            let Some((baru, lipat)) =
+                rename_tab_group(&groups, &self.collapsed_groups, old, new_raw)
+            else {
+                return;
+            };
+            for (tab, g) in self.tabs.iter_mut().zip(baru) {
+                tab.group = g;
+            }
+            self.collapsed_groups = lipat;
+            self.layout(w, h);
+            self.save_session();
+        }
+
         /// Keluarkan tab aktif dari grupnya, tetap di posisi.
         /// Grup yang tab terakhirnya keluar hilang sendiri
         /// karena grup hanya label di tab anggotanya.
@@ -2128,6 +2156,9 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             }
             Action::ExportBookmarks => app.export_bookmarks_dialog(),
             Action::Shortcut(action) => shortcut_action(app, window, &action, w, h),
+            Action::RenameGroup(old, new_raw) => {
+                app.rename_group_active(&old, &new_raw, w, h)
+            }
         }
     }
 
@@ -2141,6 +2172,10 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 let _ = view.evaluate_script(&js);
                 let _ = view.focus();
             }
+            return;
+        }
+        if let Some(nama) = action.strip_prefix("renameGroup:") {
+            native::set_rename_mode(nama);
             return;
         }
         if let Some(nama) = action.strip_prefix("joinGroup:") {
