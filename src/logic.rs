@@ -93,6 +93,61 @@ pub fn normalize_input_with(input: &str, engine: &str) -> String {
     search_url(engine, s)
 }
 
+/// Hasil klasifikasi teks clipboard buat "Tempel dan jalan"
+/// (Ctrl+Shift+V/menu, Athena/Baldur/Surtur).
+#[derive(Debug, PartialEq, Eq)]
+pub enum PasteGo {
+    /// Buka URL ini di tab baru; truncated = baris terpilih
+    /// dipotong karena melewati batas, pemanggil menampilkan
+    /// toast singkat.
+    Open { url: String, truncated: bool },
+    /// Skema berbahaya: tidak ada tab, tidak jadi pencarian.
+    UnsupportedScheme,
+    /// Kosong/tidak ada baris berisi: diam.
+    Empty,
+}
+
+/// Skema yang ditolak mentah dari clipboard, beda dari address
+/// bar yang mengubahnya jadi pencarian: teks clipboard datang
+/// dari aplikasi lain, jadi javascript:/data:/file: dan
+/// sejenisnya tidak pernah dibuka dan tidak dicari.
+const PASTE_GO_BLOCKED_SCHEMES: &[&str] = &[
+    "javascript:", "data:", "file:", "vbscript:", "blob:", "view-source:",
+];
+
+/// Klasifikasi teks clipboard persis address bar
+/// (normalize_input_with mesin profil): URL/host/intranet jadi
+/// alamat, teks bebas jadi pencarian. Multi-baris: baris
+/// pertama yang tidak kosong sesudah trim, sisanya dibuang.
+/// Baris terpilih lebih dari 2048 karakter dipotong: alamat
+/// ke 2048, pencarian ke 500 (ditentukan dari hasil
+/// klasifikasi baris utuhnya, hasil sama dengan search_url
+/// berarti pencarian), lalu diklasifikasi ulang dari hasil
+/// potongannya. Batas ukuran clipboard utuh (256 KiB) dicek
+/// pembaca clipboard native sebelum menyalin, bukan di sini.
+pub fn paste_go_target(text: &str, engine: &str) -> PasteGo {
+    let Some(line) = text.lines().map(str::trim).find(|l| !l.is_empty()) else {
+        return PasteGo::Empty;
+    };
+    let lower = line.to_ascii_lowercase();
+    if PASTE_GO_BLOCKED_SCHEMES.iter().any(|s| lower.starts_with(s)) {
+        return PasteGo::UnsupportedScheme;
+    }
+    if line.chars().count() <= 2048 {
+        return PasteGo::Open {
+            url: normalize_input_with(line, engine),
+            truncated: false,
+        };
+    }
+    let is_search = normalize_input_with(line, engine) == search_url(engine, line);
+    let limit = if is_search { 500 } else { 2048 };
+    let cut: String = line.chars().take(limit).collect();
+    PasteGo::Open {
+        url: normalize_input_with(&cut, engine),
+        truncated: true,
+    }
+}
+
 /// Skema eksplisit di awal input, mis. "javascript:..." -> Some.
 /// Bentuk host:port ("localhost:8080", "myserver:8080/x",
 /// "example.com:8443") bukan skema: sesudah titik dua angka port.
@@ -972,6 +1027,36 @@ pub fn duplicate_insert_index(active: usize, tab_count: usize, pinned: &[bool]) 
         pinned_count(pinned).min(tab_count)
     } else {
         (active + 1).min(tab_count)
+    }
+}
+
+/// Posisi sisip + grup tab "Tempel dan jalan": tepat sesudah
+/// tab aktif dan masuk grup yang sama seperti duplikat,
+/// kecuali tab aktif ter-pin (mendarat sesudah grup pin,
+/// tidak ikut ter-pin, tanpa grup) dan tab aktif di grup
+/// terlipat (tab baru di luar grup, sesudah anggota terakhir
+/// grup itu supaya anggota grup tetap bersebelahan dan hasil
+/// tempel langsung terlihat tanpa membuka lipatan).
+pub fn paste_go_insert(
+    active: usize,
+    pinned: &[bool],
+    groups: &[Option<String>],
+    collapsed: &[String],
+) -> (usize, Option<String>) {
+    if pinned.get(active) == Some(&true) {
+        return (duplicate_insert_index(active, pinned.len(), pinned), None);
+    }
+    match groups.get(active).and_then(|g| g.as_ref()) {
+        Some(g) if collapsed.iter().any(|c| c == g) => {
+            let after_last = groups
+                .iter()
+                .rposition(|x| x.as_deref() == Some(g.as_str()))
+                .map(|i| i + 1)
+                .unwrap_or(active + 1);
+            (after_last.min(groups.len()), None)
+        }
+        Some(g) => ((active + 1).min(groups.len()), Some(g.clone())),
+        None => ((active + 1).min(groups.len()), None),
     }
 }
 
@@ -1869,6 +1954,144 @@ mod tests {
         assert_eq!(duplicate_insert_index(2, 3, &pinned), 3);
         // semua ter-pin: duplikat masuk di ujung
         assert_eq!(duplicate_insert_index(0, 2, &[true, true]), 2);
+    }
+
+    #[test]
+    fn tempel_dan_jalan_klasifikasi() {
+        let open = |t: &str| match paste_go_target(t, "duckduckgo") {
+            PasteGo::Open { url, truncated } => (url, truncated),
+            other => panic!("{t:?} -> {other:?}"),
+        };
+        // kosong / cuma spasi dan baris kosong: diam
+        assert_eq!(paste_go_target("", "duckduckgo"), PasteGo::Empty);
+        assert_eq!(paste_go_target("  \n\t\n ", "duckduckgo"), PasteGo::Empty);
+        // multi-baris: baris pertama berisi, sisanya dibuang
+        assert_eq!(
+            open("\n\n  example.com/path  \nbaris kedua diabaikan"),
+            ("https://example.com/path".into(), false)
+        );
+        assert_eq!(
+            open("kopi susu\nhttps://example.com"),
+            (search_url("duckduckgo", "kopi susu"), false)
+        );
+        // host intranet dan .zip tetap host seperti address bar
+        assert_eq!(open("myserver:8080/panel").0, "http://myserver:8080/panel");
+        assert_eq!(open("arsip.zip").0, "https://arsip.zip");
+        // email jadi pencarian, bukan mailto
+        assert_eq!(
+            open("user@example.com").0,
+            search_url("duckduckgo", "user@example.com")
+        );
+        // mesin profil dipakai buat pencarian
+        assert_eq!(
+            paste_go_target("kopi susu", "google"),
+            PasteGo::Open {
+                url: search_url("google", "kopi susu"),
+                truncated: false
+            }
+        );
+    }
+
+    #[test]
+    fn tempel_dan_jalan_skema_berbahaya_ditolak() {
+        for t in [
+            "javascript:alert(1)",
+            "JavaScript:alert(1)",
+            "  DATA:text/html,halo",
+            "file:///C:/rahasia.txt",
+            "File:C:\\rahasia.txt",
+            "vbscript:msgbox",
+            "VBScript:msgbox",
+            "blob:https://example.com/abc",
+            "view-source:https://example.com",
+            "VIEW-SOURCE:https://example.com",
+        ] {
+            assert_eq!(
+                paste_go_target(t, "duckduckgo"),
+                PasteGo::UnsupportedScheme,
+                "{t}"
+            );
+        }
+        // skema lain di luar daftar tetap perilaku address bar:
+        // jadi pencarian, bukan dibuka
+        assert_eq!(
+            paste_go_target("ftp://example.com/f", "duckduckgo"),
+            PasteGo::Open {
+                url: search_url("duckduckgo", "ftp://example.com/f"),
+                truncated: false
+            }
+        );
+    }
+
+    #[test]
+    fn tempel_dan_jalan_potong_baris_panjang() {
+        // URL panjang dipotong ke 2048 karakter
+        let url_panjang = format!("https://example.com/{}", "a".repeat(3000));
+        match paste_go_target(&url_panjang, "duckduckgo") {
+            PasteGo::Open { url, truncated } => {
+                assert!(truncated);
+                assert_eq!(url.chars().count(), 2048);
+                assert!(url.starts_with("https://example.com/"));
+            }
+            other => panic!("{other:?}"),
+        }
+        // teks bebas panjang dipotong ke 500 karakter sebelum
+        // jadi pencarian
+        let teks_panjang = "kopi ".repeat(600); // 3000 karakter
+        match paste_go_target(&teks_panjang, "duckduckgo") {
+            PasteGo::Open { url, truncated } => {
+                assert!(truncated);
+                let cut: String = teks_panjang.trim().chars().take(500).collect();
+                // potongan bisa berakhir spasi; normalize trim lagi
+                assert_eq!(url, search_url("duckduckgo", cut.trim()));
+            }
+            other => panic!("{other:?}"),
+        }
+        // pencarian di bawah 2048 tidak dipotong walau lewat 500
+        let teks_sedang = "kopi ".repeat(200); // 1000 karakter
+        match paste_go_target(&teks_sedang, "duckduckgo") {
+            PasteGo::Open { url, truncated } => {
+                assert!(!truncated);
+                assert_eq!(url, search_url("duckduckgo", teks_sedang.trim()));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn tempel_dan_jalan_posisi_sisip() {
+        let g = |s: &str| Some(s.to_string());
+        // biasa: tepat sesudah aktif, tanpa grup
+        assert_eq!(
+            paste_go_insert(1, &[false; 4], &[None, None, None, None], &[]),
+            (2, None)
+        );
+        // aktif ter-pin: sesudah grup pin, tidak ikut pin/grup
+        assert_eq!(
+            paste_go_insert(0, &[true, true, false], &[None, None, None], &[]),
+            (2, None)
+        );
+        // aktif di grup terbuka: masuk grup sama di kanannya
+        assert_eq!(
+            paste_go_insert(
+                1,
+                &[false; 4],
+                &[None, g("Grup 1"), g("Grup 1"), None],
+                &[]
+            ),
+            (2, g("Grup 1"))
+        );
+        // aktif di grup terlipat: di luar grup, sesudah anggota
+        // terakhir grup itu
+        assert_eq!(
+            paste_go_insert(
+                1,
+                &[false; 4],
+                &[None, g("Grup 1"), g("Grup 1"), None],
+                &["Grup 1".to_string()]
+            ),
+            (3, None)
+        );
     }
 
     #[test]

@@ -214,7 +214,7 @@ document.addEventListener('keydown',function(e){{var k=(e.key||'').toLowerCase()
 var sel=false;try{{if(ed){{if(typeof t.selectionStart==='number'&&typeof t.selectionEnd==='number')sel=t.selectionStart!==t.selectionEnd;else{{var gs=window.getSelection&&window.getSelection();sel=!!(gs&&gs.toString());}}}}}}catch(_){{sel=false;}}
 if(e.altKey&&!e.ctrlKey&&!e.shiftKey&&!e.metaKey&&!(e.getModifierState&&e.getModifierState('AltGraph'))&&!ed&&(k==='arrowleft'||k==='arrowright'))c=k==='arrowleft'?'back':'forward';
 else if(e.ctrlKey&&e.shiftKey&&k==='e')c='newSekaliPakai';else if(e.ctrlKey&&e.shiftKey&&k==='n')c='newPriv';
-else if(e.ctrlKey&&e.shiftKey&&k==='t')c='reopen';else if(e.ctrlKey&&e.shiftKey&&k==='c'&&!sel)c='copyAddress';else if(e.ctrlKey&&e.shiftKey&&k==='k')c='duplicate';else if(e.ctrlKey&&e.shiftKey&&k==='o')c='bookmarks';else if(e.ctrlKey&&e.shiftKey&&k==='d')c='bookmarkAll';else if(e.ctrlKey&&e.shiftKey&&k==='p')c='pin';else if(e.ctrlKey&&e.shiftKey&&k==='g')c='newGroup';else if(e.ctrlKey&&e.shiftKey&&k==='l')c='toggleCollapse';else if(e.ctrlKey&&e.shiftKey&&k==='pageup')c='moveLeft';else if(e.ctrlKey&&e.shiftKey&&k==='pagedown')c='moveRight';
+else if(e.ctrlKey&&e.shiftKey&&k==='t')c='reopen';else if(e.ctrlKey&&e.shiftKey&&k==='c'&&!sel)c='copyAddress';else if(e.ctrlKey&&e.shiftKey&&k==='v'&&!ed)c='pasteGo';else if(e.ctrlKey&&e.shiftKey&&k==='k')c='duplicate';else if(e.ctrlKey&&e.shiftKey&&k==='o')c='bookmarks';else if(e.ctrlKey&&e.shiftKey&&k==='d')c='bookmarkAll';else if(e.ctrlKey&&e.shiftKey&&k==='p')c='pin';else if(e.ctrlKey&&e.shiftKey&&k==='g')c='newGroup';else if(e.ctrlKey&&e.shiftKey&&k==='l')c='toggleCollapse';else if(e.ctrlKey&&e.shiftKey&&k==='pageup')c='moveLeft';else if(e.ctrlKey&&e.shiftKey&&k==='pagedown')c='moveRight';
 else if(e.ctrlKey&&!e.shiftKey&&!e.altKey&&!e.metaKey&&k==='pageup')c='cyclePrev';else if(e.ctrlKey&&!e.shiftKey&&!e.altKey&&!e.metaKey&&k==='pagedown')c='cycle';
 else if(e.ctrlKey&&e.shiftKey&&k==='r')c='hardReload';else if(e.ctrlKey&&k==='r')c='reload';else if(k==='f5')c=e.ctrlKey?'hardReload':'reload';
 else if(e.ctrlKey&&k==='t')c='new';else if(e.ctrlKey&&k==='w')c='close';
@@ -969,6 +969,102 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                         "Address copied"
                     } else {
                         "Alamat tersalin"
+                    },
+                );
+            }
+        }
+
+        /// Tempel dan jalan (Ctrl+Shift+V/menu, Athena/Baldur/
+        /// Surtur): baca teks clipboard Windows, klasifikasikan
+        /// persis address bar, buka tab baru tepat sesudah tab
+        /// aktif. Jenis mengikuti tab aktif: privat tetap
+        /// privat, sekali pakai dapat folder barunya sendiri
+        /// lewat make_view, beranda jadi normal, tab ter-pin
+        /// tidak ikut ter-pin. Grup mengikuti paste_go_insert.
+        /// Clipboard kosong/bukan teks/tidak terbaca/terlalu
+        /// besar: diam, tidak ada tab, clipboard tidak diubah.
+        /// Skema berbahaya ditolak dengan toast, tidak jadi
+        /// pencarian. Baris panjang dipotong dengan toast.
+        /// Riwayat seperti navigasi biasa (skip_history_once
+        /// false; privat/sekali pakai memang tidak dicatat
+        /// jalur Loaded), isi clipboard mentah tidak ditulis
+        /// ke log.
+        fn paste_go_active(&mut self, window: &tao::window::Window, w: f64, h: f64) {
+            let Some(text) = native::read_clipboard_text(self.hwnd) else { return };
+            let lang_en = self.store.settings.lang == "en";
+            let (url, truncated) =
+                match paste_go_target(&text, &self.store.settings.search_engine) {
+                    PasteGo::Empty => return,
+                    PasteGo::UnsupportedScheme => {
+                        native::show_toast(
+                            self.hwnd,
+                            if lang_en { "Unsupported scheme" } else { "Skema tidak didukung" },
+                        );
+                        return;
+                    }
+                    PasteGo::Open { url, truncated } => (url, truncated),
+                };
+            let Some(src) = self.tabs.get(self.active) else { return };
+            // Beranda normal jadi tab normal; tab privat/sekali
+            // pakai yang lagi di beranda tetap jenisnya, batas
+            // privat tidak menyeberang cuma karena di beranda.
+            let kind = if src.url == HOME_URL && src.kind == Kind::Normal {
+                Kind::Normal
+            } else {
+                src.kind
+            };
+            let pinned: Vec<bool> = self.tabs.iter().map(|t| t.pinned).collect();
+            let groups: Vec<Option<String>> =
+                self.tabs.iter().map(|t| t.group.clone()).collect();
+            let (at, group) =
+                paste_go_insert(self.active, &pinned, &groups, &self.collapsed_groups);
+            let zoom = self.zoom_for_tab(kind, &url, 1.0, true);
+            let id = self.next_id;
+            self.next_id += 1;
+            let (view, ctx, data_dir) = self.make_view(window, id, kind, &url, w, h);
+            if let Some(view) = &view {
+                let _ = view.zoom(zoom);
+            }
+            let title = if url == HOME_URL {
+                "Tab baru".to_string()
+            } else {
+                host_of(&url).unwrap_or_else(|| url.clone())
+            };
+            self.tabs.insert(at, Tab {
+                id,
+                kind,
+                title,
+                url,
+                view,
+                ctx,
+                data_dir,
+                created: now_unix(),
+                last_active: Instant::now(),
+                zoom,
+                skip_history_once: false,
+                pinned: false,
+                group,
+                muted: false,
+                busy: false,
+                scroll_y: 0.0,
+                restore_scroll: false,
+            });
+            self.active = at;
+            self.panel = Panel::None;
+            self.layout(w, h);
+            if self.tabs[at].url == HOME_URL {
+                native::focus_addr(false);
+            } else if let Some(view) = &self.tabs[at].view {
+                let _ = view.focus();
+            }
+            self.save_session();
+            if truncated {
+                native::show_toast(
+                    self.hwnd,
+                    if lang_en {
+                        "Clipboard text truncated"
+                    } else {
+                        "Teks clipboard dipotong"
                     },
                 );
             }
@@ -2375,6 +2471,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             "back" => app.history_nav_active(true),
             "forward" => app.history_nav_active(false),
             "copyAddress" => app.copy_address_active(),
+            "pasteGo" => app.paste_go_active(window, w, h),
             "reload" => app.reload_active(false),
             "hardReload" => app.reload_active(true),
             "close" => {

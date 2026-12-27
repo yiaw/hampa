@@ -11,11 +11,12 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+    CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable,
+    OpenClipboard, SetClipboardData,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Memory::{
-    GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE,
+    GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
 };
 use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
 use windows_sys::Win32::System::SystemInformation::GetLocalTime;
@@ -688,6 +689,7 @@ unsafe fn show_menu(hwnd: HWND, x: i32, y: i32, lang_en: bool, close_others: usi
             ("Reload bypassing cache\tCtrl+Shift+R".into(), "hardReload".into(), 24),
             ("Stop loading\tEsc".into(), "stop".into(), 25),
             ("Copy address\tCtrl+Shift+C".into(), "copyAddress".into(), 26),
+            ("Paste and go\tCtrl+Shift+V".into(), "pasteGo".into(), 29),
             ("Mute tab\tCtrl+M".into(), "mute".into(), 17),
             ("Previous tab\tCtrl+PageUp".into(), "cyclePrev".into(), 27),
             ("Next tab\tCtrl+PageDown".into(), "cycle".into(), 28),
@@ -716,6 +718,7 @@ unsafe fn show_menu(hwnd: HWND, x: i32, y: i32, lang_en: bool, close_others: usi
             ("Muat ulang lewati cache\tCtrl+Shift+R".into(), "hardReload".into(), 24),
             ("Hentikan muatan\tEsc".into(), "stop".into(), 25),
             ("Salin alamat\tCtrl+Shift+C".into(), "copyAddress".into(), 26),
+            ("Tempel dan jalan\tCtrl+Shift+V".into(), "pasteGo".into(), 29),
             ("Bisukan tab\tCtrl+M".into(), "mute".into(), 17),
             ("Tab sebelumnya\tCtrl+PageUp".into(), "cyclePrev".into(), 27),
             ("Tab berikutnya\tCtrl+PageDown".into(), "cycle".into(), 28),
@@ -1012,6 +1015,7 @@ fn shortcut_for(vk: u32) -> Option<&'static str> {
         (0x54, true) => Some("reopen"),
         (0x4F, true) => Some("bookmarks"),
         (0x43, true) => Some("copyAddress"), // Ctrl+Shift+C
+        (0x56, true) => Some("pasteGo"),     // Ctrl+Shift+V
         (0x4B, true) => Some("duplicate"),
         (0x50, true) => Some("pin"),
         (0x47, true) => Some("newGroup"),
@@ -1252,6 +1256,17 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
                         }
                         _ => {
                             if let Some(action) = shortcut_for(wparam as u32) {
+                                if action == "pasteGo" {
+                                    // Editor fokus (kolom alamat,
+                                    // ganti nama grup, kolom
+                                    // cari — satu EDIT yang sama):
+                                    // Ctrl+Shift+V tetap tempel
+                                    // biasa (WM_PASTE), tidak
+                                    // dibajak jadi tempel-dan-
+                                    // jalan. Menu tetap jalan.
+                                    SendMessageW(hwnd, 0x0302, 0, 0);
+                                    return 0;
+                                }
                                 if action == "copyAddress" {
                                     // Editor fokus dengan teks
                                     // terpilih: Ctrl+Shift+C tetap
@@ -1474,6 +1489,48 @@ pub fn copy_to_clipboard(hwnd_isize: isize, text: &str) -> bool {
         }
         CloseClipboard();
         true
+    }
+}
+
+/// Baca teks clipboard Windows (CF_UNICODETEXT) di proses
+/// sendiri, nol proses baru. Clipboard tidak diubah sama
+/// sekali saat membaca: tidak ada EmptyClipboard/
+/// SetClipboardData di jalur ini. Kosong, bukan teks, tidak
+/// terbaca, atau lebih dari 256 KiB (dicek GlobalSize sebelum
+/// menyalin) semuanya None dan pemanggil diam. Clipboard
+/// ditutup segera sesudah salin, apa pun hasilnya.
+pub fn read_clipboard_text(hwnd_isize: isize) -> Option<String> {
+    unsafe {
+        if OpenClipboard(hwnd_isize as HWND) == 0 {
+            return None;
+        }
+        let text = (|| {
+            if IsClipboardFormatAvailable(CF_UNICODETEXT as u32) == 0 {
+                return None;
+            }
+            let hmem = GetClipboardData(CF_UNICODETEXT as u32);
+            if hmem.is_null() {
+                return None;
+            }
+            // Batas 256 KiB teks; +2 buat terminator NUL UTF-16
+            // supaya teks tepat 256 KiB tetap diterima.
+            let bytes = GlobalSize(hmem);
+            if bytes == 0 || bytes > 256 * 1024 + 2 {
+                return None;
+            }
+            let ptr = GlobalLock(hmem) as *const u16;
+            if ptr.is_null() {
+                return None;
+            }
+            let units = bytes / 2;
+            let slice = std::slice::from_raw_parts(ptr, units);
+            let end = slice.iter().position(|u| *u == 0).unwrap_or(units);
+            let text = String::from_utf16_lossy(&slice[..end]);
+            GlobalUnlock(hmem);
+            Some(text)
+        })();
+        CloseClipboard();
+        text
     }
 }
 
