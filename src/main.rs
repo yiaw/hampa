@@ -781,6 +781,20 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
         tab_search_query: String,
         tab_search_indices: Vec<usize>,
         tab_search_ids: Vec<u64>,
+        /// Mode baca: dokumen hasil ekstraksi tab
+        /// `reader_tab` pada URL `reader_url`, memori saja
+        /// dan dibersihkan saat panel ditutup/diganti, ganti
+        /// tab, atau tab itu navigasi. Tidak pernah masuk
+        /// riwayat/sesi/cache/log/disk, termasuk tab privat
+        /// dan Sekali Pakai. `reader_pending` = (token, id
+        /// tab, URL) permintaan yang sedang terbang;
+        /// `reader_unavailable` label jujur tidak tersedia.
+        reader_doc: Option<ReaderDoc>,
+        reader_tab: Option<u64>,
+        reader_url: String,
+        reader_pending: Option<(u64, u64, String)>,
+        reader_unavailable: bool,
+        reader_seq: u64,
         /// Cache favicon memori profil aktif, tab normal saja.
         favicon_cache: FaviconCache,
         profile: String,
@@ -1960,16 +1974,86 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             self.tab_search_ids.clear();
         }
 
+        fn clear_reader(&mut self) {
+            self.reader_doc = None;
+            self.reader_tab = None;
+            self.reader_url.clear();
+            self.reader_pending = None;
+            self.reader_unavailable = false;
+        }
+
         /// Satu pintu ganti panel: meninggalkan panel cari
         /// tab (tutup atau diganti panel lain) selalu
-        /// membersihkan kueri dan peta barisnya dari memori.
+        /// membersihkan kueri dan peta barisnya dari memori;
+        /// meninggalkan mode baca membersihkan dokumen,
+        /// permintaan pending, dan label tidak tersedianya.
         /// Pemulihan teks bilah alamat ke URL tab aktif
         /// dikerjakan native::sync saat transisi panelnya.
         fn set_panel(&mut self, panel: Panel) {
             if self.panel == Panel::Tabs && panel != Panel::Tabs {
                 self.clear_tab_search();
             }
+            if self.panel == Panel::Reader && panel != Panel::Reader {
+                self.clear_reader();
+            }
             self.panel = panel;
+        }
+
+        /// Buka mode baca dari menu (tanpa shortcut tab
+        /// baru): ekstraksi hanya sekarang, dari DOM tab
+        /// aktif yang sudah termuat, script di-evaluate ke
+        /// webview yang sama (nol renderer/proses baru,
+        /// tanpa unduh ulang, halaman tidak diubah). Beranda
+        /// native/tab tanpa webview jujur tidak tersedia dan
+        /// tidak pernah membuat WebView2. Hasil balik lewat
+        /// IPC divalidasi token + id tab + URL saat meminta.
+        fn open_reader(&mut self) {
+            self.clear_reader();
+            self.clear_tab_search();
+            self.clear_suggestions();
+            let Some(tab) = self.tabs.get(self.active) else {
+                self.reader_unavailable = true;
+                self.panel = Panel::Reader;
+                return;
+            };
+            let (id, url) = (tab.id, tab.url.clone());
+            self.reader_tab = Some(id);
+            self.reader_url = url.clone();
+            self.panel = Panel::Reader;
+            native::focus_main(self.hwnd);
+            if url == HOME_URL || tab.view.is_none() {
+                self.reader_unavailable = true;
+                return;
+            }
+            self.reader_seq += 1;
+            let token = self.reader_seq;
+            self.reader_pending = Some((token, id, url));
+            let script = reader_extract_script(id, token);
+            let ok = self
+                .tabs
+                .get(self.active)
+                .and_then(|t| t.view.as_ref())
+                .map(|view| view.evaluate_script(&script).is_ok())
+                .unwrap_or(false);
+            if !ok {
+                self.reader_pending = None;
+                self.reader_unavailable = true;
+            }
+        }
+
+        /// Tutup mode baca dan kembalikan fokus ke halaman
+        /// asal (posisi scroll halaman tidak pernah diubah
+        /// panel) atau kolom alamat di beranda native.
+        fn close_reader(&mut self) {
+            self.close_panel();
+            match self.tabs.get(self.active) {
+                Some(tab) if tab.url != HOME_URL && tab.view.is_some() => {
+                    if let Some(view) = &tab.view {
+                        let _ = view.focus();
+                    }
+                }
+                _ => native::focus_addr(false),
+            }
         }
 
         fn close_panel(&mut self) {
@@ -1984,6 +2068,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
         fn open_tab_search(&mut self) {
             self.clear_suggestions();
             self.clear_tab_search();
+            self.clear_reader();
             self.panel = Panel::Tabs;
             native::begin_tab_search();
         }
@@ -2647,6 +2732,64 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                         .collect();
                     (title, rows)
                 }
+                Panel::Reader => {
+                    // Baris = (teks, jenis blok) buat lukisan
+                    // membungkus native; klik baris tidak
+                    // navigasi. Judul dokumen baris pertama,
+                    // penanda terpotong baris terakhir.
+                    let title = if en { "Reader mode" } else { "Mode baca" }.into();
+                    if self.reader_unavailable {
+                        return (
+                            title,
+                            vec![(
+                                if en {
+                                    "Reader mode is not available on this page".into()
+                                } else {
+                                    "Mode baca tidak tersedia di halaman ini".into()
+                                },
+                                "note".into(),
+                            )],
+                        );
+                    }
+                    let Some(doc) = &self.reader_doc else {
+                        return (
+                            title,
+                            vec![(
+                                if en {
+                                    "Reading this page…".into()
+                                } else {
+                                    "Membaca halaman ini…".into()
+                                },
+                                "note".into(),
+                            )],
+                        );
+                    };
+                    let mut rows: Vec<(String, String)> = Vec::new();
+                    // Judul yang sama persis dengan blok
+                    // pertama tidak ditampilkan dobel.
+                    if !doc.title.is_empty()
+                        && doc.blocks.first().map(|b| b.text.as_str())
+                            != Some(doc.title.as_str())
+                    {
+                        rows.push((doc.title.clone(), "title".into()));
+                    }
+                    rows.extend(
+                        doc.blocks
+                            .iter()
+                            .map(|b| (b.text.clone(), b.kind.clone())),
+                    );
+                    if doc.truncated {
+                        rows.push((
+                            if en {
+                                "Content truncated at the reader mode limit.".into()
+                            } else {
+                                "Isi terpotong pada batas mode baca.".into()
+                            },
+                            "note".into(),
+                        ));
+                    }
+                    (title, rows)
+                }
                 Panel::None => (String::new(), Vec::new()),
             }
         }
@@ -3099,6 +3242,12 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             tab_search_query: String::new(),
             tab_search_indices: Vec::new(),
             tab_search_ids: Vec::new(),
+            reader_doc: None,
+            reader_tab: None,
+            reader_url: String::new(),
+            reader_pending: None,
+            reader_unavailable: false,
+            reader_seq: 0,
             favicon_cache: FaviconCache::default(),
             profile: profile_name(),
             restoring: true,
@@ -3379,6 +3528,24 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 if save_lru {
                     app.store.save_settings();
                 }
+                // Tab mode baca navigasi ke URL lain (redirect
+                // halaman sendiri termasuk): isi lama basi,
+                // dibersihkan dan panel jujur tidak tersedia.
+                // Navigasi yang sama persis tidak mengganggu.
+                if app.panel == Panel::Reader && app.reader_tab == Some(id) {
+                    let sekarang = app
+                        .tabs
+                        .iter()
+                        .find(|t| t.id == id)
+                        .map(|t| t.url.clone())
+                        .unwrap_or_default();
+                    if sekarang != app.reader_url {
+                        app.reader_doc = None;
+                        app.reader_pending = None;
+                        app.reader_unavailable = true;
+                        app.reader_url = sekarang;
+                    }
+                }
             }
             UserEvent::Title(id, title) => {
                 if let Some(tab) = app.tabs.iter_mut().find(|t| t.id == id) {
@@ -3512,8 +3679,53 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 }
             }
             UserEvent::Ipc(body) => {
+                // Payload IPC sah (shortcut/state/mode baca)
+                // semuanya di bawah batas mode baca; yang
+                // lebih besar ditolak sebelum parse apa pun.
+                if body.len() > READER_MAX_PAYLOAD_BYTES {
+                    return;
+                }
                 if let Ok(v) = serde_json::from_str::<Value>(&body) {
-                    if v.get("cmd").and_then(|c| c.as_str()) == Some("state") {
+                    if v.get("cmd").and_then(|c| c.as_str()) == Some("reader") {
+                        // Hasil ekstraksi mode baca: parse +
+                        // sanitasi + batas di logic.rs, lalu
+                        // token/id tab/URL harus masih sama
+                        // persis dengan permintaan pending dan
+                        // tab aktif. Basi dibuang; token cocok
+                        // tapi URL sudah berubah jadi label
+                        // tidak tersedia, bukan panel menggantung.
+                        if let Some((id, token, doc)) = parse_reader_payload(&body) {
+                            let pending = app
+                                .reader_pending
+                                .as_ref()
+                                .map(|(t, i, u)| (*t, *i, u.as_str()));
+                            let (active_id, active_url) = app
+                                .tabs
+                                .get(app.active)
+                                .map(|t| (t.id, t.url.as_str()))
+                                .unwrap_or((0, ""));
+                            if app.panel == Panel::Reader
+                                && reader_result_current(
+                                    pending, id, token, active_id, active_url,
+                                )
+                            {
+                                app.reader_pending = None;
+                                if reader_available(&doc) {
+                                    app.reader_doc = Some(doc);
+                                    app.reader_unavailable = false;
+                                } else {
+                                    app.reader_doc = None;
+                                    app.reader_unavailable = true;
+                                }
+                            } else if app.panel == Panel::Reader
+                                && pending.map(|(t, i, _)| (t, i)) == Some((token, id))
+                            {
+                                app.reader_pending = None;
+                                app.reader_doc = None;
+                                app.reader_unavailable = true;
+                            }
+                        }
+                    } else if v.get("cmd").and_then(|c| c.as_str()) == Some("state") {
                         let id = v.get("id").and_then(|x| x.as_u64()).unwrap_or(0);
                         if let Some(tab) = app.tabs.iter_mut().find(|t| t.id == id) {
                             tab.busy = v.get("busy").and_then(|x| x.as_bool()).unwrap_or(false);
@@ -3584,12 +3796,18 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 Panel::Settings => app.cycle_setting(i),
                 Panel::Extensions => app.toggle_extension_row(i),
                 Panel::Tabs => app.click_tab_search_row(window, i, w, h),
+                // Klik isi mode baca tidak navigasi.
+                Panel::Reader => {}
                 _ => {}
             },
             Action::PanelClose => {
-                app.close_panel();
-                if app.tabs.get(app.active).map(|t| t.url == HOME_URL).unwrap_or(false) {
-                    native::focus_addr(false);
+                if app.panel == Panel::Reader {
+                    app.close_reader();
+                } else {
+                    app.close_panel();
+                    if app.tabs.get(app.active).map(|t| t.url == HOME_URL).unwrap_or(false) {
+                        native::focus_addr(false);
+                    }
                 }
             }
             Action::ImportBookmarks => app.import_bookmarks_dialog(),
@@ -3652,7 +3870,10 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             "stop" => {
                 // Satu Esc satu tingkat teratas (Athena/Hoenir):
                 // panel terbuka ditutup dulu, baru stop muatan.
-                if app.panel != Panel::None {
+                // Mode baca kembali fokus ke halaman asal.
+                if app.panel == Panel::Reader {
+                    app.close_reader();
+                } else if app.panel != Panel::None {
                     app.close_panel();
                 } else {
                     app.stop_active();
@@ -3712,6 +3933,8 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             "extensions" => app.set_panel(Panel::Extensions),
             // Menu saja, sengaja tanpa shortcut keyboard.
             "tabSearch" => app.open_tab_search(),
+            // Menu saja, tanpa shortcut tab baru.
+            "reader" => app.open_reader(),
             "translate" => {
                 let url = app.tabs.get(app.active).map(|t| t.url.clone()).unwrap_or_default();
                 if let Some(t) = translate_url(&url, &app.store.settings.lang) {

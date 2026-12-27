@@ -38,6 +38,11 @@ pub enum Panel {
     /// Cari tab terbuka: bilah alamat jadi kolom saring,
     /// baris panel daftar tab sejenis tab aktif.
     Tabs,
+    /// Mode baca: overlay native judul + blok teks polos
+    /// hasil ekstraksi DOM tab aktif. Halaman asal tidak
+    /// diubah, klik baris tidak navigasi, Esc/tombol tutup
+    /// kembali ke halaman asal di posisi scroll yang sama.
+    Reader,
 }
 
 #[derive(Clone, Debug)]
@@ -164,6 +169,11 @@ struct Shared {
     font_big: HFONT,
     brush_field: HBRUSH,
     find_mode: bool,
+    /// Gulir maksimum panel mode baca hasil ukur lukisan
+    /// terakhir (tinggi isi membungkus tidak tetap), dipakai
+    /// roda mouse dan tombol gulir. Cell karena paint
+    /// memegang &Shared.
+    reader_scroll_max: std::cell::Cell<i32>,
     /// Some(nama grup lama) selama kolom alamat dipakai
     /// mengedit nama grup; Enter menerapkan, Esc batal.
     rename_mode: Option<String>,
@@ -578,7 +588,7 @@ unsafe fn paint(hwnd: HWND, sh: &Shared) {
     text(mem, &rects[7], "⋮", p.fg, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
 
     if snap.panel != Panel::None {
-        paint_panel(mem, w, h, snap, &p, sh.panel_scroll, sh.hover);
+        paint_panel(mem, w, h, sh, &p);
     } else if snap.home_active {
         paint_home(mem, w, h, sh, &p);
     }
@@ -699,7 +709,101 @@ unsafe fn paint_home(hdc: HDC, w: i32, h: i32, sh: &Shared, p: &Palette) {
     }
 }
 
-unsafe fn paint_panel(hdc: HDC, w: i32, h: i32, snap: &Snap, p: &Palette, scroll: i32, hover: (i32, i32)) {
+/// Tinggi teks membungkus pada lebar kolom mode baca,
+/// diukur DrawText DT_CALCRECT dengan font yang sedang
+/// terpilih di hdc.
+unsafe fn wrapped_text_height(hdc: HDC, width: i32, txt: &str) -> i32 {
+    let mut r = RECT { left: 0, top: 0, right: width.max(1), bottom: 0 };
+    let mut wide_txt = wide(txt);
+    DrawTextW(
+        hdc,
+        wide_txt.as_mut_ptr(),
+        -1,
+        &mut r,
+        DT_WORDBREAK | DT_CALCRECT | DT_NOPREFIX,
+    );
+    (r.bottom - r.top).max(1)
+}
+
+/// Lukisan mode baca: kolom tengah maks 760, judul besar,
+/// blok teks membungkus utuh (tidak dipotong satu baris
+/// seperti panel daftar). Baris panel = (teks, jenis):
+/// title/h1 font besar, h2/h3 aksen, li berpenanda titik,
+/// blockquote garis kiri + redup, pre redup, note redup.
+/// Semua teks polos dari host yang sudah disanitasi; tidak
+/// ada HTML yang digambar. Gulir maksimum hasil ukur
+/// disimpan buat roda mouse/tombol gulir.
+unsafe fn paint_reader(hdc: HDC, w: i32, h: i32, sh: &Shared, p: &Palette) {
+    let snap = &sh.snap;
+    let scale = snap.scale;
+    let area = RECT { left: 0, top: CHROME_H, right: w, bottom: h };
+    fill(hdc, &area, p.bg2);
+    let title_r = RECT { left: s(scale, 24), top: CHROME_H + s(scale, 12), right: w - s(scale, 80), bottom: CHROME_H + s(scale, 48) };
+    text(hdc, &title_r, &snap.panel_title, p.fg, DT_SINGLELINE | DT_VCENTER);
+    let close_r = RECT { left: w - s(scale, 64), top: CHROME_H + s(scale, 12), right: w - s(scale, 24), bottom: CHROME_H + s(scale, 48) };
+    text(hdc, &close_r, "×", p.muted, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
+
+    let col_w = s(scale, 760).min(w - s(scale, 48)).max(s(scale, 120));
+    let x0 = (w - col_w) / 2;
+    let top = CHROME_H + s(scale, 64);
+    let gap = s(scale, 14);
+    // Ukur dulu semua blok buat gulir maksimum yang jujur,
+    // baru gambar yang masuk layar.
+    let mut heights: Vec<i32> = Vec::with_capacity(snap.panel_rows.len());
+    for (main, kind) in &snap.panel_rows {
+        let big = matches!(kind.as_str(), "title" | "h1");
+        SelectObject(hdc, if big { sh.font_big } else { sh.font } as _);
+        let indent = if kind == "li" || kind == "blockquote" { s(scale, 18) } else { 0 };
+        heights.push(wrapped_text_height(hdc, col_w - indent, main));
+    }
+    let content_h: i32 = heights.iter().sum::<i32>()
+        + gap * snap.panel_rows.len().saturating_sub(1) as i32;
+    let view_h = (h - top - s(scale, 24)).max(0);
+    let max_scroll = (content_h - view_h).max(0);
+    sh.reader_scroll_max.set(max_scroll);
+    let scroll = sh.panel_scroll.clamp(0, max_scroll);
+
+    let mut y = top - scroll;
+    for ((main, kind), height) in snap.panel_rows.iter().zip(heights.iter()) {
+        let bottom = y + height;
+        if bottom >= top && y < h {
+            let big = matches!(kind.as_str(), "title" | "h1");
+            SelectObject(hdc, if big { sh.font_big } else { sh.font } as _);
+            let indent = if kind == "li" || kind == "blockquote" { s(scale, 18) } else { 0 };
+            if kind == "li" {
+                let dot = RECT { left: x0, top: y, right: x0 + indent, bottom };
+                text(hdc, &dot, "•", p.accent, DT_SINGLELINE);
+            }
+            if kind == "blockquote" {
+                let bar = RECT { left: x0, top: y, right: x0 + s(scale, 3), bottom };
+                fill(hdc, &bar, p.accent);
+            }
+            let color = match kind.as_str() {
+                "h2" | "h3" => p.accent,
+                "blockquote" | "pre" | "note" => p.muted,
+                _ => p.fg,
+            };
+            let r = RECT { left: x0 + indent, top: y, right: x0 + col_w, bottom };
+            text(hdc, &r, main, color, DT_WORDBREAK | DT_NOPREFIX);
+        }
+        y = bottom + gap;
+        if y >= h && scroll > 0 {
+            // Blok sesudah layar tidak perlu digambar; ukur
+            // di atas sudah menghitung gulir maksimumnya.
+            break;
+        }
+    }
+    SelectObject(hdc, sh.font as _);
+}
+
+unsafe fn paint_panel(hdc: HDC, w: i32, h: i32, sh: &Shared, p: &Palette) {
+    let snap = &sh.snap;
+    let scroll = sh.panel_scroll;
+    let hover = sh.hover;
+    if snap.panel == Panel::Reader {
+        paint_reader(hdc, w, h, sh, p);
+        return;
+    }
     let scale = snap.scale;
     let area = RECT { left: 0, top: CHROME_H, right: w, bottom: h };
     fill(hdc, &area, p.bg2);
@@ -899,6 +1003,7 @@ unsafe fn show_menu(hwnd: HWND, x: i32, y: i32, lang_en: bool, close_others: usi
             ("History\tCtrl+H".into(), "history".into(), 4),
             ("Downloads\tCtrl+J".into(), "downloads".into(), 5),
             ("Search open tabs".into(), "tabSearch".into(), 30),
+            ("Reader mode".into(), "reader".into(), 200),
             ("Find in page\tCtrl+F".into(), "find".into(), 6),
             ("Zoom in".into(), "zoomIn".into(), 7),
             ("Zoom out".into(), "zoomOut".into(), 8),
@@ -930,6 +1035,7 @@ unsafe fn show_menu(hwnd: HWND, x: i32, y: i32, lang_en: bool, close_others: usi
             ("Riwayat\tCtrl+H".into(), "history".into(), 4),
             ("Unduhan\tCtrl+J".into(), "downloads".into(), 5),
             ("Cari tab terbuka".into(), "tabSearch".into(), 30),
+            ("Mode baca".into(), "reader".into(), 200),
             ("Cari di halaman\tCtrl+F".into(), "find".into(), 6),
             ("Zoom masuk".into(), "zoomIn".into(), 7),
             ("Zoom keluar".into(), "zoomOut".into(), 8),
@@ -954,7 +1060,8 @@ unsafe fn show_menu(hwnd: HWND, x: i32, y: i32, lang_en: bool, close_others: usi
     };
     // Item grup tab dinamis sesudah item tetap: buat grup,
     // masuk grup yang ada, keluar, bubarkan. Id mulai 31
-    // (1-29 item tetap lama, 30 cari tab terbuka).
+    // (1-29 item tetap lama, 30 cari tab terbuka, 200 mode
+    // baca jauh di atas jangkauan grup dinamis).
     for (i, (label, action)) in group_items.into_iter().enumerate() {
         items.push((label, action, 31 + i as u32));
     }
@@ -1159,6 +1266,11 @@ unsafe fn on_click(hwnd: HWND, x: i32, y: i32) {
                 return;
             }
         }
+        if snap.panel == Panel::Reader {
+            // Klik isi mode baca tidak navigasi dan tidak
+            // melakukan apa-apa; hanya tombol tutup/Esc.
+            return;
+        }
         let scroll = SHARED.with(|cell| cell.borrow().as_ref().map(|sh| sh.panel_scroll).unwrap_or(0));
         let rects = panel_row_rects(w, h, snap.panel_rows.len(), scale, matches!(snap.panel, Panel::Bookmarks | Panel::Extensions));
         for (i, r0) in rects.iter().enumerate() {
@@ -1330,7 +1442,14 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             SHARED.with(|cell| {
                 if let Some(sh) = cell.borrow_mut().as_mut() {
                     if sh.snap.panel != Panel::None {
-                        let max = (sh.snap.panel_rows.len() as i32 * 40).max(0);
+                        // Mode baca: gulir maksimum hasil ukur
+                        // lukisan terakhir; panel daftar tetap
+                        // perkiraan tinggi baris tetapnya.
+                        let max = if sh.snap.panel == Panel::Reader {
+                            sh.reader_scroll_max.get()
+                        } else {
+                            (sh.snap.panel_rows.len() as i32 * 40).max(0)
+                        };
                         sh.panel_scroll = (sh.panel_scroll - delta / 3).clamp(0, max);
                     }
                 }
@@ -1433,6 +1552,40 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 // (prioritas Athena/Hoenir, diputuskan main).
                 push_action(Action::Shortcut("stop".to_string()));
                 return 0;
+            }
+            // Gulir mode baca dari keyboard saat fokus di
+            // jendela utama: PageUp/PageDown, panah, Home,
+            // End tanpa modifier. Ctrl+PageUp/PageDown tetap
+            // pindah tab lewat shortcut_for di bawah.
+            if !ctrl_down() && !alt_down() && !meta_down() {
+                let langkah = match wparam as u32 {
+                    0x22 => Some(400),  // PageDown
+                    0x21 => Some(-400), // PageUp
+                    0x28 => Some(60),   // Down
+                    0x26 => Some(-60),  // Up
+                    0x24 => Some(i32::MIN / 2), // Home
+                    0x23 => Some(i32::MAX / 2), // End
+                    _ => None,
+                };
+                if let Some(langkah) = langkah {
+                    let digulir = SHARED.with(|cell| {
+                        cell.borrow_mut().as_mut().map(|sh| {
+                            if sh.snap.panel != Panel::Reader {
+                                return false;
+                            }
+                            let max = sh.reader_scroll_max.get();
+                            sh.panel_scroll = sh
+                                .panel_scroll
+                                .saturating_add(s(sh.snap.scale, langkah))
+                                .clamp(0, max);
+                            true
+                        }).unwrap_or(false)
+                    });
+                    if digulir {
+                        InvalidateRect(hwnd, std::ptr::null(), 0);
+                        return 0;
+                    }
+                }
             }
             if let Some(action) = shortcut_for(wparam as u32) {
                 push_action(Action::Shortcut(action.to_string()));
@@ -1862,6 +2015,7 @@ pub fn install(hwnd_isize: isize, scale: f64, wake: Box<dyn Fn()>) {
                 font_big,
                 brush_field: CreateSolidBrush(palette(true).field),
                 find_mode: false,
+                reader_scroll_max: std::cell::Cell::new(0),
                 rename_mode: None,
                 panel_scroll: 0,
                 hover: (-1, -1),
@@ -1972,6 +2126,15 @@ pub fn sync(hwnd_isize: isize, snap: Snap) {
             layout_edit(hwnd);
         }
         InvalidateRect(hwnd, std::ptr::null(), 0);
+    }
+}
+
+/// Fokus ke jendela utama (panel mode baca): tombol gulir
+/// dan Esc ditangani wnd_proc, bukan menggulir halaman
+/// yang sedang tertutup panel. Nol proses/renderer baru.
+pub fn focus_main(hwnd_isize: isize) {
+    unsafe {
+        SetFocus(hwnd_isize as HWND);
     }
 }
 

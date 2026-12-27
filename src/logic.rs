@@ -2411,6 +2411,256 @@ pub fn download_parent_is(path: &str, dir: &str) -> bool {
     }
 }
 
+/// Mode baca: batas isi hasil ekstraksi DOM tab aktif
+/// (Fenrir). Ekstraksi hanya saat menu diklik, dari halaman
+/// yang sudah termuat, nol renderer/proses baru dan tanpa
+/// unduh ulang; hasilnya teks polos ke panel native, halaman
+/// asal tidak diubah. Isi tidak pernah ditulis ke riwayat,
+/// sesi, cache, log, atau disk, termasuk tab privat dan
+/// Sekali Pakai yang boleh memakai mode ini.
+pub const READER_MAX_BLOCKS: usize = 300;
+pub const READER_MAX_TOTAL_CHARS: usize = 100_000;
+pub const READER_MAX_BLOCK_CHARS: usize = 5_000;
+pub const READER_MAX_TITLE_CHARS: usize = 300;
+/// Payload IPC mode baca ditolak sebelum parse kalau lebih
+/// besar dari ini, jadi halaman jahat tidak bisa memaksa
+/// host mengalokasi/mem-parse JSON raksasa.
+pub const READER_MAX_PAYLOAD_BYTES: usize = 512 * 1024;
+/// Ambang ketersediaan (Athena): artikel dianggap layak
+/// dibaca kalau punya minimal 3 blok paragraf (p, li, atau
+/// blockquote) dan total minimal 600 huruf blok. Di bawah
+/// itu panel jujur bilang mode baca tidak tersedia di
+/// halaman ini, bukan overlay kosong atau potongan menu.
+pub const READER_MIN_PARAGRAPH_BLOCKS: usize = 3;
+pub const READER_MIN_TOTAL_CHARS: usize = 600;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReaderBlock {
+    /// Jenis blok allowlist: h1, h2, h3, p, li, blockquote, pre.
+    pub kind: String,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReaderDoc {
+    pub title: String,
+    pub blocks: Vec<ReaderBlock>,
+    /// True kalau ada blok/judul yang dipotong batas atau
+    /// blok dibuang karena batas jumlah/total tercapai;
+    /// panel menampilkan penanda terpotong.
+    pub truncated: bool,
+}
+
+/// Bersihkan teks tak tepercaya dari halaman buat panel
+/// native: karakter kontrol dan override arah teks
+/// (bidi-override, penanda arah, zero-width, soft hyphen,
+/// BOM) dibuang, spasi diringkas. keep_lines buat blok pre:
+/// baris baru dipertahankan (maks dua berurutan), tab jadi
+/// spasi. Hasil dipotong ke max_chars huruf; nilai kedua
+/// true kalau pemotongan terjadi.
+pub fn sanitize_reader_text(raw: &str, max_chars: usize, keep_lines: bool) -> (String, bool) {
+    let mut cleaned = String::with_capacity(raw.len().min(max_chars * 4 + 16));
+    for c in raw.chars() {
+        match c {
+            '\u{061c}' | '\u{00ad}' | '\u{200b}' | '\u{200e}' | '\u{200f}'
+            | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}' => {}
+            '\t' => cleaned.push(' '),
+            '\n' if keep_lines => cleaned.push('\n'),
+            c if c.is_control() => {}
+            c => cleaned.push(c),
+        }
+    }
+    let collapsed = if keep_lines {
+        let mut lines: Vec<&str> = Vec::new();
+        for line in cleaned.lines() {
+            // Indentasi pre dipertahankan, ujung kanan saja
+            // yang dipangkas.
+            let line = line.trim_end();
+            if line.trim().is_empty() {
+                // Baris kosong berurutan jadi satu, dan
+                // tidak pernah di awal.
+                if !lines.is_empty() && lines.last() != Some(&"") {
+                    lines.push("");
+                }
+            } else {
+                lines.push(line);
+            }
+        }
+        while lines.last() == Some(&"") {
+            lines.pop();
+        }
+        lines.join("\n")
+    } else {
+        cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+    if collapsed.chars().count() > max_chars {
+        (collapsed.chars().take(max_chars).collect(), true)
+    } else {
+        (collapsed, false)
+    }
+}
+
+/// Parse + validasi payload IPC mode baca dari halaman.
+/// Ukuran diperiksa sebelum parse. Semua teks disanitasi
+/// dan dibatasi di host (batas script tidak dipercaya):
+/// jenis blok di luar allowlist dibuang, blok kosong
+/// dibuang, blok berurutan yang teksnya sama didedupe,
+/// judul/blok/total/jumlah dipotong sesuai batas Fenrir
+/// dengan penanda truncated. Gambar tidak ikut sama sekali
+/// (alt juga tidak), jadi tidak ada unduhan gambar.
+/// Mengembalikan (id tab, token permintaan, dokumen).
+pub fn parse_reader_payload(body: &str) -> Option<(u64, u64, ReaderDoc)> {
+    if body.len() > READER_MAX_PAYLOAD_BYTES {
+        return None;
+    }
+    let v: serde_json::Value = serde_json::from_str(body).ok()?;
+    if v.get("cmd").and_then(|c| c.as_str()) != Some("reader") {
+        return None;
+    }
+    let id = v.get("id").and_then(|x| x.as_u64())?;
+    let token = v.get("token").and_then(|x| x.as_u64())?;
+    if token == 0 {
+        return None;
+    }
+    let (title, title_cut) = sanitize_reader_text(
+        v.get("title").and_then(|t| t.as_str()).unwrap_or(""),
+        READER_MAX_TITLE_CHARS,
+        false,
+    );
+    let mut doc = ReaderDoc {
+        title,
+        blocks: Vec::new(),
+        truncated: title_cut,
+    };
+    let mut total = 0usize;
+    let raw_blocks = v.get("blocks").and_then(|b| b.as_array());
+    if let Some(raw_blocks) = raw_blocks {
+        for raw in raw_blocks {
+            let kind = raw.get("k").and_then(|k| k.as_str()).unwrap_or("");
+            if !matches!(kind, "h1" | "h2" | "h3" | "p" | "li" | "blockquote" | "pre") {
+                continue;
+            }
+            let Some(text_raw) = raw.get("t").and_then(|t| t.as_str()) else {
+                continue;
+            };
+            let (text, cut) =
+                sanitize_reader_text(text_raw, READER_MAX_BLOCK_CHARS, kind == "pre");
+            if text.is_empty() {
+                continue;
+            }
+            if doc.blocks.last().map(|b| b.text.as_str()) == Some(text.as_str()) {
+                continue;
+            }
+            if doc.blocks.len() >= READER_MAX_BLOCKS {
+                doc.truncated = true;
+                break;
+            }
+            let chars = text.chars().count();
+            if total + chars > READER_MAX_TOTAL_CHARS {
+                let sisa = READER_MAX_TOTAL_CHARS - total;
+                if sisa > 0 {
+                    let potong: String = text.chars().take(sisa).collect();
+                    doc.blocks.push(ReaderBlock {
+                        kind: kind.to_string(),
+                        text: potong,
+                    });
+                }
+                doc.truncated = true;
+                break;
+            }
+            total += chars;
+            if cut {
+                doc.truncated = true;
+            }
+            doc.blocks.push(ReaderBlock {
+                kind: kind.to_string(),
+                text,
+            });
+        }
+    }
+    Some((id, token, doc))
+}
+
+/// Artikel layak ditampilkan di mode baca menurut ambang
+/// Athena: minimal READER_MIN_PARAGRAPH_BLOCKS blok
+/// paragraf (p/li/blockquote) dan total blok minimal
+/// READER_MIN_TOTAL_CHARS huruf. Judul dan heading tidak
+/// menghitung, jadi halaman menu/daftar tautan pendek
+/// jujur tidak tersedia.
+pub fn reader_available(doc: &ReaderDoc) -> bool {
+    let paragraphs = doc
+        .blocks
+        .iter()
+        .filter(|b| matches!(b.kind.as_str(), "p" | "li" | "blockquote"))
+        .count();
+    let total: usize = doc.blocks.iter().map(|b| b.text.chars().count()).sum();
+    paragraphs >= READER_MIN_PARAGRAPH_BLOCKS && total >= READER_MIN_TOTAL_CHARS
+}
+
+/// Hasil ekstraksi hanya diterima kalau token, id tab, dan
+/// URL saat meminta masih sama persis dengan keadaan
+/// sekarang; hasil basi (tab ganti, navigasi, panel sudah
+/// ditutup) dibuang.
+pub fn reader_result_current(
+    pending: Option<(u64, u64, &str)>,
+    got_id: u64,
+    got_token: u64,
+    active_id: u64,
+    active_url: &str,
+) -> bool {
+    match pending {
+        Some((token, tab_id, url)) => {
+            token != 0
+                && token == got_token
+                && tab_id == got_id
+                && tab_id == active_id
+                && url == active_url
+        }
+        None => false,
+    }
+}
+
+/// Script ekstraksi mode baca, di-evaluate ke tab aktif
+/// hanya saat menu diklik. Membaca DOM yang sudah termuat
+/// saja: kandidat article/main/[role=main] dengan teks
+/// terpanjang, fallback body; blok allowlist h1-h3, p, li,
+/// blockquote, pre; nav/header/footer/aside/form/script/
+/// style/iframe dan elemen tersembunyi dilewati sebisa
+/// wajar; blok bersarang di li/blockquote/pre tidak dobel;
+/// gambar tidak ikut. Halaman tidak diubah sama sekali dan
+/// tidak ada unduhan/fetch apa pun; hasil teks polos
+/// dikirim balik lewat window.ipc.postMessage dengan id
+/// tab + token permintaan. Batas di script hanya penghemat
+/// payload, host tetap memvalidasi semuanya.
+pub fn reader_extract_script(id: u64, token: u64) -> String {
+    const TEMPLATE: &str = r#"(function(){var ID=__ID__,TOKEN=__TOKEN__;
+function send(title,blocks){try{window.ipc.postMessage(JSON.stringify({src:'tab',id:ID,cmd:'reader',token:TOKEN,title:title,blocks:blocks}));}catch(e){}}
+try{
+var skip='nav,header,footer,aside,form,script,style,iframe,noscript,svg,button,select,textarea,input';
+function textOf(el,keepLines){var t='';if(keepLines){t=el.textContent||'';}else{try{t=el.innerText||'';}catch(e){}if(!t)t=el.textContent||'';t=t.replace(/\s+/g,' ');}return t.trim();}
+function visible(el){try{var cs=window.getComputedStyle(el);if(cs.display==='none'||cs.visibility==='hidden')return false;if(el.offsetParent===null&&cs.position!=='fixed')return false;}catch(e){}return true;}
+var roots=document.querySelectorAll('article,main,[role="main"]');var root=document.body;var best=-1;
+for(var i=0;i<roots.length;i++){if(roots[i].closest(skip))continue;var len=textOf(roots[i],false).length;if(len>best){best=len;root=roots[i];}}
+if(!root){send(document.title||'',[]);return;}
+var els=root.querySelectorAll('h1,h2,h3,p,li,blockquote,pre');var blocks=[];var total=0;var prev='';
+for(var j=0;j<els.length&&blocks.length<300;j++){var el=els[j];var tag=el.tagName.toLowerCase();
+if(el.closest(skip))continue;
+var anc=el.parentElement;var nested=false;
+while(anc&&anc!==root){var tn=anc.tagName.toLowerCase();if(tn==='li'||tn==='blockquote'||tn==='pre'){nested=true;break;}anc=anc.parentElement;}
+if(nested)continue;
+if(!visible(el))continue;
+var t=textOf(el,tag==='pre');if(!t||t===prev)continue;
+if(t.length>5000)t=t.slice(0,5000);
+if(total+t.length>100000){t=t.slice(0,100000-total);if(t)blocks.push({k:tag,t:t});break;}
+blocks.push({k:tag,t:t});total+=t.length;prev=t;}
+send((document.title||'').slice(0,300),blocks);
+}catch(e){send('',[]);}
+})();"#;
+    TEMPLATE
+        .replace("__ID__", &id.to_string())
+        .replace("__TOKEN__", &token.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3968,5 +4218,203 @@ mod tests {
         assert!(!download_parent_is("C:\\Users\\A\\Downloads\\..", dir));
         assert!(!download_parent_is("file.zip", dir));
         assert!(!download_parent_is("C:\\Users\\A\\Downloads\\file.zip", ""));
+    }
+
+    fn reader_payload(blocks: &[(&str, &str)]) -> String {
+        let items: Vec<String> = blocks
+            .iter()
+            .map(|(k, t)| {
+                format!(
+                    "{{\"k\":{},\"t\":{}}}",
+                    serde_json::to_string(k).unwrap(),
+                    serde_json::to_string(t).unwrap()
+                )
+            })
+            .collect();
+        format!(
+            "{{\"src\":\"tab\",\"id\":7,\"cmd\":\"reader\",\"token\":42,\"title\":\"Judul\",\"blocks\":[{}]}}",
+            items.join(",")
+        )
+    }
+
+    #[test]
+    fn mode_baca_sanitasi_kontrol_bidi_dan_spasi() {
+        // kontrol, bidi-override, penanda arah, zero-width,
+        // BOM dibuang; spasi/tab/newline diringkas satu
+        let (teks, potong) = sanitize_reader_text(
+            "  Halo\u{0007}\u{202e} dunia\u{2066}\u{200e}\u{200b}\u{feff}\n\t lagi  ",
+            100,
+            false,
+        );
+        assert_eq!(teks, "Halo dunia lagi");
+        assert!(!potong);
+        // pre: baris dipertahankan, kosong berurutan maks satu
+        let (pre, _) = sanitize_reader_text("fn a() {\n\n\n\n  b();\u{202e}\n}\n", 100, true);
+        assert_eq!(pre, "fn a() {\n\n  b();\n}");
+        // potong per huruf, bukan byte: é dua byte tetap utuh
+        let (potong_teks, potong) = sanitize_reader_text(&"é".repeat(10), 4, false);
+        assert_eq!(potong_teks.chars().count(), 4);
+        assert!(potong);
+    }
+
+    #[test]
+    fn mode_baca_parse_allowlist_dedupe_dan_batas() {
+        let body = reader_payload(&[
+            ("h1", "Judul artikel"),
+            ("div", "bukan allowlist"),
+            ("p", "Paragraf satu."),
+            ("p", "Paragraf satu."),
+            ("script", "alert(1)"),
+            ("p", "   "),
+            ("li", "Butir daftar"),
+            ("pre", "kode\nbaris"),
+        ]);
+        let (id, token, doc) = parse_reader_payload(&body).unwrap();
+        assert_eq!((id, token), (7, 42));
+        let kinds: Vec<&str> = doc.blocks.iter().map(|b| b.kind.as_str()).collect();
+        assert_eq!(kinds, ["h1", "p", "li", "pre"]);
+        assert_eq!(doc.blocks[3].text, "kode\nbaris");
+        assert!(!doc.truncated);
+        // cmd/token/id rusak ditolak
+        assert!(parse_reader_payload("{\"cmd\":\"state\",\"id\":7,\"token\":42}").is_none());
+        assert!(parse_reader_payload(
+            "{\"cmd\":\"reader\",\"id\":7,\"token\":0,\"blocks\":[]}"
+        )
+        .is_none());
+        assert!(parse_reader_payload("bukan json").is_none());
+        // payload di atas 512KB ditolak sebelum parse
+        let raksasa = reader_payload(&[("p", &"a".repeat(READER_MAX_PAYLOAD_BYTES))]);
+        assert!(raksasa.len() > READER_MAX_PAYLOAD_BYTES);
+        assert!(parse_reader_payload(&raksasa).is_none());
+        // judul dipotong 300, blok dipotong 5000, penanda nyala
+        let panjang = format!(
+            "{{\"cmd\":\"reader\",\"id\":1,\"token\":2,\"title\":{},\"blocks\":[{{\"k\":\"p\",\"t\":{}}}]}}",
+            serde_json::to_string(&"j".repeat(400)).unwrap(),
+            serde_json::to_string(&"x".repeat(6000)).unwrap()
+        );
+        let (_, _, doc) = parse_reader_payload(&panjang).unwrap();
+        assert_eq!(doc.title.chars().count(), READER_MAX_TITLE_CHARS);
+        assert_eq!(doc.blocks[0].text.chars().count(), READER_MAX_BLOCK_CHARS);
+        assert!(doc.truncated);
+        // jumlah blok maks 300
+        let banyak: Vec<(String, String)> = (0..350)
+            .map(|i| ("p".to_string(), format!("blok {i}")))
+            .collect();
+        let refs: Vec<(&str, &str)> =
+            banyak.iter().map(|(k, t)| (k.as_str(), t.as_str())).collect();
+        let (_, _, doc) = parse_reader_payload(&reader_payload(&refs)).unwrap();
+        assert_eq!(doc.blocks.len(), READER_MAX_BLOCKS);
+        assert!(doc.truncated);
+        // total maks 100.000 huruf: 21 blok 5.000 = blok
+        // terakhir terpotong pas di batas total
+        let total_banyak: Vec<(String, String)> = (0..21)
+            .map(|i| ("p".to_string(), format!("{i:02}") + &"y".repeat(4998)))
+            .collect();
+        let refs: Vec<(&str, &str)> =
+            total_banyak.iter().map(|(k, t)| (k.as_str(), t.as_str())).collect();
+        let (_, _, doc) = parse_reader_payload(&reader_payload(&refs)).unwrap();
+        let total: usize = doc.blocks.iter().map(|b| b.text.chars().count()).sum();
+        assert_eq!(total, READER_MAX_TOTAL_CHARS);
+        assert!(doc.truncated);
+    }
+
+    #[test]
+    fn mode_baca_ambang_ketersediaan() {
+        let doc = |blocks: Vec<(&str, usize)>| ReaderDoc {
+            title: "Judul".into(),
+            blocks: blocks
+                .into_iter()
+                .enumerate()
+                .map(|(i, (kind, n))| ReaderBlock {
+                    kind: kind.into(),
+                    text: format!("{i}") + &"a".repeat(n.saturating_sub(1)),
+                })
+                .collect(),
+            truncated: false,
+        };
+        // pas ambang: 3 paragraf, total tepat 600
+        assert!(reader_available(&doc(vec![("p", 200), ("p", 200), ("p", 200)])));
+        // total 599 kurang
+        assert!(!reader_available(&doc(vec![("p", 200), ("p", 200), ("p", 199)])));
+        // dua paragraf panjang tetap kurang blok paragraf
+        assert!(!reader_available(&doc(vec![("p", 500), ("p", 500)])));
+        // heading/pre tidak menghitung blok paragraf
+        assert!(!reader_available(&doc(vec![
+            ("h1", 300),
+            ("pre", 300),
+            ("p", 300)
+        ])));
+        // li dan blockquote menghitung
+        assert!(reader_available(&doc(vec![
+            ("li", 200),
+            ("blockquote", 200),
+            ("p", 200)
+        ])));
+        assert!(!reader_available(&ReaderDoc::default()));
+    }
+
+    #[test]
+    fn mode_baca_hasil_basi_dibuang() {
+        let pending = Some((42, 7, "https://contoh.id/artikel"));
+        assert!(reader_result_current(
+            pending,
+            7,
+            42,
+            7,
+            "https://contoh.id/artikel"
+        ));
+        // token, tab, atau URL beda: basi
+        assert!(!reader_result_current(
+            pending,
+            7,
+            41,
+            7,
+            "https://contoh.id/artikel"
+        ));
+        assert!(!reader_result_current(
+            pending,
+            8,
+            42,
+            8,
+            "https://contoh.id/artikel"
+        ));
+        assert!(!reader_result_current(
+            pending,
+            7,
+            42,
+            7,
+            "https://contoh.id/lain"
+        ));
+        // tidak ada permintaan pending (panel ditutup): buang
+        assert!(!reader_result_current(
+            None,
+            7,
+            42,
+            7,
+            "https://contoh.id/artikel"
+        ));
+    }
+
+    #[test]
+    fn mode_baca_script_tanpa_unduh_dan_tanpa_ubah_halaman() {
+        let script = reader_extract_script(7, 42);
+        assert!(script.contains("var ID=7,TOKEN=42"));
+        assert!(script.contains("window.ipc.postMessage"));
+        assert!(script.contains("article,main,[role=\"main\"]"));
+        assert!(script.contains("h1,h2,h3,p,li,blockquote,pre"));
+        // tidak mengunduh dan tidak menyuntik/mengubah halaman
+        for terlarang in [
+            "fetch",
+            "XMLHttpRequest",
+            "innerHTML",
+            "outerHTML",
+            "document.write",
+            "insertAdjacentHTML",
+            "appendChild",
+            "replaceWith",
+            "location",
+        ] {
+            assert!(!script.contains(terlarang), "{terlarang}");
+        }
     }
 }
