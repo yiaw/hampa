@@ -98,12 +98,37 @@ mod app {
         group: Option<String>,
     }
 
+    /// Satu baris panel Unduhan. State: jalan/jeda/selesai/
+    /// gagal. Byte dan can_resume dibaca dari operation
+    /// WebView2-nya tiap sync selama jalan/jeda; selesai
+    /// yang berkasnya hilang ditandai missing (label berkas
+    /// tidak ditemukan, folder tidak dibuka).
     #[derive(Clone)]
     struct Download {
         name: String,
         path: String,
+        url: String,
+        kind: Kind,
         state: String,
+        received: i64,
+        total: i64,
+        can_resume: bool,
+        missing: bool,
     }
+
+    /// Operation unduhan hidup buat jeda/lanjutkan, kunci
+    /// path hasil, urut masuk supaya yang tertua gampang
+    /// dilepas lewat batas MAX_DOWNLOAD_OPERATIONS. Dipegang
+    /// bersama App dan handler DownloadStarting kedua; hanya
+    /// selama aktif/jeda, dilepas saat terminal terbaca.
+    type DownloadOps = std::rc::Rc<
+        std::cell::RefCell<
+            Vec<(
+                String,
+                webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2DownloadOperation,
+            )>,
+        >,
+    >;
 
     enum UserEvent {
         Wake,
@@ -115,8 +140,11 @@ mod app {
         /// piksel 16x16; None = rusak/ditolak, penanda netral).
         Favicon(u64, u64, String, Option<FaviconPixels>),
         NewWindow(String),
-        DownloadStarted(String, String),
-        DownloadDone(String, Option<String>, bool),
+        /// (nama, path hasil, url, jenis tab): jenis ikut
+        /// supaya unduhan privat/Sekali Pakai bisa dihapus
+        /// dari panel saat selesai/gagal.
+        DownloadStarted(String, String, String, Kind),
+        DownloadDone(String, Option<String>, bool, Kind),
     }
 
     fn now_unix() -> u64 {
@@ -651,6 +679,79 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
         }
     }
 
+    /// Tangkap ICoreWebView2DownloadOperation lewat handler
+    /// DownloadStarting kedua, dipasang sesudah build webview
+    /// supaya handler wry (terdaftar saat build) jalan duluan
+    /// menentukan ResultFilePath ke folder Downloads. Handler
+    /// ini tidak mengubah path, tidak SetHandled/SetCancel:
+    /// cuma menyimpan operation berkunci path hasil buat
+    /// jeda/lanjutkan dari panel. Maks
+    /// MAX_DOWNLOAD_OPERATIONS, lebih dari itu yang tertua
+    /// dilepas (unduhannya tetap jalan).
+    fn install_download_capture(view: &WebView, ops: DownloadOps) {
+        use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_4;
+        use webview2_com::DownloadStartingEventHandler;
+        use windows_core::{Interface, PWSTR};
+        let Ok(wv4) = view.webview().cast::<ICoreWebView2_4>() else {
+            return;
+        };
+        let handler = DownloadStartingEventHandler::create(Box::new(move |_, args| {
+            let Some(args) = args else { return Ok(()) };
+            let Ok(op) = (unsafe { args.DownloadOperation() }) else {
+                return Ok(());
+            };
+            let mut path = PWSTR::null();
+            let key = unsafe {
+                if args.ResultFilePath(&mut path).is_ok() {
+                    path.to_string().unwrap_or_default()
+                } else {
+                    String::new()
+                }
+            };
+            if key.is_empty() {
+                return Ok(());
+            }
+            let mut map = ops.borrow_mut();
+            map.retain(|(k, _)| k != &key);
+            map.push((key, op));
+            while map.len() > MAX_DOWNLOAD_OPERATIONS {
+                map.remove(0);
+            }
+            Ok(())
+        }));
+        let mut token: i64 = 0;
+        unsafe {
+            let _ = wv4.add_DownloadStarting(&handler, &mut token);
+        }
+    }
+
+    /// Operation buat satu entri panel: kunci path hasil
+    /// persis dulu; kalau tidak ada (path hasil beda bentuk
+    /// dari path entri), operation tunggal yang nama
+    /// berkasnya sama. Nama ganda tidak ditebak.
+    fn download_op_lookup(
+        ops: &[(
+            String,
+            webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2DownloadOperation,
+        )],
+        path: &str,
+        name: &str,
+    ) -> Option<(
+        String,
+        webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2DownloadOperation,
+    )> {
+        if let Some((k, op)) = ops.iter().find(|(k, _)| k == path) {
+            return Some((k.clone(), op.clone()));
+        }
+        let mut cocok = ops.iter().filter(|(k, _)| {
+            k.rsplit(['\\', '/']).next() == Some(name)
+        });
+        match (cocok.next(), cocok.next()) {
+            (Some((k, op)), None) => Some((k.clone(), op.clone())),
+            _ => None,
+        }
+    }
+
     struct App {
         store: Store,
         tabs: Vec<Tab>,
@@ -662,6 +763,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
         extensions_loaded: bool,
         ram: u64,
         downloads: Vec<Download>,
+        download_ops: DownloadOps,
         closed: Vec<ClosedTab>,
         /// Nama grup tab yang dilipat: anggota selain yang
         /// pertama tersembunyi dari tab bar, tetap hidup/tidur.
@@ -802,6 +904,8 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                     let _ = proxy6.send_event(UserEvent::DownloadStarted(
                         name,
                         dest.to_string_lossy().into_owned(),
+                        url,
+                        kind,
                     ));
                     true
                 });
@@ -811,6 +915,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                     url,
                     path.map(|p| p.to_string_lossy().into_owned()),
                     ok,
+                    kind,
                 ));
             });
             let hapus_dulu = kind != Kind::SekaliPakai
@@ -843,6 +948,11 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                         self.extensions_loaded = true;
                     }
                     apply_password_autofill(&view, autofill);
+                    // Sesudah build, sebelum navigasi pertama:
+                    // handler wry sudah terdaftar duluan, jadi
+                    // handler kedua ini membaca path hasil yang
+                    // sudah ditentukan wry.
+                    install_download_capture(&view, self.download_ops.clone());
                     let _ = view.load_url(url);
                     if adblock {
                         install_adblock(&view);
@@ -1987,6 +2097,149 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             }
         }
 
+        /// Baca keadaan operation unduhan hidup ke entri panel:
+        /// persen/byte, jalan/jeda, dan terminal. Dipanggil
+        /// tiap sync (tick 1 detik + sesudah event), nol proses
+        /// atau renderer baru. Terminal (selesai, atau
+        /// interrupted yang tidak bisa dilanjutkan = gagal)
+        /// melepas operation-nya; entri privat/Sekali Pakai
+        /// ikut dihapus dari panel. Interrupted yang bisa
+        /// dilanjutkan adalah jeda, bukan gagal: handler
+        /// selesai wry ikut terpanggil saat jeda, jadi keadaan
+        /// operation ini yang menentukan, bukan event itu.
+        fn refresh_downloads(&mut self) {
+            use webview2_com::Microsoft::Web::WebView2::Win32::{
+                COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED,
+                COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS,
+                COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED,
+            };
+            let ops: Vec<_> = self.download_ops.borrow().clone();
+            if ops.is_empty() {
+                return;
+            }
+            let mut lepas: Vec<String> = Vec::new();
+            let mut hapus: Vec<usize> = Vec::new();
+            for (i, d) in self.downloads.iter_mut().enumerate() {
+                if d.state != "jalan" && d.state != "jeda" {
+                    continue;
+                }
+                let Some((key, op)) = download_op_lookup(&ops, &d.path, &d.name) else {
+                    continue;
+                };
+                let mut state = COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS;
+                let (mut received, mut total) = (0i64, 0i64);
+                let mut can = windows_core::BOOL(0);
+                unsafe {
+                    if op.State(&mut state).is_err() {
+                        continue;
+                    }
+                    let _ = op.BytesReceived(&mut received);
+                    let _ = op.TotalBytesToReceive(&mut total);
+                    let _ = op.CanResume(&mut can);
+                }
+                d.received = received.max(0);
+                d.total = total.max(0);
+                d.can_resume = can.as_bool();
+                if state == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED {
+                    d.state = "selesai".into();
+                    d.can_resume = false;
+                    lepas.push(key);
+                    if d.kind != Kind::Normal {
+                        hapus.push(i);
+                    }
+                } else if state == COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED {
+                    if d.can_resume {
+                        d.state = "jeda".into();
+                    } else {
+                        d.state = "gagal".into();
+                        lepas.push(key);
+                        if d.kind != Kind::Normal {
+                            hapus.push(i);
+                        }
+                    }
+                } else {
+                    d.state = "jalan".into();
+                }
+            }
+            if !lepas.is_empty() {
+                self.download_ops
+                    .borrow_mut()
+                    .retain(|(k, _)| !lepas.contains(k));
+            }
+            for i in hapus.into_iter().rev() {
+                self.downloads.remove(i);
+            }
+        }
+
+        /// Klik baris panel Unduhan (urutan tampil terbalik
+        /// seperti panel_rows): jalan dijeda, jeda yang bisa
+        /// dilanjutkan dilanjutkan, selesai membuka foldernya
+        /// dengan berkas terpilih tanpa menjalankan berkas,
+        /// gagal tidak membuka apa pun.
+        fn click_download(&mut self, row: usize) {
+            let Some(idx) = self.downloads.len().checked_sub(1 + row) else {
+                return;
+            };
+            let (path, name) = (
+                self.downloads[idx].path.clone(),
+                self.downloads[idx].name.clone(),
+            );
+            // Keadaan dibaca segar dulu; entri privat yang
+            // baru terminal sudah terhapus dan kliknya diam.
+            self.refresh_downloads();
+            let Some(idx) = self
+                .downloads
+                .iter()
+                .rposition(|d| d.path == path && d.name == name)
+            else {
+                return;
+            };
+            let ops: Vec<_> = self.download_ops.borrow().clone();
+            let found = download_op_lookup(&ops, &path, &name);
+            let can_resume = match &found {
+                Some((_, op)) => {
+                    let mut can = windows_core::BOOL(0);
+                    unsafe { op.CanResume(&mut can).is_ok() && can.as_bool() }
+                }
+                None => self.downloads[idx].can_resume,
+            };
+            match download_click_action(&self.downloads[idx].state, can_resume) {
+                DownloadClick::Pause => {
+                    if let Some((_, op)) = found {
+                        unsafe {
+                            let _ = op.Pause();
+                        }
+                    }
+                }
+                DownloadClick::Resume => {
+                    if let Some((_, op)) = found {
+                        unsafe {
+                            let _ = op.Resume();
+                        }
+                    }
+                }
+                DownloadClick::OpenFolder => {
+                    // Berkas harus ada dan induknya folder
+                    // unduhan; hilang berarti label berkas tidak
+                    // ditemukan dan folder tidak dibuka. Explorer
+                    // menerima satu argumen terstruktur
+                    // /select,<path>, bukan string shell, dan
+                    // berkasnya sendiri tidak dijalankan.
+                    let ada = download_parent_is(
+                        &path,
+                        &downloads_dir().to_string_lossy(),
+                    ) && std::path::Path::new(&path).is_file();
+                    if ada {
+                        let _ = std::process::Command::new("explorer.exe")
+                            .arg(format!("/select,{path}"))
+                            .spawn();
+                    }
+                    self.downloads[idx].missing = !ada;
+                }
+                DownloadClick::Nothing => {}
+            }
+        }
+
         fn panel_rows(&self) -> (String, Vec<(String, String)>) {
             let en = self.store.settings.lang == "en";
             match self.panel {
@@ -2007,14 +2260,76 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                         .map(|x| (x.title.clone(), x.url.clone()))
                         .collect(),
                 ),
-                Panel::Downloads => (
-                    if en { "Downloads" } else { "Unduhan" }.into(),
+                Panel::Downloads => {
+                    let ops: Vec<_> = self.download_ops.borrow().clone();
+                    (
+                    if en {
+                        "Downloads (click a row to pause, resume, or open its folder)"
+                    } else {
+                        "Unduhan (klik baris buat jeda, lanjutkan, atau buka foldernya)"
+                    }
+                    .into(),
                     self.downloads
                         .iter()
                         .rev()
-                        .map(|d| (d.name.clone(), format!("{} · {}", d.state, d.path)))
+                        .map(|d| {
+                            let ada_op =
+                                download_op_lookup(&ops, &d.path, &d.name).is_some();
+                            let label = if d.missing {
+                                if en { "file not found" } else { "berkas tidak ditemukan" }
+                            } else {
+                                match (d.state.as_str(), en) {
+                                    ("jalan", true) => "downloading",
+                                    ("jalan", false) => "berjalan",
+                                    ("jeda", true) => "paused",
+                                    ("jeda", false) => "jeda",
+                                    ("selesai", true) => "done",
+                                    ("selesai", false) => "selesai",
+                                    ("gagal", true) => "failed",
+                                    _ => "gagal",
+                                }
+                            };
+                            // Persen hanya kalau total diketahui;
+                            // total tidak diketahui tampil byte
+                            // diterima saja, tanpa persen karangan.
+                            let ukuran = match download_percent(d.received, d.total) {
+                                Some(p) if d.state == "jalan" || d.state == "jeda" => {
+                                    format!(
+                                        "{p}% · {} / {}",
+                                        format_bytes(d.received),
+                                        format_bytes(d.total)
+                                    )
+                                }
+                                _ if d.received > 0 => format_bytes(d.received),
+                                _ => String::new(),
+                            };
+                            let petunjuk = match download_click_action(
+                                &d.state,
+                                d.can_resume,
+                            ) {
+                                DownloadClick::Pause if ada_op => {
+                                    if en { "click to pause" } else { "klik jeda" }
+                                }
+                                DownloadClick::Resume if ada_op => {
+                                    if en { "click to resume" } else { "klik lanjutkan" }
+                                }
+                                DownloadClick::OpenFolder if !d.missing => {
+                                    if en { "click to open folder" } else { "klik buka folder" }
+                                }
+                                _ => "",
+                            };
+                            let mut sub = label.to_string();
+                            for bagian in [ukuran.as_str(), petunjuk, d.path.as_str()] {
+                                if !bagian.is_empty() {
+                                    sub.push_str(" · ");
+                                    sub.push_str(bagian);
+                                }
+                            }
+                            (d.name.clone(), sub)
+                        })
                         .collect(),
-                ),
+                    )
+                }
                 Panel::Settings => {
                     let s = &self.store.settings;
                     let on = |b: bool| if b { "ON" } else { "OFF" }.to_string();
@@ -2211,7 +2526,10 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             }
         }
 
-        fn sync(&self) {
+        fn sync(&mut self) {
+            // Keadaan unduhan dibaca segar dari operation-nya
+            // sebelum panel/pill digambar (tick 1 detik).
+            self.refresh_downloads();
             let now = now_unix();
             let active_tab = self.tabs.get(self.active);
             let (panel_title, panel_rows) = self.panel_rows();
@@ -2524,6 +2842,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             extensions_loaded: false,
             ram: 0,
             downloads: Vec::new(),
+            download_ops: Default::default(),
             closed: Vec::new(),
             collapsed_groups: Vec::new(),
             suggestions: Vec::new(),
@@ -2876,18 +3195,50 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 let url = normalize_input_with(&url, &app.store.settings.search_engine);
                 app.new_tab(window, Kind::Normal, &url, w, h, true);
             }
-            UserEvent::DownloadStarted(name, path) => {
+            UserEvent::DownloadStarted(name, path, url, kind) => {
+                // Privat/Sekali Pakai tampil sementara selama
+                // jalan/jeda supaya bisa dijeda; entri dihapus
+                // saat terminal (refresh_downloads/fallback di
+                // bawah), tidak tertinggal di panel.
                 app.downloads.push(Download {
                     name,
                     path,
+                    url,
+                    kind,
                     state: "jalan".into(),
+                    received: 0,
+                    total: 0,
+                    can_resume: false,
+                    missing: false,
                 });
             }
-            UserEvent::DownloadDone(_url, path, ok) => {
-                if let Some(d) = app.downloads.iter_mut().rev().find(|d| d.state == "jalan") {
-                    d.state = if ok { "selesai".into() } else { "gagal".into() };
-                    if let Some(p) = path {
-                        d.path = p;
+            UserEvent::DownloadDone(url, path, ok, kind) => {
+                // Operation menentukan: event selesai wry ikut
+                // terpanggil saat jeda (interrupted), jadi
+                // refresh dulu. Fallback di bawah hanya buat
+                // entri yang operation-nya sudah tidak ada
+                // (terlepas lewat batas 32/gagal ditangkap).
+                app.refresh_downloads();
+                let ops: Vec<_> = app.download_ops.borrow().clone();
+                let idx = app.downloads.iter().rposition(|d| {
+                    d.kind == kind
+                        && (d.state == "jalan" || d.state == "jeda")
+                        && download_op_lookup(&ops, &d.path, &d.name).is_none()
+                        && match &path {
+                            Some(p) => &d.path == p || d.url == url,
+                            None => d.url == url,
+                        }
+                });
+                if let Some(idx) = idx {
+                    if app.downloads[idx].kind != Kind::Normal {
+                        app.downloads.remove(idx);
+                    } else {
+                        app.downloads[idx].state =
+                            if ok { "selesai".into() } else { "gagal".into() };
+                        app.downloads[idx].can_resume = false;
+                        if let Some(p) = path {
+                            app.downloads[idx].path = p;
+                        }
                     }
                 }
             }
@@ -2949,6 +3300,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                         app.navigate_active(window, &url, w, h);
                     }
                 }
+                Panel::Downloads => app.click_download(i),
                 Panel::Settings => app.cycle_setting(i),
                 Panel::Extensions => app.toggle_extension_row(i),
                 _ => {}

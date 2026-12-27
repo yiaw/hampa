@@ -2268,6 +2268,89 @@ pub fn downscale_bgra_to_16(
     Some(out)
 }
 
+/// Maks operation unduhan WebView2 yang ditahan buat jeda/
+/// lanjutkan: lebih dari ini yang tertua dilepas, unduhannya
+/// sendiri tetap jalan, cuma tidak bisa dijeda dari panel.
+pub const MAX_DOWNLOAD_OPERATIONS: usize = 32;
+
+/// Persen unduhan buat panel: hanya ada kalau totalnya
+/// diketahui (total > 0). Total tidak diketahui berarti
+/// tidak ada persen karangan, pemanggil menampilkan byte
+/// diterima saja. Hasil selalu 0..=100, byte diterima di
+/// luar rentang (negatif/kelebihan) dijepit.
+pub fn download_percent(received: i64, total: i64) -> Option<u32> {
+    if total <= 0 {
+        return None;
+    }
+    let received = received.clamp(0, total) as i128;
+    Some((received * 100 / total as i128) as u32)
+}
+
+/// Ukuran byte ringkas buat baris unduhan: B/KB/MB/GB/TB,
+/// satu desimal yang dibuang kalau nol. Negatif dianggap 0.
+pub fn format_bytes(bytes: i64) -> String {
+    const UNITS: &[&str] = &["B", "KB", "MB", "GB", "TB"];
+    let mut value = bytes.max(0) as f64;
+    let mut unit = 0;
+    // Ambang 1023.95: nilai yang dibulatkan satu desimal
+    // jadi 1024.0 naik satuan, bukan tampil "1024.0 KB".
+    while value >= 1023.95 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{} B", bytes.max(0))
+    } else {
+        let text = format!("{value:.1}");
+        format!("{} {}", text.strip_suffix(".0").unwrap_or(&text), UNITS[unit])
+    }
+}
+
+/// Keputusan klik baris panel Unduhan dari state entri dan
+/// CanResume operation-nya. State persis string entri di
+/// main.rs: jalan/jeda/selesai/gagal. Jeda yang tidak bisa
+/// dilanjutkan, gagal, dan state asing tidak membuka apa pun.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DownloadClick {
+    Pause,
+    Resume,
+    OpenFolder,
+    Nothing,
+}
+
+pub fn download_click_action(state: &str, can_resume: bool) -> DownloadClick {
+    match state {
+        "jalan" => DownloadClick::Pause,
+        "jeda" if can_resume => DownloadClick::Resume,
+        "selesai" => DownloadClick::OpenFolder,
+        _ => DownloadClick::Nothing,
+    }
+}
+
+/// Berkas unduhan benar-benar anak langsung folder unduhan?
+/// Dicek sebelum folder dibuka dari panel: path hasil yang
+/// induknya bukan folder unduhan (subfolder, `..`, folder
+/// lain) tidak pernah dibuka. Pemisah `/` dan `\` sama,
+/// huruf besar/kecil diabaikan seperti path Windows.
+pub fn download_parent_is(path: &str, dir: &str) -> bool {
+    let norm = |s: &str| {
+        s.replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_lowercase()
+    };
+    let path = norm(path);
+    let dir = norm(dir);
+    if dir.is_empty() {
+        return false;
+    }
+    match path.rsplit_once('\\') {
+        Some((parent, name)) => {
+            parent == dir && !name.is_empty() && name != "." && name != ".."
+        }
+        None => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3703,5 +3786,58 @@ mod tests {
         assert!(downscale_bgra_to_16(&src, 257, 16, 64).is_none());
         assert!(downscale_bgra_to_16(&[0; 8], 16, 16, 64).is_none());
         assert!(downscale_bgra_to_16(&src, 16, 16, 10).is_none());
+    }
+
+    #[test]
+    fn unduhan_persen_dan_format_byte() {
+        // total diketahui: persen utuh dijepit 0..=100
+        assert_eq!(download_percent(0, 100), Some(0));
+        assert_eq!(download_percent(50, 200), Some(25));
+        assert_eq!(download_percent(1, 3), Some(33));
+        assert_eq!(download_percent(200, 200), Some(100));
+        assert_eq!(download_percent(300, 200), Some(100));
+        assert_eq!(download_percent(-5, 200), Some(0));
+        assert_eq!(download_percent(i64::MAX, i64::MAX), Some(100));
+        // total tidak diketahui: tidak ada persen karangan
+        assert_eq!(download_percent(500, 0), None);
+        assert_eq!(download_percent(500, -1), None);
+        assert_eq!(download_percent(0, 0), None);
+        // format byte ringkas
+        assert_eq!(format_bytes(0), "0 B");
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(-1), "0 B");
+        assert_eq!(format_bytes(1024), "1 KB");
+        assert_eq!(format_bytes(1536), "1.5 KB");
+        assert_eq!(format_bytes(1024 * 1024), "1 MB");
+        assert_eq!(format_bytes(5 * 1024 * 1024 / 2), "2.5 MB");
+        assert_eq!(format_bytes(1024 * 1024 * 1024), "1 GB");
+        assert_eq!(format_bytes(3 * 1024 * 1024 * 1024 * 1024), "3 TB");
+        // tepi pembulatan tidak tampil 1024.0 / x.0
+        assert_eq!(format_bytes(1024 * 1024 - 1), "1 MB");
+        assert_eq!(format_bytes(2000), "2 KB");
+    }
+
+    #[test]
+    fn unduhan_keputusan_klik_dan_induk_folder() {
+        assert_eq!(download_click_action("jalan", false), DownloadClick::Pause);
+        assert_eq!(download_click_action("jalan", true), DownloadClick::Pause);
+        assert_eq!(download_click_action("jeda", true), DownloadClick::Resume);
+        // jeda yang tidak bisa dilanjutkan tidak membuka apa pun
+        assert_eq!(download_click_action("jeda", false), DownloadClick::Nothing);
+        assert_eq!(download_click_action("selesai", false), DownloadClick::OpenFolder);
+        assert_eq!(download_click_action("gagal", true), DownloadClick::Nothing);
+        assert_eq!(download_click_action("", true), DownloadClick::Nothing);
+        assert_eq!(download_click_action("asing", true), DownloadClick::Nothing);
+        // anak langsung folder unduhan saja, huruf/pemisah bebas
+        let dir = "C:\\Users\\A\\Downloads";
+        assert!(download_parent_is("C:\\Users\\A\\Downloads\\file.zip", dir));
+        assert!(download_parent_is("c:/users/a/downloads/file.zip", dir));
+        assert!(download_parent_is("C:\\Users\\A\\Downloads\\file.zip", "C:\\Users\\A\\Downloads\\"));
+        // subfolder, folder lain, dan .. ditolak
+        assert!(!download_parent_is("C:\\Users\\A\\Downloads\\sub\\file.zip", dir));
+        assert!(!download_parent_is("C:\\Users\\A\\Documents\\file.zip", dir));
+        assert!(!download_parent_is("C:\\Users\\A\\Downloads\\..", dir));
+        assert!(!download_parent_is("file.zip", dir));
+        assert!(!download_parent_is("C:\\Users\\A\\Downloads\\file.zip", ""));
     }
 }
