@@ -773,6 +773,14 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
         /// sekali pakai, sesudah navigasi, dan ganti tab.
         suggestions: Vec<(String, String, bool)>,
         suggestions_tab: Option<u64>,
+        /// Kueri panel cari tab + peta baris tampil ke indeks
+        /// tab asli (dan id-nya buat cek baris basi) dari
+        /// render terakhir. Memori saja: tidak pernah masuk
+        /// disk/log/riwayat/sesi, dibersihkan saat panel
+        /// cari tab dibuka dan ditutup/diganti panel lain.
+        tab_search_query: String,
+        tab_search_indices: Vec<usize>,
+        tab_search_ids: Vec<u64>,
         /// Cache favicon memori profil aktif, tab normal saja.
         favicon_cache: FaviconCache,
         profile: String,
@@ -1037,7 +1045,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             });
             if activate || self.tabs.len() == 1 {
                 self.active = self.tabs.len() - 1;
-                self.panel = Panel::None;
+                self.close_panel();
                 self.layout(w, h);
                 if url == HOME_URL {
                     native::focus_addr(false);
@@ -1106,7 +1114,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             if let Some(g) = self.tabs[at].group.clone() {
                 self.collapsed_groups.retain(|c| c != &g);
             }
-            self.panel = Panel::None;
+            self.close_panel();
             self.layout(w, h);
             if self.tabs[at].url == HOME_URL {
                 native::focus_addr(false);
@@ -1177,7 +1185,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 self.tabs[self.active].last_active = Instant::now();
             }
             self.active = index;
-            self.panel = Panel::None;
+            self.close_panel();
             self.tabs[index].last_active = Instant::now();
             if self.tabs[index].view.is_none() && self.tabs[index].url != HOME_URL {
                 let (id, kind, url) = {
@@ -1439,7 +1447,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 favicon_watermark: 0,
             });
             self.active = at;
-            self.panel = Panel::None;
+            self.close_panel();
             self.layout(w, h);
             if self.tabs[at].url == HOME_URL {
                 native::focus_addr(false);
@@ -1536,7 +1544,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 favicon_watermark: 0,
             });
             self.active = at;
-            self.panel = Panel::None;
+            self.close_panel();
             self.layout(w, h);
             if let Some(view) = &self.tabs[at].view {
                 let _ = view.focus();
@@ -1811,7 +1819,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             if let Some(g) = &self.tabs[at].group.clone() {
                 self.collapsed_groups.retain(|c| c != g);
             }
-            self.panel = Panel::None;
+            self.close_panel();
             self.layout(w, h);
             self.save_session();
         }
@@ -1946,6 +1954,83 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             self.suggestions_tab = None;
         }
 
+        fn clear_tab_search(&mut self) {
+            self.tab_search_query.clear();
+            self.tab_search_indices.clear();
+            self.tab_search_ids.clear();
+        }
+
+        /// Satu pintu ganti panel: meninggalkan panel cari
+        /// tab (tutup atau diganti panel lain) selalu
+        /// membersihkan kueri dan peta barisnya dari memori.
+        /// Pemulihan teks bilah alamat ke URL tab aktif
+        /// dikerjakan native::sync saat transisi panelnya.
+        fn set_panel(&mut self, panel: Panel) {
+            if self.panel == Panel::Tabs && panel != Panel::Tabs {
+                self.clear_tab_search();
+            }
+            self.panel = panel;
+        }
+
+        fn close_panel(&mut self) {
+            self.set_panel(Panel::None);
+        }
+
+        /// Buka panel cari tab dari menu (tanpa shortcut):
+        /// kueri mulai kosong, saran alamat dimatikan, bilah
+        /// alamat dikosongkan dan difokuskan jadi kolom
+        /// saring. Daftar awal semua tab sejenis tab aktif
+        /// urutan strip, dihitung panel_rows saat sync.
+        fn open_tab_search(&mut self) {
+            self.clear_suggestions();
+            self.clear_tab_search();
+            self.panel = Panel::Tabs;
+            native::begin_tab_search();
+        }
+
+        /// Klik/Enter baris panel cari tab: baris dipetakan
+        /// ke indeks tab asli render terakhir dan id-nya
+        /// dicek, tab yang sudah tertutup/bergeser tidak
+        /// membuat crash dan tidak mengaktifkan tab lain.
+        /// Baris "tidak ada tab cocok" tidak punya indeks,
+        /// kliknya tidak melakukan apa-apa. Tab aktif
+        /// sendiri cuma menutup panel tanpa reload dan
+        /// tanpa membangunkan apa pun; tab lain diaktifkan
+        /// biasa (tab tidur bangun, grup terlipat terbuka).
+        fn click_tab_search_row(
+            &mut self,
+            window: &tao::window::Window,
+            row: usize,
+            w: f64,
+            h: f64,
+        ) {
+            let (Some(&index), Some(&id)) = (
+                self.tab_search_indices.get(row),
+                self.tab_search_ids.get(row),
+            ) else {
+                return;
+            };
+            let index = if self.tabs.get(index).map(|t| t.id) == Some(id) {
+                index
+            } else if let Some(pos) = self.tabs.iter().position(|t| t.id == id) {
+                pos
+            } else {
+                return;
+            };
+            if index == self.active {
+                self.close_panel();
+                if self.tabs[index].url == HOME_URL
+                    || self.tabs[index].view.is_none()
+                {
+                    native::focus_addr(false);
+                } else if let Some(view) = &self.tabs[index].view {
+                    let _ = view.focus();
+                }
+                return;
+            }
+            self.activate(window, index, w, h);
+        }
+
         /// Saran alamat saat mengetik: bookmark + riwayat
         /// profil aktif saja, lokal tanpa jaringan dan tanpa
         /// saran mesin pencari, maks 8, pindai terbatas di
@@ -1955,6 +2040,19 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
         /// tampil di privat). Mode cari/ganti nama ditahan
         /// native, tidak pernah sampai sini.
         fn address_edited(&mut self, text: &str) {
+            // Panel cari tab: ketikan bilah alamat menyaring
+            // daftar tab, bukan saran alamat dan tidak
+            // pernah menavigasi. Berlaku juga di tab privat/
+            // Sekali Pakai (panelnya hanya tab sejenis itu),
+            // kueri maks 128 karakter dan memori saja.
+            if self.panel == Panel::Tabs {
+                self.tab_search_query = text
+                    .chars()
+                    .take(MAX_TAB_SEARCH_QUERY_CHARS)
+                    .collect();
+                self.clear_suggestions();
+                return;
+            }
             let Some(tab) = self.tabs.get(self.active) else {
                 self.clear_suggestions();
                 return;
@@ -2016,7 +2114,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             }
             let url = normalize_input_with(input, &self.store.settings.search_engine);
             let index = self.active;
-            self.panel = Panel::None;
+            self.close_panel();
             if url == HOME_URL {
                 // Pulang ke beranda native: renderer dimatikan,
                 // favicon situs lama dibuang ke penanda netral.
@@ -2110,7 +2208,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 .map(|t| (t.title.clone(), t.url.clone()))
                 .collect();
             self.store.bookmark_tabs(&tabs);
-            self.panel = Panel::Bookmarks;
+            self.set_panel(Panel::Bookmarks);
         }
 
         fn toggle_bookmark_active(&mut self) {
@@ -2266,7 +2364,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             }
         }
 
-        fn panel_rows(&self) -> (String, Vec<(String, String)>) {
+        fn panel_rows(&mut self) -> (String, Vec<(String, String)>) {
             let en = self.store.settings.lang == "en";
             match self.panel {
                 Panel::Bookmarks => (
@@ -2429,6 +2527,126 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                     }
                     (if en { "Extensions (click an extension to turn it on/off, applies on restart)".into() } else { "Ekstensi (klik ekstensi buat aktif/nonaktif, berlaku sesudah dibuka ulang)".into() }, rows)
                 }
+                Panel::Tabs => {
+                    // Hanya tab sejenis tab aktif (normal
+                    // termasuk beranda normal, privat hanya
+                    // privat, Sekali Pakai hanya Sekali
+                    // Pakai), urutan strip kiri-ke-kanan,
+                    // disaring metadata memori saja maks 50.
+                    // Peta baris ke indeks asli + id disimpan
+                    // buat klik/Enter render ini.
+                    let active_kind = self
+                        .tabs
+                        .get(self.active)
+                        .map(|t| t.kind.as_str())
+                        .unwrap_or("");
+                    let candidates: Vec<usize> = self
+                        .tabs
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, t)| {
+                            tab_search_includes(active_kind, t.kind.as_str())
+                        })
+                        .map(|(i, _)| i)
+                        .collect();
+                    // Alamat yang disaring sama dengan yang
+                    // tampil di sub-baris (display_url), jadi
+                    // isi data URL tidak bocor ke panel.
+                    let entries: Vec<(String, String)> = candidates
+                        .iter()
+                        .map(|i| {
+                            let t = &self.tabs[*i];
+                            (t.title.clone(), display_url(&t.url))
+                        })
+                        .collect();
+                    let refs: Vec<(&str, &str)> = entries
+                        .iter()
+                        .map(|(t, u)| (t.as_str(), u.as_str()))
+                        .collect();
+                    let matched = filter_open_tabs(
+                        &refs,
+                        &self.tab_search_query,
+                        MAX_TAB_SEARCH_RESULTS,
+                    );
+                    self.tab_search_indices =
+                        matched.iter().map(|pos| candidates[*pos]).collect();
+                    self.tab_search_ids = self
+                        .tab_search_indices
+                        .iter()
+                        .map(|i| self.tabs[*i].id)
+                        .collect();
+                    let title = if en {
+                        "Search open tabs (type in the address bar, click a row to jump)"
+                    } else {
+                        "Cari tab terbuka (ketik di bilah alamat, klik baris untuk lompat)"
+                    }
+                    .into();
+                    if matched.is_empty() {
+                        // Baris jujur tanpa indeks: klik/Enter
+                        // tidak melakukan apa-apa.
+                        return (
+                            title,
+                            vec![(
+                                if en {
+                                    "No matching tabs".into()
+                                } else {
+                                    "Tidak ada tab cocok".into()
+                                },
+                                if en {
+                                    "Change the search text in the address bar".into()
+                                } else {
+                                    "Ubah kata pencarian di bilah alamat".into()
+                                },
+                            )],
+                        );
+                    }
+                    let rows = matched
+                        .iter()
+                        .map(|pos| {
+                            let index = candidates[*pos];
+                            let t = &self.tabs[index];
+                            let url = &entries[*pos].1;
+                            let main = if t.title.trim().is_empty() {
+                                url.clone()
+                            } else {
+                                t.title.clone()
+                            };
+                            // Penanda di sub-baris sebelum
+                            // alamat: aktif, pin, grup, bisu,
+                            // tidur. Judul sama dibedakan
+                            // alamatnya di sub yang sama.
+                            let mut marks: Vec<String> = Vec::new();
+                            if index == self.active {
+                                marks.push(
+                                    if en { "active" } else { "aktif" }.into(),
+                                );
+                            }
+                            if t.pinned {
+                                marks.push("pin".into());
+                            }
+                            if let Some(g) = &t.group {
+                                marks.push(if en {
+                                    format!("group {g}")
+                                } else {
+                                    format!("grup {g}")
+                                });
+                            }
+                            if t.muted {
+                                marks.push(
+                                    if en { "muted" } else { "bisu" }.into(),
+                                );
+                            }
+                            if t.view.is_none() && t.url != HOME_URL {
+                                marks.push(
+                                    if en { "sleeping" } else { "tidur" }.into(),
+                                );
+                            }
+                            marks.push(url.clone());
+                            (main, marks.join(" · "))
+                        })
+                        .collect();
+                    (title, rows)
+                }
                 Panel::None => (String::new(), Vec::new()),
             }
         }
@@ -2478,7 +2696,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 }
                 9 => s.extensions = !s.extensions,
                 10 => {
-                    self.panel = Panel::Extensions;
+                    self.set_panel(Panel::Extensions);
                     return;
                 }
                 11 => {
@@ -2557,8 +2775,10 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             // sebelum panel/pill digambar (tick 1 detik).
             self.refresh_downloads();
             let now = now_unix();
-            let active_tab = self.tabs.get(self.active);
+            // panel_rows &mut (peta baris cari tab), jadi
+            // sebelum meminjam tab aktif buat snapshot.
             let (panel_title, panel_rows) = self.panel_rows();
+            let active_tab = self.tabs.get(self.active);
             let groups_now: Vec<Option<String>> =
                 self.tabs.iter().map(|t| t.group.clone()).collect();
             let tampil = visible_tab_indices(&groups_now, &self.collapsed_groups);
@@ -2876,6 +3096,9 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             collapsed_groups: Vec::new(),
             suggestions: Vec::new(),
             suggestions_tab: None,
+            tab_search_query: String::new(),
+            tab_search_indices: Vec::new(),
+            tab_search_ids: Vec::new(),
             favicon_cache: FaviconCache::default(),
             profile: profile_name(),
             restoring: true,
@@ -3321,13 +3544,24 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             Action::Star => app.toggle_bookmark_active(),
             Action::SleepOthers => app.sleep_others(),
             Action::Downloads => {
-                app.panel = if app.panel == Panel::Downloads {
+                app.set_panel(if app.panel == Panel::Downloads {
                     Panel::None
                 } else {
                     Panel::Downloads
-                };
+                });
             }
-            Action::Navigate(url) => app.navigate_active(window, &url, w, h),
+            Action::Navigate(url) => {
+                // Jaga-jaga jalur Enter bilah alamat: selama
+                // panel cari tab terbuka, teks kueri tidak
+                // pernah jadi navigasi; Enter memilih hasil
+                // pertama (native juga sudah memetakannya
+                // ke PanelRow(0)).
+                if app.panel == Panel::Tabs {
+                    app.click_tab_search_row(window, 0, w, h);
+                } else {
+                    app.navigate_active(window, &url, w, h);
+                }
+            }
             Action::PanelRow(i) => match app.panel {
                 Panel::Bookmarks => {
                     if let Some(b) = app.store.bookmarks.get(i).cloned() {
@@ -3349,10 +3583,11 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 Panel::Downloads => app.click_download(i),
                 Panel::Settings => app.cycle_setting(i),
                 Panel::Extensions => app.toggle_extension_row(i),
+                Panel::Tabs => app.click_tab_search_row(window, i, w, h),
                 _ => {}
             },
             Action::PanelClose => {
-                app.panel = Panel::None;
+                app.close_panel();
                 if app.tabs.get(app.active).map(|t| t.url == HOME_URL).unwrap_or(false) {
                     native::focus_addr(false);
                 }
@@ -3386,6 +3621,12 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             return;
         }
         if let Some(nama) = action.strip_prefix("renameGroup:") {
+            // Editor nama grup memakai bilah alamat yang
+            // sama: panel cari tab ditutup dulu (kueri
+            // dibersihkan), jangan berebut kolom itu.
+            if app.panel == Panel::Tabs {
+                app.close_panel();
+            }
             app.clear_suggestions();
             native::set_rename_mode(nama);
             return;
@@ -3412,7 +3653,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 // Satu Esc satu tingkat teratas (Athena/Hoenir):
                 // panel terbuka ditutup dulu, baru stop muatan.
                 if app.panel != Panel::None {
-                    app.panel = Panel::None;
+                    app.close_panel();
                 } else {
                     app.stop_active();
                 }
@@ -3464,11 +3705,13 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             "addr" => native::focus_addr(true),
             "bookmark" => app.toggle_bookmark_active(),
             "bookmarkAll" => app.bookmark_all_tabs(),
-            "bookmarks" => app.panel = Panel::Bookmarks,
-            "history" => app.panel = Panel::History,
-            "downloads" => app.panel = Panel::Downloads,
-            "settings" => app.panel = Panel::Settings,
-            "extensions" => app.panel = Panel::Extensions,
+            "bookmarks" => app.set_panel(Panel::Bookmarks),
+            "history" => app.set_panel(Panel::History),
+            "downloads" => app.set_panel(Panel::Downloads),
+            "settings" => app.set_panel(Panel::Settings),
+            "extensions" => app.set_panel(Panel::Extensions),
+            // Menu saja, sengaja tanpa shortcut keyboard.
+            "tabSearch" => app.open_tab_search(),
             "translate" => {
                 let url = app.tabs.get(app.active).map(|t| t.url.clone()).unwrap_or_default();
                 if let Some(t) = translate_url(&url, &app.store.settings.lang) {
@@ -3476,6 +3719,12 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 }
             }
             "find" => {
+                // Kolom cari halaman memakai bilah alamat
+                // yang sama: panel cari tab ditutup dulu
+                // (kueri dibersihkan), jangan berebut kolom.
+                if app.panel == Panel::Tabs {
+                    app.close_panel();
+                }
                 app.clear_suggestions();
                 native::set_find_mode();
             }

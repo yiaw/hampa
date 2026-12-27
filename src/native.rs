@@ -35,6 +35,9 @@ pub enum Panel {
     Downloads,
     Settings,
     Extensions,
+    /// Cari tab terbuka: bilah alamat jadi kolom saring,
+    /// baris panel daftar tab sejenis tab aktif.
+    Tabs,
 }
 
 #[derive(Clone, Debug)]
@@ -895,6 +898,7 @@ unsafe fn show_menu(hwnd: HWND, x: i32, y: i32, lang_en: bool, close_others: usi
             ("Bookmark all tabs\tCtrl+Shift+D".into(), "bookmarkAll".into(), 16),
             ("History\tCtrl+H".into(), "history".into(), 4),
             ("Downloads\tCtrl+J".into(), "downloads".into(), 5),
+            ("Search open tabs".into(), "tabSearch".into(), 30),
             ("Find in page\tCtrl+F".into(), "find".into(), 6),
             ("Zoom in".into(), "zoomIn".into(), 7),
             ("Zoom out".into(), "zoomOut".into(), 8),
@@ -925,6 +929,7 @@ unsafe fn show_menu(hwnd: HWND, x: i32, y: i32, lang_en: bool, close_others: usi
             ("Bookmark semua tab\tCtrl+Shift+D".into(), "bookmarkAll".into(), 16),
             ("Riwayat\tCtrl+H".into(), "history".into(), 4),
             ("Unduhan\tCtrl+J".into(), "downloads".into(), 5),
+            ("Cari tab terbuka".into(), "tabSearch".into(), 30),
             ("Cari di halaman\tCtrl+F".into(), "find".into(), 6),
             ("Zoom masuk".into(), "zoomIn".into(), 7),
             ("Zoom keluar".into(), "zoomOut".into(), 8),
@@ -948,10 +953,10 @@ unsafe fn show_menu(hwnd: HWND, x: i32, y: i32, lang_en: bool, close_others: usi
         ]
     };
     // Item grup tab dinamis sesudah item tetap: buat grup,
-    // masuk grup yang ada, keluar, bubarkan. Id mulai 30
-    // (21/22 dipakai geser tab).
+    // masuk grup yang ada, keluar, bubarkan. Id mulai 31
+    // (1-29 item tetap lama, 30 cari tab terbuka).
     for (i, (label, action)) in group_items.into_iter().enumerate() {
-        items.push((label, action, 30 + i as u32));
+        items.push((label, action, 31 + i as u32));
     }
     if close_right > 0 {
         items.insert(3, (right_label, "closeRight".into(), 19));
@@ -1363,10 +1368,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                             sh.suppress_edit_change,
                             sh.find_mode || sh.rename_mode.is_some(),
                             sh.list,
+                            sh.snap.panel == Panel::Tabs,
                         )
                     })
                 });
-                if let Some((suppress, editor_mode, list)) = state {
+                if let Some((suppress, editor_mode, list, tab_search)) = state {
                     if suppress {
                         return 0;
                     }
@@ -1375,6 +1381,25 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                         return 0;
                     }
                     let text = edit_text(lparam as HWND);
+                    if tab_search {
+                        // Panel cari tab: ketikan menyaring
+                        // daftar tab di main, bukan saran
+                        // alamat. Daftar saran tidak pernah
+                        // di-arm, kueri tidak disimpan di
+                        // suggest_query, gulir panel kembali
+                        // ke atas supaya hasil pertama terlihat.
+                        SHARED.with(|cell| {
+                            if let Some(sh) = cell.borrow_mut().as_mut() {
+                                sh.suggest_query.clear();
+                                sh.suggest_sel = None;
+                                sh.suggest_armed = false;
+                                sh.panel_scroll = 0;
+                            }
+                        });
+                        hide_suggestions(true);
+                        push_action(Action::AddressEdited(text));
+                        return 0;
+                    }
                     SHARED.with(|cell| {
                         if let Some(sh) = cell.borrow_mut().as_mut() {
                             sh.suggest_query = text.clone();
@@ -1539,6 +1564,23 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
     if msg == WM_KEYDOWN {
         match wparam as u32 {
             0x0D => {
+                // Enter di panel cari tab memilih hasil
+                // pertama (baris 0), tidak pernah menavigasi
+                // ke teks kueri. Hasil kosong baris 0-nya
+                // baris "tidak ada tab cocok" dan main
+                // mengabaikannya, panel tetap terbuka.
+                let tab_search = SHARED.with(|cell| {
+                    cell.borrow().as_ref().map(|sh| {
+                        sh.snap.panel == Panel::Tabs
+                            && !sh.find_mode
+                            && sh.rename_mode.is_none()
+                    }).unwrap_or(false)
+                });
+                if tab_search {
+                    hide_suggestions(true);
+                    push_action(Action::PanelRow(0));
+                    return 0;
+                }
                 // Enter dengan saran terpilih membuka saran
                 // itu di tab aktif yang sama, tidak pernah
                 // tab baru diam-diam. Tanpa pilihan: teks
@@ -1851,6 +1893,22 @@ pub fn sync(hwnd_isize: isize, snap: Snap) {
             borrow.as_mut().map(|sh| {
                 let dark_changed = sh.snap.dark != snap.dark;
                 let editing_rename = sh.rename_mode.is_some();
+                // Ganti panel: gulir kembali ke atas, baris
+                // pertama panel baru tidak tersembunyi sisa
+                // gulir panel lama. Keluar dari panel cari
+                // tab: kolom alamat dipulihkan ke URL tab
+                // aktif walau fokus masih di kolom itu,
+                // kueri saring tidak tertinggal sebagai
+                // alamat; mode cari/ganti nama yang baru
+                // dimulai dari panel itu tidak ditimpa.
+                let panel_changed = sh.snap.panel != snap.panel;
+                let restore_addr = sh.snap.panel == Panel::Tabs
+                    && snap.panel != Panel::Tabs
+                    && !sh.find_mode
+                    && sh.rename_mode.is_none();
+                if panel_changed {
+                    sh.panel_scroll = 0;
+                }
                 // Panel terbuka juga menutup daftar dan
                 // mematikannya, tidak muncul lagi saat panel
                 // ditutup tanpa mengetik ulang.
@@ -1877,14 +1935,18 @@ pub fn sync(hwnd_isize: isize, snap: Snap) {
                     sh.snap.suggestions.clone(),
                     sh.suggest_armed,
                     dark_changed,
+                    restore_addr,
                 )
             })
         });
-        if let Some((edit, list, url, editing_rename, editor_mode, changed, suggestions, armed, dark_changed)) = got {
+        if let Some((edit, list, url, editing_rename, editor_mode, changed, suggestions, armed, dark_changed, restore_addr)) = got {
             if dark_changed && !list.is_null() && IsWindowVisible(list) != 0 {
                 InvalidateRect(list, std::ptr::null(), 1);
             }
-            if !editing_rename && GetFocus() != edit && edit_text(edit) != url {
+            if !editing_rename
+                && (restore_addr || GetFocus() != edit)
+                && edit_text(edit) != url
+            {
                 set_edit_text(edit, &url);
             }
             if changed && !list.is_null() {
@@ -1921,6 +1983,33 @@ pub fn focus_addr(select: bool) {
             if select {
                 SendMessageW(edit, 0x00B1, 0, -1);
             }
+        }
+    }
+}
+
+/// Buka panel cari tab: bilah alamat dikosongkan jadi kolom
+/// saring dan difokuskan, saran alamat dimatikan, mode cari
+/// halaman/ganti nama yang lagi jalan dibatalkan supaya
+/// ketikan benar-benar menyaring tab. Kueri lama tidak
+/// pernah dibawa masuk. Nol proses/renderer baru.
+pub fn begin_tab_search() {
+    let edit = SHARED.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        borrow.as_mut().map(|sh| {
+            sh.find_mode = false;
+            sh.rename_mode = None;
+            sh.suggest_query.clear();
+            sh.suggest_sel = None;
+            sh.suggest_armed = false;
+            sh.panel_scroll = 0;
+            sh.edit
+        })
+    });
+    if let Some(edit) = edit {
+        unsafe {
+            hide_suggestions(true);
+            set_edit_text(edit, "");
+            SetFocus(edit);
         }
     }
 }

@@ -594,6 +594,66 @@ pub fn address_suggestions(
     out
 }
 
+/// Batas cari tab terbuka: hasil maks 50 baris, kueri yang
+/// dipakai maks 128 karakter pertama. Saring metadata tab
+/// yang sudah ada di memori saja, nol proses/renderer baru.
+pub const MAX_TAB_SEARCH_RESULTS: usize = 50;
+pub const MAX_TAB_SEARCH_QUERY_CHARS: usize = 128;
+
+/// Tab mana yang boleh tampil di panel cari tab: hanya tab
+/// sejenis dengan tab aktif. Panel dari tab normal hanya
+/// tab normal (beranda normal ikut), dari tab privat hanya
+/// tab privat, dari Sekali Pakai hanya Sekali Pakai, jadi
+/// judul/alamat tab jenis lain tidak pernah bocor ke panel.
+/// Jenis tidak dikenal tidak menampilkan apa pun.
+pub fn tab_search_includes(active_kind: &str, tab_kind: &str) -> bool {
+    matches!(active_kind, "normal" | "private" | "sekali-pakai")
+        && active_kind == tab_kind
+}
+
+/// Saring tab terbuka menurut kueri: tiap token (pisah
+/// spasi) harus muncul di judul atau alamat, tidak peka
+/// huruf besar/kecil, token boleh cocok di judul dan token
+/// lain di alamat tab yang sama. Kueri kosong/spasi saja
+/// mengembalikan semua tab. Urutan masukan dipertahankan
+/// (urutan strip kiri-ke-kanan pemanggil), judul sama tetap
+/// tampil semua karena yang dikembalikan indeks, bukan
+/// judul. Hasil dipotong `limit`; kueri dipotong 128
+/// karakter pertama sebelum ditokenkan.
+pub fn filter_open_tabs(
+    tabs: &[(&str, &str)],
+    query: &str,
+    limit: usize,
+) -> Vec<usize> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let capped: String = query.chars().take(MAX_TAB_SEARCH_QUERY_CHARS).collect();
+    let tokens: Vec<String> = capped
+        .split_whitespace()
+        .map(|t| t.to_lowercase())
+        .collect();
+    let mut out: Vec<usize> = Vec::new();
+    for (i, (title, url)) in tabs.iter().enumerate() {
+        if out.len() >= limit {
+            break;
+        }
+        if tokens.is_empty() {
+            out.push(i);
+            continue;
+        }
+        let title_lower = title.to_lowercase();
+        let url_lower = url.to_lowercase();
+        if tokens
+            .iter()
+            .all(|t| title_lower.contains(t.as_str()) || url_lower.contains(t.as_str()))
+        {
+            out.push(i);
+        }
+    }
+    out
+}
+
 /// Domain iklan/tracker pihak ketiga umum. Titik integrasi blocking:
 /// wry tidak mengekspos WebResourceRequested, jadi daftar ini dipakai
 /// untuk memblokir navigasi main-frame + disiapkan untuk interceptor.
@@ -3815,6 +3875,75 @@ mod tests {
         // tepi pembulatan tidak tampil 1024.0 / x.0
         assert_eq!(format_bytes(1024 * 1024 - 1), "1 MB");
         assert_eq!(format_bytes(2000), "2 KB");
+    }
+
+    #[test]
+    fn cari_tab_token_case_dan_kosong_semua() {
+        let tabs = [
+            ("Berita Pagi", "https://contoh.test/berita"),
+            ("Resep Rendang", "https://dapur.test/rendang"),
+            ("Tab baru", HOME_URL),
+        ];
+        // kosong/spasi saja: semua, urutan strip
+        assert_eq!(filter_open_tabs(&tabs, "", 50), vec![0, 1, 2]);
+        assert_eq!(filter_open_tabs(&tabs, "   ", 50), vec![0, 1, 2]);
+        // token tidak peka huruf, boleh judul + alamat
+        assert_eq!(filter_open_tabs(&tabs, "BERITA", 50), vec![0]);
+        assert_eq!(filter_open_tabs(&tabs, "berita contoh", 50), vec![0]);
+        assert_eq!(filter_open_tabs(&tabs, "rendang DAPUR", 50), vec![1]);
+        assert_eq!(filter_open_tabs(&tabs, "beranda", 50), vec![2]);
+        // semua token wajib cocok; tidak cocok = kosong
+        assert!(filter_open_tabs(&tabs, "berita dapur", 50).is_empty());
+        assert!(filter_open_tabs(&tabs, "tidakada", 50).is_empty());
+        assert!(filter_open_tabs(&[], "berita", 50).is_empty());
+    }
+
+    #[test]
+    fn cari_tab_maks_judul_sama_dan_kueri_panjang() {
+        // judul sama tampil dua-duanya, dibedakan alamat
+        let tabs = [
+            ("Sama", "https://satu.test/"),
+            ("Sama", "https://dua.test/"),
+            ("Lain", "https://tiga.test/"),
+        ];
+        assert_eq!(filter_open_tabs(&tabs, "sama", 50), vec![0, 1]);
+        assert_eq!(filter_open_tabs(&tabs, "sama dua", 50), vec![1]);
+        // batas hasil dipotong sesudah saring, urutan tetap
+        let banyak: Vec<(String, String)> = (0..60)
+            .map(|i| (format!("Tab {i}"), format!("https://situs{i}.test/")))
+            .collect();
+        let refs: Vec<(&str, &str)> =
+            banyak.iter().map(|(t, u)| (t.as_str(), u.as_str())).collect();
+        let out = filter_open_tabs(&refs, "tab", MAX_TAB_SEARCH_RESULTS);
+        assert_eq!(out.len(), 50);
+        assert_eq!(out[0], 0);
+        assert_eq!(out[49], 49);
+        assert_eq!(filter_open_tabs(&refs, "", 3), vec![0, 1, 2]);
+        assert!(filter_open_tabs(&refs, "tab", 0).is_empty());
+        // kueri lewat 128 karakter: ekornya tidak dipakai,
+        // jadi token sesudah batas tidak menggagalkan cocok
+        let panjang = format!("{} tidakada", "a".repeat(128));
+        let tabs = [("Judul", &format!("https://{}.test/", "a".repeat(128)))];
+        let refs: Vec<(&str, &str)> =
+            tabs.iter().map(|(t, u)| (*t, u.as_str())).collect();
+        assert_eq!(filter_open_tabs(&refs, &panjang, 50), vec![0]);
+    }
+
+    #[test]
+    fn cari_tab_isolasi_sejenis_saja() {
+        // normal hanya normal (beranda normal ikut di main),
+        // privat hanya privat, sekali pakai hanya sekali pakai
+        assert!(tab_search_includes("normal", "normal"));
+        assert!(!tab_search_includes("normal", "private"));
+        assert!(!tab_search_includes("normal", "sekali-pakai"));
+        assert!(tab_search_includes("private", "private"));
+        assert!(!tab_search_includes("private", "normal"));
+        assert!(!tab_search_includes("private", "sekali-pakai"));
+        assert!(tab_search_includes("sekali-pakai", "sekali-pakai"));
+        assert!(!tab_search_includes("sekali-pakai", "normal"));
+        assert!(!tab_search_includes("sekali-pakai", "private"));
+        assert!(!tab_search_includes("asing", "asing"));
+        assert!(!tab_search_includes("", ""));
     }
 
     #[test]
