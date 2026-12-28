@@ -3663,8 +3663,9 @@ pub fn downscale_bgra_to_16(
 }
 
 /// Maks operation unduhan WebView2 yang ditahan buat jeda/
-/// lanjutkan: lebih dari ini yang tertua dilepas, unduhannya
-/// sendiri tetap jalan, cuma tidak bisa dijeda dari panel.
+/// lanjutkan/batalkan: lebih dari ini yang tertua dilepas,
+/// unduhannya sendiri tetap jalan, cuma tidak bisa dijeda
+/// atau dibatalkan dari panel dan panel bilang begitu.
 pub const MAX_DOWNLOAD_OPERATIONS: usize = 32;
 
 /// Persen unduhan buat panel: hanya ada kalau totalnya
@@ -3702,8 +3703,11 @@ pub fn format_bytes(bytes: i64) -> String {
 
 /// Keputusan klik baris panel Unduhan dari state entri dan
 /// CanResume operation-nya. State persis string entri di
-/// main.rs: jalan/jeda/selesai/gagal. Jeda yang tidak bisa
-/// dilanjutkan, gagal, dan state asing tidak membuka apa pun.
+/// main.rs: jalan/jeda/selesai/gagal/dibatalkan. Jeda yang
+/// tidak bisa dilanjutkan, gagal, dibatalkan, dan state
+/// asing tidak membuka apa pun dari baris utamanya;
+/// membatalkan jalan/jeda lewat baris "Batalkan unduhan"
+/// di bawahnya, bukan klik baris utama.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DownloadClick {
     Pause,
@@ -3721,24 +3725,39 @@ pub fn download_click_action(state: &str, can_resume: bool) -> DownloadClick {
     }
 }
 
-/// Entri unduhan terminal (selesai/gagal) boleh dihapus
-/// dari daftar panel; berjalan/jeda tidak, supaya hapus
-/// entri tidak pernah jadi pembatalan terselubung dan
-/// operation-nya tidak dilepas. Berkas di disk tidak
-/// pernah ikut terhapus oleh hapus entri.
+/// Entri unduhan terminal (selesai/gagal/dibatalkan)
+/// boleh dihapus dari daftar panel dan ikut dibersihkan;
+/// berjalan/jeda tidak, supaya hapus entri tidak pernah
+/// jadi pembatalan terselubung dan operation-nya tidak
+/// dilepas. Berkas di disk (termasuk parsial yang mungkin
+/// tertinggal sesudah batal) tidak pernah ikut terhapus
+/// oleh hapus entri.
 pub fn download_terminal(state: &str) -> bool {
-    matches!(state, "selesai" | "gagal")
+    matches!(state, "selesai" | "gagal" | "dibatalkan")
 }
 
-/// Baris panel Unduhan: baris "Bersihkan yang selesai
-/// dan gagal" di paling atas hanya bila ada entri
-/// terminal, lalu tiap entri satu baris utama dan
-/// entri terminal satu baris "Hapus dari daftar" tepat
-/// di bawahnya. `pos` posisi tampil (terbaru dulu).
+/// Entri unduhan aktif (berjalan/jeda) yang boleh
+/// dibatalkan dari panel lewat baris "Batalkan unduhan"
+/// di bawahnya. Selesai/gagal/dibatalkan dan state asing
+/// tidak pernah dibatalkan; jeda yang tidak bisa
+/// dilanjutkan tetap boleh dibatalkan karena batal tidak
+/// butuh dukungan lanjut dari server.
+pub fn download_cancelable(state: &str) -> bool {
+    matches!(state, "jalan" | "jeda")
+}
+
+/// Baris panel Unduhan: baris "Bersihkan yang selesai,
+/// gagal, dan dibatalkan" di paling atas hanya bila ada
+/// entri terminal, lalu tiap entri satu baris utama,
+/// entri aktif satu baris "Batalkan unduhan" tepat di
+/// bawahnya, dan entri terminal satu baris "Hapus dari
+/// daftar" tepat di bawahnya. `pos` posisi tampil
+/// (terbaru dulu).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DownloadPanelRow {
     Clear,
     Main(usize),
+    Cancel(usize),
     Delete(usize),
 }
 
@@ -3760,7 +3779,12 @@ pub fn download_panel_row(row: usize, states: &[&str]) -> Option<DownloadPanelRo
             return Some(DownloadPanelRow::Main(pos));
         }
         at += 1;
-        if download_terminal(state) {
+        if download_cancelable(state) {
+            if row == at {
+                return Some(DownloadPanelRow::Cancel(pos));
+            }
+            at += 1;
+        } else if download_terminal(state) {
             if row == at {
                 return Some(DownloadPanelRow::Delete(pos));
             }
@@ -3770,24 +3794,26 @@ pub fn download_panel_row(row: usize, states: &[&str]) -> Option<DownloadPanelRo
     None
 }
 
-/// Tunjuk entri unduhan asli buat dihapus dari daftar:
-/// indeks render terakhir dipakai hanya bila kunci
-/// persisnya (nama, path, state, url) masih entri itu
-/// dan terminal; daftar bergeser dicari kunci persisnya
-/// dan hanya diterima bila tunggal dan terminal.
-/// Duplikat persis yang bergeser ditolak, bukan ditebak,
-/// jadi klik kedua tidak pernah menghapus entri lain.
-pub fn download_delete_target(
+/// Tunjuk entri unduhan asli dari kunci persisnya (nama,
+/// path, state, url) dan syarat state-nya: indeks render
+/// terakhir dipakai hanya bila kunci persisnya masih
+/// entri itu dan state-nya memenuhi syarat; daftar
+/// bergeser dicari kunci persisnya dan hanya diterima
+/// bila tunggal dan memenuhi syarat. Duplikat persis
+/// yang bergeser ditolak, bukan ditebak, jadi klik kedua
+/// tidak pernah mengenai entri lain.
+fn download_exact_target(
     entries: &[(&str, &str, &str, &str)],
     index: usize,
     key: (&str, &str, &str, &str),
+    state_ok: fn(&str) -> bool,
 ) -> Option<usize> {
-    if entries.get(index) == Some(&key) && download_terminal(key.2) {
+    if entries.get(index) == Some(&key) && state_ok(key.2) {
         return Some(index);
     }
     let mut found = None;
     for (i, e) in entries.iter().enumerate() {
-        if *e == key && download_terminal(e.2) {
+        if *e == key && state_ok(e.2) {
             if found.is_some() {
                 return None;
             }
@@ -3797,13 +3823,38 @@ pub fn download_delete_target(
     found
 }
 
+/// Target hapus dari daftar: hanya entri terminal
+/// (selesai/gagal/dibatalkan) berkunci persis.
+pub fn download_delete_target(
+    entries: &[(&str, &str, &str, &str)],
+    index: usize,
+    key: (&str, &str, &str, &str),
+) -> Option<usize> {
+    download_exact_target(entries, index, key, download_terminal)
+}
+
+/// Target batalkan dari panel: hanya entri aktif
+/// (berjalan/jeda) berkunci persis. Entri yang sudah
+/// selesai/gagal/dibatalkan sesudah konfirmasi
+/// dipersenjatai, bergeser sebagai duplikat persis, atau
+/// hilang tidak pernah dibatalkan dan tidak dialihkan ke
+/// entri lain; pemanggil jujur bilang tidak ada yang
+/// dibatalkan.
+pub fn download_cancel_target(
+    entries: &[(&str, &str, &str, &str)],
+    index: usize,
+    key: (&str, &str, &str, &str),
+) -> Option<usize> {
+    download_exact_target(entries, index, key, download_cancelable)
+}
+
 /// Snapshot bersihkan semua: kunci persis (nama, path,
 /// state, url) tiap entri terminal yang ada saat
 /// konfirmasi dipersenjatai, duplikat persis dihitung
 /// per salinan. Berjalan/jeda tidak pernah masuk
 /// snapshot, jadi operation-nya tidak disentuh dan
-/// berkas di disk (termasuk parsial gagal) tidak
-/// pernah dihapus oleh bersihkan daftar.
+/// berkas di disk (termasuk parsial gagal/dibatalkan)
+/// tidak pernah dihapus oleh bersihkan daftar.
 pub fn download_clear_snapshot<'a>(
     entries: &[(&'a str, &'a str, &'a str, &'a str)],
 ) -> Vec<(&'a str, &'a str, &'a str, &'a str)> {
@@ -3818,9 +3869,9 @@ pub fn download_clear_snapshot<'a>(
 /// kedua: hanya entri snapshot, dicocokkan per kunci
 /// persis dan per salinan (bukan indeks tampil), dan
 /// state-nya dicek ulang terminal saat eksekusi.
-/// Entri yang baru selesai/gagal sesudah snapshot
-/// tidak ada di snapshot jadi tetap tampil, termasuk
-/// salinan duplikat persis yang baru muncul; entri
+/// Entri yang baru selesai/gagal/dibatalkan sesudah
+/// snapshot tidak ada di snapshot jadi tetap tampil,
+/// termasuk salinan duplikat persis yang baru muncul; entri
 /// snapshot yang sudah hilang/berubah state dilewati.
 /// Hasil urut naik; pemanggil menghapus dari belakang.
 pub fn download_clear_targets(
@@ -7704,6 +7755,8 @@ mod tests {
         assert_eq!(download_click_action("jeda", false), DownloadClick::Nothing);
         assert_eq!(download_click_action("selesai", false), DownloadClick::OpenFolder);
         assert_eq!(download_click_action("gagal", true), DownloadClick::Nothing);
+        // dibatalkan terminal: baris utama tidak membuka apa pun
+        assert_eq!(download_click_action("dibatalkan", true), DownloadClick::Nothing);
         assert_eq!(download_click_action("", true), DownloadClick::Nothing);
         assert_eq!(download_click_action("asing", true), DownloadClick::Nothing);
         // anak langsung folder unduhan saja, huruf/pemisah bebas
@@ -7723,25 +7776,46 @@ mod tests {
     fn unduhan_hapus_entri_terminal_saja() {
         assert!(download_terminal("selesai"));
         assert!(download_terminal("gagal"));
+        assert!(download_terminal("dibatalkan"));
         assert!(!download_terminal("jalan"));
         assert!(!download_terminal("jeda"));
         assert!(!download_terminal(""));
-        // baris: bersihkan(0) jalan(1) selesai(2)+hapus(3)
-        // gagal(4)+hapus(5)
-        let states = ["jalan", "selesai", "gagal"];
+        assert!(download_cancelable("jalan"));
+        assert!(download_cancelable("jeda"));
+        assert!(!download_cancelable("selesai"));
+        assert!(!download_cancelable("gagal"));
+        assert!(!download_cancelable("dibatalkan"));
+        assert!(!download_cancelable(""));
+        // baris: bersihkan(0) jalan(1)+batalkan(2)
+        // selesai(3)+hapus(4) gagal(5)+hapus(6)
+        // dibatalkan(7)+hapus(8)
+        let states = ["jalan", "selesai", "gagal", "dibatalkan"];
         assert_eq!(download_panel_row(0, &states), Some(DownloadPanelRow::Clear));
         assert_eq!(download_panel_row(1, &states), Some(DownloadPanelRow::Main(0)));
-        assert_eq!(download_panel_row(2, &states), Some(DownloadPanelRow::Main(1)));
-        assert_eq!(download_panel_row(3, &states), Some(DownloadPanelRow::Delete(1)));
-        assert_eq!(download_panel_row(4, &states), Some(DownloadPanelRow::Main(2)));
-        assert_eq!(download_panel_row(5, &states), Some(DownloadPanelRow::Delete(2)));
-        assert_eq!(download_panel_row(6, &states), None);
+        assert_eq!(download_panel_row(2, &states), Some(DownloadPanelRow::Cancel(0)));
+        assert_eq!(download_panel_row(3, &states), Some(DownloadPanelRow::Main(1)));
+        assert_eq!(download_panel_row(4, &states), Some(DownloadPanelRow::Delete(1)));
+        assert_eq!(download_panel_row(5, &states), Some(DownloadPanelRow::Main(2)));
+        assert_eq!(download_panel_row(6, &states), Some(DownloadPanelRow::Delete(2)));
+        assert_eq!(download_panel_row(7, &states), Some(DownloadPanelRow::Main(3)));
+        assert_eq!(download_panel_row(8, &states), Some(DownloadPanelRow::Delete(3)));
+        assert_eq!(download_panel_row(9, &states), None);
         assert_eq!(download_panel_row(0, &[]), None);
-        // semua berjalan/jeda: tidak ada baris bersihkan
+        // semua berjalan/jeda: tidak ada baris bersihkan,
+        // tiap entri baris utama + baris batalkan
         let aktif = ["jalan", "jeda"];
         assert_eq!(download_panel_row(0, &aktif), Some(DownloadPanelRow::Main(0)));
-        assert_eq!(download_panel_row(1, &aktif), Some(DownloadPanelRow::Main(1)));
-        assert_eq!(download_panel_row(2, &aktif), None);
+        assert_eq!(download_panel_row(1, &aktif), Some(DownloadPanelRow::Cancel(0)));
+        assert_eq!(download_panel_row(2, &aktif), Some(DownloadPanelRow::Main(1)));
+        assert_eq!(download_panel_row(3, &aktif), Some(DownloadPanelRow::Cancel(1)));
+        assert_eq!(download_panel_row(4, &aktif), None);
+        // hanya dibatalkan: bersihkan + utama + hapus,
+        // tanpa baris batalkan
+        let batal = ["dibatalkan"];
+        assert_eq!(download_panel_row(0, &batal), Some(DownloadPanelRow::Clear));
+        assert_eq!(download_panel_row(1, &batal), Some(DownloadPanelRow::Main(0)));
+        assert_eq!(download_panel_row(2, &batal), Some(DownloadPanelRow::Delete(0)));
+        assert_eq!(download_panel_row(3, &batal), None);
         // identitas persis: duplikat nama/path beda url
         let entries = [
             ("a.zip", "C:/D/a.zip", "selesai", "https://x/1"),
@@ -7765,12 +7839,73 @@ mod tests {
             download_delete_target(&entries, 0, ("c.zip", "C:/D/c.zip", "selesai", "https://x/9")),
             None
         );
+        // dibatalkan boleh dihapus dari daftar seperti
+        // selesai/gagal
+        let batal_entries = [("z.zip", "C:/D/z.zip", "dibatalkan", "https://x/7")];
+        assert_eq!(
+            download_delete_target(&batal_entries, 0, batal_entries[0]),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn unduhan_batalkan_target_aktif_kunci_persis() {
+        // campuran jalan/jeda/selesai/gagal/dibatalkan,
+        // duplikat nama/path beda url
+        let entries = [
+            ("a.zip", "C:/D/a.zip", "jalan", "https://x/1"),
+            ("a.zip", "C:/D/a.zip", "jeda", "https://x/2"),
+            ("b.zip", "C:/D/b.zip", "selesai", "https://x/3"),
+            ("c.zip", "C:/D/c.zip", "gagal", "https://x/4"),
+            ("d.zip", "C:/D/d.zip", "dibatalkan", "https://x/5"),
+        ];
+        // jalan dan jeda tepat entri berkunci persis
+        assert_eq!(download_cancel_target(&entries, 0, entries[0]), Some(0));
+        assert_eq!(download_cancel_target(&entries, 1, entries[1]), Some(1));
+        // bergeser: kunci tunggal ketemu di posisi baru,
+        // bukan penghuni indeks lama
+        assert_eq!(download_cancel_target(&entries, 4, entries[0]), Some(0));
+        assert_eq!(download_cancel_target(&entries, 0, entries[1]), Some(1));
+        // terminal tidak pernah target batal, termasuk
+        // yang baru selesai sesudah dipersenjatai
+        assert_eq!(download_cancel_target(&entries, 2, entries[2]), None);
+        assert_eq!(download_cancel_target(&entries, 3, entries[3]), None);
+        assert_eq!(download_cancel_target(&entries, 4, entries[4]), None);
+        assert_eq!(
+            download_cancel_target(
+                &[("a.zip", "C:/D/a.zip", "selesai", "https://x/1")],
+                0,
+                entries[0]
+            ),
+            None
+        );
+        // state berubah jalan -> jeda: kunci lama tidak
+        // mengenai entri itu, klik berikutnya mempersenjatai
+        // ulang dari keadaan segar
+        assert_eq!(
+            download_cancel_target(
+                &[("a.zip", "C:/D/a.zip", "jeda", "https://x/1")],
+                0,
+                entries[0]
+            ),
+            None
+        );
+        // duplikat persis bergeser ditolak, tidak ditebak;
+        // indeks render yang masih persis tetap sah
+        let dup = [entries[0], entries[0]];
+        assert_eq!(download_cancel_target(&dup, 5, entries[0]), None);
+        assert_eq!(download_cancel_target(&dup, 1, entries[0]), Some(1));
+        // target hilang: tidak membatalkan entri lain
+        assert_eq!(
+            download_cancel_target(&entries, 0, ("e.zip", "C:/D/e.zip", "jalan", "https://x/9")),
+            None
+        );
     }
 
     #[test]
     fn unduhan_bersihkan_snapshot_terminal_saja() {
-        // campuran: selesai, jalan, gagal, jeda, duplikat
-        // nama/path sama beda url, duplikat persis
+        // campuran: selesai, jalan, gagal, jeda, dibatalkan,
+        // duplikat nama/path sama beda url, duplikat persis
         let entries = [
             ("a.zip", "C:/D/a.zip", "selesai", "https://x/1"),
             ("b.zip", "C:/D/b.zip", "jalan", "https://x/2"),
@@ -7779,17 +7914,20 @@ mod tests {
             ("a.zip", "C:/D/a.zip", "selesai", "https://x/9"),
             ("e.zip", "C:/D/e.zip", "gagal", "https://x/5"),
             ("e.zip", "C:/D/e.zip", "gagal", "https://x/5"),
+            ("g.zip", "C:/D/g.zip", "dibatalkan", "https://x/8"),
         ];
         let snapshot = download_clear_snapshot(&entries);
-        assert_eq!(snapshot.len(), 5);
-        // berjalan/jeda utuh, semua terminal snapshot kena,
-        // duplikat nama/path dan duplikat persis keduanya
+        assert_eq!(snapshot.len(), 6);
+        // berjalan/jeda utuh, semua terminal snapshot kena
+        // termasuk dibatalkan, duplikat nama/path dan
+        // duplikat persis keduanya
         assert_eq!(
             download_clear_targets(&entries, &snapshot),
-            vec![0, 2, 4, 5, 6]
+            vec![0, 2, 4, 5, 6, 7]
         );
-        // entri baru selesai sesudah snapshot tidak ikut:
-        // b.zip jalan -> selesai dan entri baru f.zip tetap
+        // entri baru terminal sesudah snapshot tidak ikut:
+        // b.zip jalan -> selesai, entri baru f.zip gagal dan
+        // h.zip dibatalkan tetap
         let sesudah = [
             ("a.zip", "C:/D/a.zip", "selesai", "https://x/1"),
             ("b.zip", "C:/D/b.zip", "selesai", "https://x/2"),
@@ -7798,14 +7936,16 @@ mod tests {
             ("a.zip", "C:/D/a.zip", "selesai", "https://x/9"),
             ("e.zip", "C:/D/e.zip", "gagal", "https://x/5"),
             ("e.zip", "C:/D/e.zip", "gagal", "https://x/5"),
+            ("g.zip", "C:/D/g.zip", "dibatalkan", "https://x/8"),
             ("f.zip", "C:/D/f.zip", "gagal", "https://x/6"),
+            ("h.zip", "C:/D/h.zip", "dibatalkan", "https://x/10"),
             // salinan duplikat persis yang baru muncul:
             // hanya sejumlah snapshot yang dibersihkan
             ("e.zip", "C:/D/e.zip", "gagal", "https://x/5"),
         ];
         assert_eq!(
             download_clear_targets(&sesudah, &snapshot),
-            vec![0, 2, 4, 5, 6]
+            vec![0, 2, 4, 5, 6, 7]
         );
         // entri snapshot hilang/berubah state dilewati,
         // yang lain tetap dibersihkan

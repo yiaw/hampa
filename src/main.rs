@@ -109,7 +109,7 @@ mod app {
     }
 
     /// Satu baris panel Unduhan. State: jalan/jeda/selesai/
-    /// gagal. Byte dan can_resume dibaca dari operation
+    /// gagal/dibatalkan. Byte dan can_resume dibaca dari operation
     /// WebView2-nya tiap sync selama jalan/jeda; selesai
     /// yang berkasnya hilang ditandai missing (label berkas
     /// tidak ditemukan, folder tidak dibuka).
@@ -126,7 +126,7 @@ mod app {
         missing: bool,
     }
 
-    /// Operation unduhan hidup buat jeda/lanjutkan, kunci
+    /// Operation unduhan hidup buat jeda/lanjutkan/batalkan, kunci
     /// path hasil, urut masuk supaya yang tertua gampang
     /// dilepas lewat batas MAX_DOWNLOAD_OPERATIONS. Dipegang
     /// bersama App dan handler DownloadStarting kedua; hanya
@@ -241,7 +241,7 @@ mod app {
         NewWindow(String),
         /// (nama, path hasil, url, jenis tab): jenis ikut
         /// supaya unduhan privat/Sekali Pakai bisa dihapus
-        /// dari panel saat selesai/gagal.
+        /// dari panel saat selesai/gagal/dibatalkan.
         DownloadStarted(String, String, String, Kind),
         DownloadDone(String, Option<String>, bool, Kind),
         /// Hasil GetCookies CookieManager host: (token, id
@@ -1319,7 +1319,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
     /// menentukan ResultFilePath ke folder Downloads. Handler
     /// ini tidak mengubah path, tidak SetHandled/SetCancel:
     /// cuma menyimpan operation berkunci path hasil buat
-    /// jeda/lanjutkan dari panel. Maks
+    /// jeda/lanjutkan/batalkan dari panel. Maks
     /// MAX_DOWNLOAD_OPERATIONS, lebih dari itu yang tertua
     /// dilepas (unduhannya tetap jalan).
     fn install_download_capture(view: &WebView, ops: DownloadOps) {
@@ -1584,13 +1584,23 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
         /// lewat batas waktu membatalkannya. Memori saja.
         download_delete_confirm:
             Option<(usize, String, String, String, String, Instant)>,
+        /// Konfirmasi batalkan satu unduhan aktif yang
+        /// sedang dipersenjatai: (indeks asli, nama, path,
+        /// state, url, waktu klik pertama) entri berjalan/
+        /// jeda yang terlihat. Klik kedua di baris batalkan
+        /// yang sama dalam beberapa detik memanggil Cancel()
+        /// operation entri tepat itu; klik baris lain, Esc,
+        /// tutup/ganti panel, ganti profil, dan lewat batas
+        /// waktu membatalkannya. Memori saja.
+        download_cancel_confirm:
+            Option<(usize, String, String, String, String, Instant)>,
         /// Konfirmasi bersihkan semua catatan unduhan
         /// terminal yang sedang dipersenjatai: snapshot
         /// kunci persis (nama, path, state, url) entri
-        /// selesai/gagal saat klik pertama + waktunya.
-        /// Klik kedua baris bersihkan dalam beberapa
-        /// detik menghapus tepat entri snapshot itu dari
-        /// daftar saja; entri yang baru selesai/gagal
+        /// selesai/gagal/dibatalkan saat klik pertama +
+        /// waktunya. Klik kedua baris bersihkan dalam
+        /// beberapa detik menghapus tepat entri snapshot
+        /// itu dari daftar saja; entri yang baru terminal
         /// sesudahnya tetap tampil, berjalan/jeda tidak
         /// disentuh, berkas di disk tetap ada. Klik baris
         /// lain, Esc, tutup/ganti panel, ganti profil,
@@ -3174,9 +3184,10 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 && (self.panel == Panel::Downloads || panel == Panel::Downloads)
             {
                 // Masuk/keluar panel Unduhan membatalkan
-                // konfirmasi hapus/bersihkan entri yang
-                // dipersenjatai.
+                // konfirmasi hapus/batalkan/bersihkan entri
+                // yang dipersenjatai.
                 self.download_delete_confirm = None;
+                self.download_cancel_confirm = None;
                 self.download_clear_confirm = None;
             }
             if self.panel != panel
@@ -5355,13 +5366,19 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             }
         }
 
-        /// Konfirmasi hapus satu entri dan bersihkan
-        /// semua catatan terminal lewat beberapa detik
-        /// batal sendiri sebelum panel digambar/diklik.
+        /// Konfirmasi hapus satu entri, batalkan satu
+        /// unduhan aktif, dan bersihkan semua catatan
+        /// terminal lewat beberapa detik batal sendiri
+        /// sebelum panel digambar/diklik.
         fn expire_download_confirms(&mut self) {
             if let Some((_, _, _, _, _, armed_at)) = &self.download_delete_confirm {
                 if !bookmark_delete_confirm_active(armed_at.elapsed().as_secs()) {
                     self.download_delete_confirm = None;
+                }
+            }
+            if let Some((_, _, _, _, _, armed_at)) = &self.download_cancel_confirm {
+                if !bookmark_delete_confirm_active(armed_at.elapsed().as_secs()) {
+                    self.download_cancel_confirm = None;
                 }
             }
             if let Some((_, armed_at)) = &self.download_clear_confirm {
@@ -5374,27 +5391,46 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
         /// Klik baris panel Unduhan: baris utama jalan
         /// dijeda, jeda yang bisa dilanjutkan dilanjutkan,
         /// selesai membuka foldernya dengan berkas terpilih
-        /// tanpa menjalankan berkas, gagal tidak membuka
-        /// apa pun. Baris "Hapus dari daftar" di bawah
-        /// entri terminal (selesai/gagal) menghapus satu
-        /// entri itu dari daftar saja dua klik pola hapus
-        /// bookmark: klik pertama mempersenjatai konfirmasi
-        /// di baris sama, klik kedua dalam beberapa detik
-        /// menghapus tepat entri itu, berkas di disk tetap
-        /// ada dan operation tidak disentuh. Berjalan/jeda
-        /// tidak punya baris hapus, jadi hapus entri tidak
-        /// pernah jadi pembatalan terselubung. Baris
-        /// "Bersihkan yang selesai dan gagal" di atas
-        /// daftar (hanya tampil bila ada entri terminal)
-        /// pola dua klik yang sama: klik pertama
-        /// mempersenjatai konfirmasi menyebut jumlah
-        /// persis snapshot entri terminal saat itu, klik
-        /// kedua membersihkan tepat snapshot itu dari
-        /// daftar saja; entri yang baru selesai/gagal
-        /// sesudahnya tetap tampil, berjalan/jeda dan
-        /// berkas di disk tidak disentuh, folder tidak
-        /// dibuka. Klik baris lain membatalkan konfirmasi
-        /// yang sedang dipersenjatai.
+        /// tanpa menjalankan berkas, gagal/dibatalkan tidak
+        /// membuka apa pun. Baris "Batalkan unduhan" di
+        /// bawah entri aktif (berjalan/jeda) membatalkan
+        /// tepat entri itu dua klik pola hapus bookmark:
+        /// klik pertama mempersenjatai konfirmasi di baris
+        /// sama menyebut nama berkas dan berkas parsial
+        /// mungkin tertinggal, klik kedua dalam beberapa
+        /// detik memanggil Cancel() operation-nya dan
+        /// entri jadi "dibatalkan" terminal yang boleh
+        /// dihapus/dibersihkan seperti selesai/gagal,
+        /// berkas di disk tidak dihapus oleh hapus entri
+        /// dan tidak diklaim terhapus oleh batal. Target
+        /// dicocokkan kunci persis (nama, path, state, url)
+        /// seperti hapus entri sesudah keadaan dibaca
+        /// segar, jadi daftar bergeser atau entri yang
+        /// baru selesai tidak pernah membatalkan entri
+        /// lain. Operation yang sudah dilepas lewat batas
+        /// 32 jujur tidak bisa dibatalkan dari panel dan
+        /// state-nya tidak diubah seolah batal. Entri
+        /// privat/Sekali Pakai yang dibatalkan langsung
+        /// meninggalkan daftar seperti terminal lain,
+        /// tidak tertinggal di panel. Baris "Hapus dari
+        /// daftar" di bawah entri terminal (selesai/gagal/
+        /// dibatalkan) menghapus satu entri itu dari
+        /// daftar saja dua klik yang sama, berkas di disk
+        /// tetap ada dan operation tidak disentuh.
+        /// Berjalan/jeda tidak punya baris hapus, jadi
+        /// hapus entri tidak pernah jadi pembatalan
+        /// terselubung. Baris "Bersihkan yang selesai,
+        /// gagal, dan dibatalkan" di atas daftar (hanya
+        /// tampil bila ada entri terminal) pola dua klik
+        /// yang sama: klik pertama mempersenjatai
+        /// konfirmasi menyebut jumlah persis snapshot
+        /// entri terminal saat itu, klik kedua
+        /// membersihkan tepat snapshot itu dari daftar
+        /// saja; entri yang baru terminal sesudahnya tetap
+        /// tampil, berjalan/jeda dan berkas di disk tidak
+        /// disentuh, folder tidak dibuka. Klik baris lain
+        /// membatalkan konfirmasi yang sedang
+        /// dipersenjatai.
         fn click_download(&mut self, row: usize) {
             self.expire_download_confirms();
             let states: Vec<&str> = self
@@ -5405,6 +5441,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 .collect();
             let Some(kind) = download_panel_row(row, &states) else {
                 self.download_delete_confirm = None;
+                self.download_cancel_confirm = None;
                 self.download_clear_confirm = None;
                 return;
             };
@@ -5412,6 +5449,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 DownloadPanelRow::Clear => {
                     let en = self.store.settings.lang == "en";
                     self.download_delete_confirm = None;
+                    self.download_cancel_confirm = None;
                     // Keadaan dibaca segar dulu: snapshot
                     // klik pertama dan cek ulang klik kedua
                     // sama-sama dari state operation terkini,
@@ -5496,11 +5534,153 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 }
                 DownloadPanelRow::Main(pos) => {
                     self.download_delete_confirm = None;
+                    self.download_cancel_confirm = None;
                     self.download_clear_confirm = None;
                     pos
                 }
+                DownloadPanelRow::Cancel(pos) => {
+                    let en = self.store.settings.lang == "en";
+                    self.download_delete_confirm = None;
+                    self.download_clear_confirm = None;
+                    let Some(idx) = self.downloads.len().checked_sub(1 + pos) else {
+                        self.download_cancel_confirm = None;
+                        return;
+                    };
+                    let d = &self.downloads[idx];
+                    let key = (
+                        d.name.clone(),
+                        d.path.clone(),
+                        d.state.clone(),
+                        d.url.clone(),
+                    );
+                    let armed = matches!(
+                        &self.download_cancel_confirm,
+                        Some((i, n, p, st, u, _))
+                            if *i == idx && *n == key.0 && *p == key.1
+                                && *st == key.2 && *u == key.3
+                    );
+                    // Keadaan dibaca segar dulu di kedua
+                    // klik: entri yang baru selesai/gagal
+                    // atau berubah state tidak pernah
+                    // dibatalkan, dan target dicocokkan
+                    // kunci persisnya, bukan posisi tampil.
+                    self.refresh_downloads();
+                    let entries: Vec<(&str, &str, &str, &str)> = self
+                        .downloads
+                        .iter()
+                        .map(|d| {
+                            (
+                                d.name.as_str(),
+                                d.path.as_str(),
+                                d.state.as_str(),
+                                d.url.as_str(),
+                            )
+                        })
+                        .collect();
+                    let Some(at) = download_cancel_target(
+                        &entries,
+                        idx,
+                        (&key.0, &key.1, &key.2, &key.3),
+                    ) else {
+                        self.download_cancel_confirm = None;
+                        native::show_toast(
+                            self.hwnd,
+                            if en {
+                                "Download entry changed or not found. Nothing was cancelled."
+                            } else {
+                                "Entri unduhan berubah atau tidak ditemukan. Tidak ada yang dibatalkan."
+                            },
+                        );
+                        return;
+                    };
+                    let (name, path) = (
+                        self.downloads[at].name.clone(),
+                        self.downloads[at].path.clone(),
+                    );
+                    let ops: Vec<_> = self.download_ops.borrow().clone();
+                    let Some((op_key, op)) = download_op_lookup(&ops, &path, &name)
+                    else {
+                        // Operation sudah dilepas lewat
+                        // batas 32 (atau tidak teridentifikasi
+                        // persis): jujur tidak bisa dibatalkan
+                        // dari panel, state tidak diubah
+                        // seolah batal.
+                        self.download_cancel_confirm = None;
+                        native::show_toast(
+                            self.hwnd,
+                            if en {
+                                "This download cannot be cancelled from this panel. Its operation was already released."
+                            } else {
+                                "Unduhan ini tidak bisa dibatalkan dari panel. Operation-nya sudah dilepas."
+                            },
+                        );
+                        return;
+                    };
+                    if !armed {
+                        self.download_cancel_confirm =
+                            Some((at, key.0, key.1, key.2, key.3, Instant::now()));
+                        return;
+                    }
+                    self.download_cancel_confirm = None;
+                    if unsafe { op.Cancel().is_err() } {
+                        native::show_toast(
+                            self.hwnd,
+                            if en {
+                                "Cancelling failed. The download was not marked cancelled."
+                            } else {
+                                "Membatalkan gagal. Unduhan tidak ditandai dibatalkan."
+                            },
+                        );
+                        return;
+                    }
+                    // Balapan detik terakhir: unduhan yang
+                    // ternyata sudah selesai berakhir
+                    // selesai, bukan dibatalkan.
+                    use webview2_com::Microsoft::Web::WebView2::Win32::{
+                        COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED,
+                        COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS,
+                    };
+                    let mut op_state = COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS;
+                    let selesai = unsafe {
+                        op.State(&mut op_state).is_ok()
+                            && op_state == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED
+                    };
+                    self.download_ops
+                        .borrow_mut()
+                        .retain(|(k, _)| k != &op_key);
+                    if self.downloads[at].kind != Kind::Normal {
+                        // Privat/Sekali Pakai terminal
+                        // langsung meninggalkan daftar
+                        // seperti selesai/gagal.
+                        self.downloads.remove(at);
+                    } else {
+                        self.downloads[at].state = if selesai {
+                            "selesai".into()
+                        } else {
+                            "dibatalkan".into()
+                        };
+                        self.downloads[at].can_resume = false;
+                        self.downloads[at].missing = false;
+                    }
+                    native::show_toast(
+                        self.hwnd,
+                        if selesai {
+                            if en {
+                                "The download had already finished. Nothing was cancelled."
+                            } else {
+                                "Unduhan sudah selesai. Tidak ada yang dibatalkan."
+                            }
+                        } else if en {
+                            "Download cancelled. A partial file may remain."
+                        } else {
+                            "Unduhan dibatalkan. Berkas parsial mungkin tertinggal."
+                        },
+                    );
+                    return;
+                }
                 DownloadPanelRow::Delete(pos) => {
                     let en = self.store.settings.lang == "en";
+                    self.download_cancel_confirm = None;
                     self.download_clear_confirm = None;
                     let Some(idx) = self.downloads.len().checked_sub(1 + pos) else {
                         self.download_delete_confirm = None;
@@ -6061,9 +6241,9 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                     let ops: Vec<_> = self.download_ops.borrow().clone();
                     (
                     if en {
-                        "Downloads (click a row to pause, resume, or open its folder)"
+                        "Downloads (click a row: pause, resume, open folder; cancel below an active entry)"
                     } else {
-                        "Unduhan (klik baris buat jeda, lanjutkan, atau buka foldernya)"
+                        "Unduhan (klik baris: jeda, lanjutkan, buka folder; batalkan di bawah entri aktif)"
                     }
                     .into(),
                     if self.downloads.is_empty() {
@@ -6093,22 +6273,22 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                                 let n = snapshot.len();
                                 (
                                     if en {
-                                        format!("Clear {n} finished and failed entries?")
+                                        format!("Clear {n} finished, failed and cancelled entries?")
                                     } else {
-                                        format!("Bersihkan {n} catatan selesai dan gagal?")
+                                        format!("Bersihkan {n} catatan selesai, gagal, dan dibatalkan?")
                                     },
                                     if en {
-                                        format!("Only these {n} finished and failed download records are removed from the list. Downloaded files stay. Running or paused downloads stay in the list.")
+                                        format!("Only these {n} finished, failed and cancelled download records are removed from the list. Downloaded files stay. Running or paused downloads stay in the list.")
                                     } else {
-                                        format!("Hanya {n} catatan unduhan selesai dan gagal ini yang dihapus dari daftar. Berkas yang sudah terunduh tetap ada. Unduhan yang berjalan atau dijeda tetap di daftar.")
+                                        format!("Hanya {n} catatan unduhan selesai, gagal, dan dibatalkan ini yang dihapus dari daftar. Berkas yang sudah terunduh tetap ada. Unduhan yang berjalan atau dijeda tetap di daftar.")
                                     },
                                 )
                             }
                             None => (
                                 if en {
-                                    "Clear finished and failed".into()
+                                    "Clear finished, failed and cancelled".into()
                                 } else {
-                                    "Bersihkan yang selesai dan gagal".into()
+                                    "Bersihkan yang selesai, gagal, dan dibatalkan".into()
                                 },
                                 if en {
                                     format!("{terminal} entries \u{b7} files stay")
@@ -6137,6 +6317,9 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                                     ("selesai", true) => "done",
                                     ("selesai", false) => "selesai",
                                     ("gagal", true) => "failed",
+                                    ("gagal", false) => "gagal",
+                                    ("dibatalkan", true) => "cancelled",
+                                    ("dibatalkan", false) => "dibatalkan",
                                     _ => "gagal",
                                 }
                             };
@@ -6177,7 +6360,70 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                                 }
                             }
                             let mut rows = vec![(d.name.clone(), sub)];
-                            if download_terminal(&d.state) {
+                            if download_cancelable(&d.state) {
+                                let idx = self.downloads.len() - 1 - pos;
+                                let armed = matches!(
+                                    &self.download_cancel_confirm,
+                                    Some((i, n, p, st, u, _))
+                                        if *i == idx && *n == d.name
+                                            && *p == d.path && *st == d.state
+                                            && *u == d.url
+                                );
+                                rows.push(if !ada_op {
+                                    // Operation sudah dilepas
+                                    // lewat batas 32: label jujur,
+                                    // kliknya tidak mengubah
+                                    // state seolah batal.
+                                    (
+                                        if en {
+                                            "Cannot be cancelled from this panel".into()
+                                        } else {
+                                            "Tidak bisa dibatalkan dari panel".into()
+                                        },
+                                        if en {
+                                            format!(
+                                                "{} \u{b7} its operation was already released",
+                                                d.name
+                                            )
+                                        } else {
+                                            format!(
+                                                "{} \u{b7} operation-nya sudah dilepas",
+                                                d.name
+                                            )
+                                        },
+                                    )
+                                } else if armed {
+                                    (
+                                        if en {
+                                            "Cancel this download? Click again to cancel"
+                                                .into()
+                                        } else {
+                                            "Batalkan unduhan ini? Klik lagi untuk membatalkan"
+                                                .into()
+                                        },
+                                        if en {
+                                            format!(
+                                                "{} \u{b7} a partial file may remain and the download cannot be resumed",
+                                                d.name
+                                            )
+                                        } else {
+                                            format!(
+                                                "{} \u{b7} berkas parsial mungkin tertinggal dan unduhan tidak bisa dilanjutkan",
+                                                d.name
+                                            )
+                                        },
+                                    )
+                                } else {
+                                    (
+                                        if en {
+                                            "Cancel download".into()
+                                        } else {
+                                            "Batalkan unduhan".into()
+                                        },
+                                        d.name.clone(),
+                                    )
+                                });
+                            } else if download_terminal(&d.state) {
                                 let idx = self.downloads.len() - 1 - pos;
                                 let armed = matches!(
                                     &self.download_delete_confirm,
@@ -6912,6 +7158,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                     self.history_export_confirm = false;
                     self.bookmark_delete_confirm = None;
                     self.download_delete_confirm = None;
+                    self.download_cancel_confirm = None;
                     self.download_clear_confirm = None;
                     let i = PROFILES.iter().position(|p| *p == s.profile).unwrap_or(0);
                     s.profile = PROFILES[(i + 1) % PROFILES.len()].into();
@@ -7516,6 +7763,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             history_export_confirm: false,
             bookmark_delete_confirm: None,
             download_delete_confirm: None,
+            download_cancel_confirm: None,
             download_clear_confirm: None,
             bookmark_sort_open: false,
             favicon_cache: FaviconCache::default(),
@@ -8421,16 +8669,18 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             app.bookmark_delete_confirm = None;
             return;
         }
-        // Esc saat konfirmasi hapus/bersihkan entri
-        // unduhan dipersenjatai hanya membatalkannya;
-        // panel Unduhan tetap terbuka.
+        // Esc saat konfirmasi hapus/batalkan/bersihkan
+        // entri unduhan dipersenjatai hanya
+        // membatalkannya; panel Unduhan tetap terbuka.
         app.expire_download_confirms();
         if action == "stop"
             && app.panel == Panel::Downloads
             && (app.download_delete_confirm.is_some()
+                || app.download_cancel_confirm.is_some()
                 || app.download_clear_confirm.is_some())
         {
             app.download_delete_confirm = None;
+            app.download_cancel_confirm = None;
             app.download_clear_confirm = None;
             return;
         }
