@@ -124,6 +124,9 @@ mod app {
         total: i64,
         can_resume: bool,
         missing: bool,
+        /// Tracker kecepatan/ETA panel (memori sesi saja,
+        /// disampel hanya saat panel Unduhan terbuka).
+        speed: DownloadSpeed,
     }
 
     /// Operation unduhan hidup buat jeda/lanjutkan/batalkan, kunci
@@ -1405,6 +1408,8 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
     }
 
     struct App {
+        /// Jam monoton buat sampel kecepatan unduhan.
+        started_at: Instant,
         store: Store,
         tabs: Vec<Tab>,
         active: usize,
@@ -5312,6 +5317,12 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             if ops.is_empty() {
                 return;
             }
+            // Kecepatan/ETA hanya disampel saat panel Unduhan
+            // terbuka, dari byte yang memang dibaca di sini
+            // tiap tick 1 detik: nol timer/proses baru, dan
+            // panel tertutup tidak membayar apa pun.
+            let panel_open = self.panel == Panel::Downloads;
+            let now_ms = self.started_at.elapsed().as_millis() as u64;
             let mut lepas: Vec<String> = Vec::new();
             let mut hapus: Vec<usize> = Vec::new();
             for (i, d) in self.downloads.iter_mut().enumerate() {
@@ -5335,25 +5346,35 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 d.received = received.max(0);
                 d.total = total.max(0);
                 d.can_resume = can.as_bool();
-                if state == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED {
-                    d.state = "selesai".into();
+                let state_now = if state == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED {
+                    "selesai"
+                } else if state == COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED {
+                    if d.can_resume {
+                        "jeda"
+                    } else {
+                        "gagal"
+                    }
+                } else {
+                    "jalan"
+                };
+                d.state = state_now.into();
+                if state_now == "selesai" {
                     d.can_resume = false;
                     lepas.push(key);
                     if d.kind != Kind::Normal {
                         hapus.push(i);
                     }
-                } else if state == COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED {
-                    if d.can_resume {
-                        d.state = "jeda".into();
-                    } else {
-                        d.state = "gagal".into();
-                        lepas.push(key);
-                        if d.kind != Kind::Normal {
-                            hapus.push(i);
-                        }
+                } else if state_now == "gagal" {
+                    lepas.push(key);
+                    if d.kind != Kind::Normal {
+                        hapus.push(i);
                     }
-                } else {
-                    d.state = "jalan".into();
+                }
+                if panel_open {
+                    // Jeda/terminal mereset tracker di dalam
+                    // observe: ETA basi tidak tampil dan lanjut
+                    // sesudah jeda tidak melonjak.
+                    d.speed.observe(state_now, d.received, now_ms);
                 }
             }
             if !lepas.is_empty() {
@@ -6239,6 +6260,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 }
                 Panel::Downloads => {
                     let ops: Vec<_> = self.download_ops.borrow().clone();
+                    let now_ms = self.started_at.elapsed().as_millis() as u64;
                     (
                     if en {
                         "Downloads (click a row: pause, resume, open folder; cancel below an active entry)"
@@ -6337,6 +6359,23 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                                 _ if d.received > 0 => format_bytes(d.received),
                                 _ => String::new(),
                             };
+                            // Kecepatan + ETA hanya buat unduhan
+                            // berjalan yang operation-nya masih
+                            // dipegang (yang sudah dilepas tidak
+                            // dijanjikan angka); jeda/terminal
+                            // kosong dari logic-nya sendiri.
+                            let kecepatan = if ada_op {
+                                download_speed_label(
+                                    &d.speed,
+                                    &d.state,
+                                    d.received,
+                                    d.total,
+                                    now_ms,
+                                    en,
+                                )
+                            } else {
+                                String::new()
+                            };
                             let petunjuk = match download_click_action(
                                 &d.state,
                                 d.can_resume,
@@ -6353,7 +6392,9 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                                 _ => "",
                             };
                             let mut sub = label.to_string();
-                            for bagian in [ukuran.as_str(), petunjuk, d.path.as_str()] {
+                            for bagian in
+                                [ukuran.as_str(), kecepatan.as_str(), petunjuk, d.path.as_str()]
+                            {
                                 if !bagian.is_empty() {
                                     sub.push_str(" · ");
                                     sub.push_str(bagian);
@@ -7695,6 +7736,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
 
         let perm_decisions = store.settings.site_permissions_list();
         let mut app = App {
+            started_at: Instant::now(),
             store,
             tabs: Vec::new(),
             active: 0,
@@ -8306,6 +8348,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                     total: 0,
                     can_resume: false,
                     missing: false,
+                    speed: DownloadSpeed::default(),
                 });
             }
             UserEvent::DownloadDone(url, path, ok, kind) => {

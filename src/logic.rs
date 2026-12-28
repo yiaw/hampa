@@ -3701,6 +3701,190 @@ pub fn format_bytes(bytes: i64) -> String {
     }
 }
 
+/// Kecepatan unduhan buat panel: sampel byte diterima dari
+/// operation WebView2 yang memang sudah dibaca tiap tick,
+/// minimal 500 ms antar sampel yang diterima, ring sampel
+/// 5 detik terakhir, dan EWMA alpha 0,3 supaya angka tidak
+/// melonjak-lonjak tiap tick. Nol timer/proses/renderer/
+/// fetch baru: pemanggil hanya menyampel saat panel Unduhan
+/// terbuka dan unduhannya berjalan. Jeda, terminal, byte
+/// mundur, atau celah sampel lebih dari jendela (panel lama
+/// tertutup, lanjut sesudah jeda) mereset jendela, jadi
+/// kecepatan sesudah lanjut tidak melonjak dari byte lama.
+/// Entri privat/Sekali Pakai memakai jalur yang sama persis
+/// dan tidak meninggalkan catatan baru: tracker ini memori
+/// sesi saja seperti daftar unduhannya.
+pub const DOWNLOAD_SPEED_MIN_SAMPLE_MS: u64 = 500;
+pub const DOWNLOAD_SPEED_WINDOW_MS: u64 = 5_000;
+pub const DOWNLOAD_SPEED_EWMA_ALPHA: f64 = 0.3;
+/// ETA hanya tampil bila byte benar-benar bertambah dalam
+/// rentang ini; unduhan macet tidak dijanjikan sisa waktu
+/// dari kecepatan lama yang sudah basi.
+pub const DOWNLOAD_SPEED_PROGRESS_FRESH_MS: u64 = 3_000;
+
+#[derive(Clone, Debug, Default)]
+pub struct DownloadSpeed {
+    /// Ring (ms monoton, byte diterima); sampel minimal
+    /// 500 ms dan jendela 5 detik membatasinya ~11 entri.
+    samples: Vec<(u64, i64)>,
+    ewma_bps: Option<f64>,
+    last_progress_ms: Option<u64>,
+}
+
+impl DownloadSpeed {
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Satu sampel dari tick yang sudah ada. State selain
+    /// "jalan" (jeda/selesai/gagal/dibatalkan/asing) mereset:
+    /// label jeda yang tampil, bukan ETA basi, dan lanjut
+    /// sesudahnya mulai dari garis dasar baru.
+    pub fn observe(&mut self, state: &str, received: i64, now_ms: u64) {
+        if state != "jalan" {
+            self.reset();
+            return;
+        }
+        let received = received.max(0);
+        let Some(&(last_ms, last_received)) = self.samples.last() else {
+            self.samples.push((now_ms, received));
+            return;
+        };
+        if received < last_received {
+            // Byte mundur (unduhan mulai ulang): garis dasar
+            // baru, bukan kecepatan negatif/karangan.
+            self.reset();
+            self.samples.push((now_ms, received));
+            return;
+        }
+        let dt = now_ms.saturating_sub(last_ms);
+        if dt < DOWNLOAD_SPEED_MIN_SAMPLE_MS {
+            // Terlalu rapat: garis dasar dipertahankan, delta
+            // byte-nya ikut sampel berikutnya yang diterima.
+            return;
+        }
+        if dt > DOWNLOAD_SPEED_WINDOW_MS {
+            // Celah panjang: rata-rata lama tidak sah lagi,
+            // mulai menghitung dari sampel ini.
+            self.reset();
+            self.samples.push((now_ms, received));
+            return;
+        }
+        let delta = received - last_received;
+        let instant = delta as f64 * 1000.0 / dt as f64;
+        self.ewma_bps = Some(match self.ewma_bps {
+            None => instant,
+            Some(ewma) => {
+                DOWNLOAD_SPEED_EWMA_ALPHA * instant
+                    + (1.0 - DOWNLOAD_SPEED_EWMA_ALPHA) * ewma
+            }
+        });
+        if delta > 0 {
+            self.last_progress_ms = Some(now_ms);
+        }
+        self.samples.push((now_ms, received));
+        self.samples
+            .retain(|(t, _)| now_ms.saturating_sub(*t) <= DOWNLOAD_SPEED_WINDOW_MS);
+    }
+
+    /// Kecepatan halus byte/detik; None berarti masih
+    /// menghitung (belum ada dua sampel yang diterima).
+    pub fn bps(&self) -> Option<f64> {
+        self.ewma_bps
+    }
+}
+
+/// Sisa detik perkiraan: hanya bila total diketahui, masih
+/// ada sisa byte, kecepatan positif, dan byte bertambah
+/// baru-baru ini. Di luar itu None, bukan angka karangan.
+pub fn download_eta_secs(
+    speed: &DownloadSpeed,
+    received: i64,
+    total: i64,
+    now_ms: u64,
+) -> Option<u64> {
+    let bps = speed.bps()?;
+    if !bps.is_finite() || bps <= 0.0 || total <= 0 || received < 0 || received >= total {
+        return None;
+    }
+    let fresh = speed
+        .last_progress_ms
+        .is_some_and(|t| now_ms.saturating_sub(t) <= DOWNLOAD_SPEED_PROGRESS_FRESH_MS);
+    if !fresh {
+        return None;
+    }
+    Some((((total - received) as f64) / bps).ceil() as u64)
+}
+
+/// Kecepatan ringkas B/KB/MB/GB/TB per detik, satu desimal
+/// yang dibuang kalau nol; pemisah desimal koma untuk
+/// bahasa Indonesia dan titik untuk Inggris, mengikuti
+/// label panel. Negatif/NaN tampil 0 B/s.
+pub fn format_download_speed(bps: f64, en: bool) -> String {
+    const UNITS: &[&str] = &["B", "KB", "MB", "GB", "TB"];
+    let mut value = if bps.is_finite() { bps.max(0.0) } else { 0.0 };
+    let mut unit = 0;
+    while value >= 1023.95 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{} B/s", value.round() as u64)
+    } else {
+        let text = format!("{value:.1}");
+        let text = text.strip_suffix(".0").unwrap_or(&text);
+        let text = if en {
+            text.to_string()
+        } else {
+            text.replace('.', ",")
+        };
+        format!("{text} {}/s", UNITS[unit])
+    }
+}
+
+/// Sisa waktu ringkas: MM:SS di bawah sejam, H:MM:SS di
+/// atasnya.
+pub fn format_download_eta(secs: u64) -> String {
+    let (h, m, s) = (secs / 3600, (secs % 3600) / 60, secs % 60);
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m:02}:{s:02}")
+    }
+}
+
+/// Segmen kecepatan baris panel, maks ~36 huruf, mis.
+/// "1,2 MB/s · ETA 03:20". Hanya unduhan berjalan yang
+/// punya segmen: jeda diganti label jeda barisnya sendiri,
+/// terminal tidak menampilkan kecepatan basi. Awalnya
+/// "menghitung kecepatan…" sampai sampel kedua diterima;
+/// ETA hanya ikut bila download_eta_secs mengizinkan.
+pub fn download_speed_label(
+    speed: &DownloadSpeed,
+    state: &str,
+    received: i64,
+    total: i64,
+    now_ms: u64,
+    en: bool,
+) -> String {
+    if state != "jalan" {
+        return String::new();
+    }
+    let Some(bps) = speed.bps() else {
+        return if en {
+            "calculating speed…".into()
+        } else {
+            "menghitung kecepatan…".into()
+        };
+    };
+    let mut label = format_download_speed(bps, en);
+    if let Some(secs) = download_eta_secs(speed, received, total, now_ms) {
+        label.push_str(" · ETA ");
+        label.push_str(&format_download_eta(secs));
+    }
+    label
+}
+
 /// Keputusan klik baris panel Unduhan dari state entri dan
 /// CanResume operation-nya. State persis string entri di
 /// main.rs: jalan/jeda/selesai/gagal/dibatalkan. Jeda yang
@@ -7675,6 +7859,107 @@ mod tests {
         // tepi pembulatan tidak tampil 1024.0 / x.0
         assert_eq!(format_bytes(1024 * 1024 - 1), "1 MB");
         assert_eq!(format_bytes(2000), "2 KB");
+    }
+
+    #[test]
+    fn unduhan_kecepatan_eta_dan_format() {
+        let mb = 1024 * 1024;
+        // sampel pertama: masih menghitung, dwibahasa
+        let mut speed = DownloadSpeed::default();
+        speed.observe("jalan", 0, 0);
+        assert_eq!(speed.bps(), None);
+        assert_eq!(
+            download_speed_label(&speed, "jalan", 0, 10 * mb, 0, false),
+            "menghitung kecepatan…"
+        );
+        assert_eq!(
+            download_speed_label(&speed, "jalan", 0, 10 * mb, 0, true),
+            "calculating speed…"
+        );
+        // 1,5 MB dalam 1 detik, sisa 200 detik: label ringkas
+        speed.observe("jalan", 3 * mb / 2, 1000);
+        let total = 201 * 3 * mb / 2;
+        assert_eq!(
+            download_speed_label(&speed, "jalan", 3 * mb / 2, total, 1000, false),
+            "1,5 MB/s · ETA 03:20"
+        );
+        assert_eq!(
+            download_speed_label(&speed, "jalan", 3 * mb / 2, total, 1000, true),
+            "1.5 MB/s · ETA 03:20"
+        );
+        assert!(download_speed_label(&speed, "jalan", 3 * mb / 2, total, 1000, false)
+            .chars()
+            .count()
+            <= 36);
+        // EWMA alpha 0,3: laju 1 lalu 2 MB/s jadi 1,3 MB/s
+        let mut ewma = DownloadSpeed::default();
+        ewma.observe("jalan", 0, 0);
+        ewma.observe("jalan", mb, 1000);
+        ewma.observe("jalan", 3 * mb, 2000);
+        assert!((ewma.bps().unwrap() - 1.3 * mb as f64).abs() < 1.0);
+        // sampel lebih rapat dari 500 ms diabaikan, delta
+        // byte-nya ikut sampel yang diterima berikutnya
+        let mut rapat = DownloadSpeed::default();
+        rapat.observe("jalan", 0, 0);
+        rapat.observe("jalan", mb / 2, 400);
+        assert_eq!(rapat.bps(), None);
+        rapat.observe("jalan", mb, 1000);
+        assert!((rapat.bps().unwrap() - mb as f64).abs() < 1.0);
+        // jeda mereset: label kosong (label jeda yang tampil),
+        // lanjut mulai garis dasar baru tanpa lonjakan
+        speed.observe("jeda", 3 * mb / 2, 2000);
+        assert_eq!(speed.bps(), None);
+        assert_eq!(
+            download_speed_label(&speed, "jeda", 3 * mb / 2, total, 2000, false),
+            ""
+        );
+        speed.observe("jalan", 3 * mb / 2, 60_000);
+        assert_eq!(speed.bps(), None);
+        speed.observe("jalan", 3 * mb / 2 + mb / 2, 61_000);
+        assert!((speed.bps().unwrap() - 0.5 * mb as f64).abs() < 1.0);
+        // terminal dan state asing tidak punya segmen
+        for state in ["selesai", "gagal", "dibatalkan", ""] {
+            assert_eq!(
+                download_speed_label(&speed, state, mb, total, 61_000, false),
+                ""
+            );
+        }
+        // celah sampel lebih dari jendela 5 detik: hitung ulang
+        let mut celah = DownloadSpeed::default();
+        celah.observe("jalan", 0, 0);
+        celah.observe("jalan", mb, 1000);
+        celah.observe("jalan", 50 * mb, 20_000);
+        assert_eq!(celah.bps(), None);
+        // byte mundur: garis dasar baru, bukan kecepatan negatif
+        let mut mundur = DownloadSpeed::default();
+        mundur.observe("jalan", 10 * mb, 0);
+        mundur.observe("jalan", mb, 1000);
+        assert_eq!(mundur.bps(), None);
+        // ETA disembunyikan: total tidak diketahui, sudah
+        // penuh, dan kemajuan byte sudah basi (macet)
+        let mut macet = DownloadSpeed::default();
+        macet.observe("jalan", 0, 0);
+        macet.observe("jalan", mb, 1000);
+        assert_eq!(download_eta_secs(&macet, mb, 0, 1000), None);
+        assert_eq!(download_eta_secs(&macet, mb, mb, 1000), None);
+        assert_eq!(download_eta_secs(&macet, mb, 11 * mb, 1000), Some(10));
+        for t in [2000, 3000, 4000, 5000] {
+            macet.observe("jalan", mb, t);
+        }
+        assert_eq!(download_eta_secs(&macet, mb, 11 * mb, 5000), None);
+        assert!(!download_speed_label(&macet, "jalan", mb, 11 * mb, 5000, false)
+            .contains("ETA"));
+        // format kecepatan dan ETA
+        assert_eq!(format_download_speed(0.0, false), "0 B/s");
+        assert_eq!(format_download_speed(-5.0, true), "0 B/s");
+        assert_eq!(format_download_speed(f64::NAN, true), "0 B/s");
+        assert_eq!(format_download_speed(512.0, false), "512 B/s");
+        assert_eq!(format_download_speed(1536.0, false), "1,5 KB/s");
+        assert_eq!(format_download_speed(1536.0, true), "1.5 KB/s");
+        assert_eq!(format_download_speed(mb as f64, false), "1 MB/s");
+        assert_eq!(format_download_eta(0), "00:00");
+        assert_eq!(format_download_eta(200), "03:20");
+        assert_eq!(format_download_eta(3723), "1:02:03");
     }
 
     #[test]
