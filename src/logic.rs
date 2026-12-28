@@ -3950,20 +3950,32 @@ pub fn download_retry_url_ok(url: &str) -> bool {
     lower.starts_with("http://") || lower.starts_with("https://")
 }
 
+/// Entri unduhan yang berkasnya boleh dibuka dari panel
+/// lewat baris "Buka berkas"/"Buka folder" di bawahnya:
+/// hanya selesai. Berjalan/jeda berkasnya belum utuh,
+/// gagal/dibatalkan berkasnya parsial atau tidak ada,
+/// state asing tidak pernah dibuka.
+pub fn download_openable(state: &str) -> bool {
+    state == "selesai"
+}
+
 /// Baris panel Unduhan: baris "Bersihkan yang selesai,
 /// gagal, dan dibatalkan" di paling atas hanya bila ada
 /// entri terminal, lalu tiap entri satu baris utama,
 /// entri aktif satu baris "Batalkan unduhan" tepat di
-/// bawahnya, entri gagal/dibatalkan satu baris "Coba
+/// bawahnya, entri selesai baris "Buka berkas" lalu
+/// "Buka folder" lalu "Hapus dari daftar" tepat di
+/// bawahnya, dan entri gagal/dibatalkan satu baris "Coba
 /// lagi" lalu satu baris "Hapus dari daftar" tepat di
-/// bawahnya (aksi utama dulu, destruktif terakhir), dan
-/// entri selesai satu baris "Hapus dari daftar" saja.
-/// `pos` posisi tampil (terbaru dulu).
+/// bawahnya (aksi paling sering dulu, destruktif
+/// terakhir). `pos` posisi tampil (terbaru dulu).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DownloadPanelRow {
     Clear,
     Main(usize),
     Cancel(usize),
+    OpenFile(usize),
+    OpenFolder(usize),
     Retry(usize),
     Delete(usize),
 }
@@ -3992,7 +4004,16 @@ pub fn download_panel_row(row: usize, states: &[&str]) -> Option<DownloadPanelRo
             }
             at += 1;
         } else if download_terminal(state) {
-            if download_retryable(state) {
+            if download_openable(state) {
+                if row == at {
+                    return Some(DownloadPanelRow::OpenFile(pos));
+                }
+                at += 1;
+                if row == at {
+                    return Some(DownloadPanelRow::OpenFolder(pos));
+                }
+                at += 1;
+            } else if download_retryable(state) {
                 if row == at {
                     return Some(DownloadPanelRow::Retry(pos));
                 }
@@ -4073,6 +4094,193 @@ pub fn download_retry_target(
     key: (&str, &str, &str, &str),
 ) -> Option<usize> {
     download_exact_target(entries, index, key, download_retryable)
+}
+
+/// Target buka berkas/folder dari panel: hanya entri
+/// selesai berkunci persis. Entri yang berubah state,
+/// bergeser sebagai duplikat persis, atau hilang tidak
+/// pernah dibuka dan tidak dialihkan ke entri lain;
+/// pemanggil jujur bilang tidak ada yang dibuka.
+pub fn download_open_target(
+    entries: &[(&str, &str, &str, &str)],
+    index: usize,
+    key: (&str, &str, &str, &str),
+) -> Option<usize> {
+    download_exact_target(entries, index, key, download_openable)
+}
+
+/// Berkas unduhan yang membukanya bisa menjalankan
+/// program, skrip, makro, atau penginstal, jadi baris
+/// "Buka berkas" meminta konfirmasi klik kedua dulu
+/// (labelnya "Buka berkas…" plus peringatan) dan tidak
+/// pernah membuka sekali klik. Ekstensi terakhir yang
+/// menentukan, huruf besar/kecil diabaikan, dan titik/
+/// spasi di ujung nama dibuang dulu seperti Windows
+/// memperlakukan nama berkas, jadi `jahat.exe.` dan
+/// `jahat.exe ` tetap berisiko. Nama dengan `:` (jalur
+/// alternate data stream) atau karakter kontrol juga
+/// berisiko. Dokumen/media biasa tidak.
+pub fn download_file_risky(name: &str) -> bool {
+    if name.contains(':') || name.chars().any(|c| c.is_control()) {
+        return true;
+    }
+    let trimmed = name.trim_end_matches(['.', ' ']);
+    let Some((_, ext)) = trimmed.rsplit_once('.') else {
+        return false;
+    };
+    if ext.is_empty() || ext.contains(['/', '\\']) {
+        return false;
+    }
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "exe"
+            | "msi"
+            | "msix"
+            | "appx"
+            | "bat"
+            | "cmd"
+            | "ps1"
+            | "vbs"
+            | "vbe"
+            | "js"
+            | "jse"
+            | "wsf"
+            | "wsh"
+            | "scr"
+            | "com"
+            | "reg"
+            | "lnk"
+            | "url"
+            | "iso"
+            | "img"
+            | "jar"
+            | "msc"
+            | "cpl"
+            | "hta"
+            | "html"
+            | "htm"
+            | "svg"
+            | "docm"
+            | "dotm"
+            | "xlsm"
+            | "xltm"
+            | "xlam"
+            | "pptm"
+            | "potm"
+            | "ppam"
+            | "sldm"
+    )
+}
+
+/// Keputusan klik "Buka berkas" dari state entri,
+/// keberadaan berkas biasa di lokasi tercatat saat
+/// diklik, keberisikoan jenisnya, dan apakah konfirmasi
+/// berkas berisiko sudah dipersenjatai klik pertama.
+/// Berkas hilang tidak pernah membuka apa pun dan entri
+/// tidak dihapus otomatis; berkas berisiko tanpa
+/// konfirmasi hanya mempersenjatai peringatan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DownloadOpenFile {
+    Open,
+    ConfirmRisky,
+    Missing,
+    Nothing,
+}
+
+pub fn download_open_file_decision(
+    state: &str,
+    present: bool,
+    risky: bool,
+    armed: bool,
+) -> DownloadOpenFile {
+    if !download_openable(state) {
+        return DownloadOpenFile::Nothing;
+    }
+    if !present {
+        return DownloadOpenFile::Missing;
+    }
+    if risky && !armed {
+        return DownloadOpenFile::ConfirmRisky;
+    }
+    DownloadOpenFile::Open
+}
+
+/// Keputusan klik "Buka folder" dari state entri dan
+/// keberadaan berkas/folder di lokasi tercatat saat
+/// diklik. Berkas ada: folder dibuka dengan berkas
+/// terpilih. Berkas hilang tapi folder ada: folder
+/// tetap dibuka dan pemanggil jujur bilang berkasnya
+/// tidak ditemukan, entri ditandai hilang dan tidak
+/// dihapus otomatis. Folder hilang: tidak ada yang
+/// dibuka, gagal jujur.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DownloadOpenFolder {
+    SelectFile,
+    FolderOnly,
+    FolderMissing,
+    Nothing,
+}
+
+pub fn download_open_folder_decision(
+    state: &str,
+    file_present: bool,
+    folder_present: bool,
+) -> DownloadOpenFolder {
+    if !download_openable(state) {
+        return DownloadOpenFolder::Nothing;
+    }
+    if !folder_present {
+        return DownloadOpenFolder::FolderMissing;
+    }
+    if file_present {
+        DownloadOpenFolder::SelectFile
+    } else {
+        DownloadOpenFolder::FolderOnly
+    }
+}
+
+/// Pesan berkas unduhan tidak ditemukan, dwibahasa,
+/// tanpa mengarang penyebab: hanya menyatakan hasil
+/// pencarian di lokasi tercatat, bukan mengklaim
+/// berkasnya dihapus atau dipindah.
+pub fn download_missing_file_label(en: bool) -> &'static str {
+    if en {
+        "Downloaded file not found at its recorded location."
+    } else {
+        "Berkas unduhan tidak ditemukan di lokasi tercatat."
+    }
+}
+
+/// Pesan folder unduhan tidak ditemukan, dwibahasa,
+/// tanpa mengarang penyebab, pasangan
+/// download_missing_file_label.
+pub fn download_missing_folder_label(en: bool) -> &'static str {
+    if en {
+        "Download folder not found at its recorded location."
+    } else {
+        "Folder unduhan tidak ditemukan di lokasi tercatat."
+    }
+}
+
+/// Argumen Explorer buat membuka folder dengan berkas
+/// terpilih: satu argumen terstruktur `/select,<path>`
+/// yang diteruskan apa adanya sebagai satu argv, bukan
+/// string shell, jadi spasi dan koma di path tidak
+/// pernah jadi perintah lain.
+pub fn download_explorer_select_arg(path: &str) -> String {
+    format!("/select,{path}")
+}
+
+/// Kunci anti klik dobel buka berkas/folder: klik
+/// beruntun pada entri dan aksi yang sama dalam jendela
+/// ini diabaikan, jadi satu maksud membuka tidak
+/// pernah membuka berkas/folder dua kali. Sesudah
+/// jendelanya lewat klik berikutnya membuka lagi
+/// seperti biasa.
+pub const DOWNLOAD_OPEN_LOCK_MS: u64 = 2_000;
+
+pub fn download_open_lock_active(elapsed_ms: u64) -> bool {
+    elapsed_ms < DOWNLOAD_OPEN_LOCK_MS
 }
 
 /// Pisah nama berkas jadi (batang, ekstensi termasuk
@@ -8215,21 +8423,24 @@ mod tests {
         assert!(!download_cancelable("dibatalkan"));
         assert!(!download_cancelable(""));
         // baris: bersihkan(0) jalan(1)+batalkan(2)
-        // selesai(3)+hapus(4) gagal(5)+coba lagi(6)+hapus(7)
-        // dibatalkan(8)+coba lagi(9)+hapus(10)
+        // selesai(3)+buka berkas(4)+buka folder(5)+hapus(6)
+        // gagal(7)+coba lagi(8)+hapus(9)
+        // dibatalkan(10)+coba lagi(11)+hapus(12)
         let states = ["jalan", "selesai", "gagal", "dibatalkan"];
         assert_eq!(download_panel_row(0, &states), Some(DownloadPanelRow::Clear));
         assert_eq!(download_panel_row(1, &states), Some(DownloadPanelRow::Main(0)));
         assert_eq!(download_panel_row(2, &states), Some(DownloadPanelRow::Cancel(0)));
         assert_eq!(download_panel_row(3, &states), Some(DownloadPanelRow::Main(1)));
-        assert_eq!(download_panel_row(4, &states), Some(DownloadPanelRow::Delete(1)));
-        assert_eq!(download_panel_row(5, &states), Some(DownloadPanelRow::Main(2)));
-        assert_eq!(download_panel_row(6, &states), Some(DownloadPanelRow::Retry(2)));
-        assert_eq!(download_panel_row(7, &states), Some(DownloadPanelRow::Delete(2)));
-        assert_eq!(download_panel_row(8, &states), Some(DownloadPanelRow::Main(3)));
-        assert_eq!(download_panel_row(9, &states), Some(DownloadPanelRow::Retry(3)));
-        assert_eq!(download_panel_row(10, &states), Some(DownloadPanelRow::Delete(3)));
-        assert_eq!(download_panel_row(11, &states), None);
+        assert_eq!(download_panel_row(4, &states), Some(DownloadPanelRow::OpenFile(1)));
+        assert_eq!(download_panel_row(5, &states), Some(DownloadPanelRow::OpenFolder(1)));
+        assert_eq!(download_panel_row(6, &states), Some(DownloadPanelRow::Delete(1)));
+        assert_eq!(download_panel_row(7, &states), Some(DownloadPanelRow::Main(2)));
+        assert_eq!(download_panel_row(8, &states), Some(DownloadPanelRow::Retry(2)));
+        assert_eq!(download_panel_row(9, &states), Some(DownloadPanelRow::Delete(2)));
+        assert_eq!(download_panel_row(10, &states), Some(DownloadPanelRow::Main(3)));
+        assert_eq!(download_panel_row(11, &states), Some(DownloadPanelRow::Retry(3)));
+        assert_eq!(download_panel_row(12, &states), Some(DownloadPanelRow::Delete(3)));
+        assert_eq!(download_panel_row(13, &states), None);
         assert_eq!(download_panel_row(0, &[]), None);
         // semua berjalan/jeda: tidak ada baris bersihkan,
         // tiap entri baris utama + baris batalkan
@@ -8277,6 +8488,167 @@ mod tests {
             download_delete_target(&batal_entries, 0, batal_entries[0]),
             Some(0)
         );
+    }
+
+    #[test]
+    fn unduhan_buka_berkas_folder_keputusan_dan_target() {
+        // hanya selesai yang boleh dibuka
+        assert!(download_openable("selesai"));
+        for state in ["jalan", "jeda", "gagal", "dibatalkan", "", "asing"] {
+            assert!(!download_openable(state), "{state}");
+        }
+        // buka berkas: biasa langsung, berisiko konfirmasi
+        // dulu, hilang tidak membuka apa pun
+        assert_eq!(
+            download_open_file_decision("selesai", true, false, false),
+            DownloadOpenFile::Open
+        );
+        assert_eq!(
+            download_open_file_decision("selesai", true, true, false),
+            DownloadOpenFile::ConfirmRisky
+        );
+        assert_eq!(
+            download_open_file_decision("selesai", true, true, true),
+            DownloadOpenFile::Open
+        );
+        assert_eq!(
+            download_open_file_decision("selesai", false, false, false),
+            DownloadOpenFile::Missing
+        );
+        // hilang menang atas konfirmasi: tidak ada yang
+        // dipersenjatai buat berkas yang tidak ada
+        assert_eq!(
+            download_open_file_decision("selesai", false, true, true),
+            DownloadOpenFile::Missing
+        );
+        for state in ["jalan", "jeda", "gagal", "dibatalkan", "asing"] {
+            assert_eq!(
+                download_open_file_decision(state, true, false, true),
+                DownloadOpenFile::Nothing,
+                "{state}"
+            );
+            assert_eq!(
+                download_open_folder_decision(state, true, true),
+                DownloadOpenFolder::Nothing,
+                "{state}"
+            );
+        }
+        // buka folder: berkas ada terpilih, berkas hilang
+        // folder saja, folder hilang gagal jujur
+        assert_eq!(
+            download_open_folder_decision("selesai", true, true),
+            DownloadOpenFolder::SelectFile
+        );
+        assert_eq!(
+            download_open_folder_decision("selesai", false, true),
+            DownloadOpenFolder::FolderOnly
+        );
+        assert_eq!(
+            download_open_folder_decision("selesai", false, false),
+            DownloadOpenFolder::FolderMissing
+        );
+        assert_eq!(
+            download_open_folder_decision("selesai", true, false),
+            DownloadOpenFolder::FolderMissing
+        );
+        // target kunci persis selesai saja, duplikat
+        // bergeser ditolak
+        let entries = [
+            ("a.pdf", "C:/D/a.pdf", "selesai", "https://x/1"),
+            ("a.pdf", "C:/D/a.pdf", "selesai", "https://x/2"),
+            ("b.pdf", "C:/D/b.pdf", "gagal", "https://x/3"),
+        ];
+        assert_eq!(download_open_target(&entries, 1, entries[1]), Some(1));
+        assert_eq!(download_open_target(&entries, 2, entries[2]), None);
+        let dup = [entries[0], entries[0]];
+        assert_eq!(download_open_target(&dup, 5, entries[0]), None);
+        assert_eq!(download_open_target(&dup, 0, entries[0]), Some(0));
+        assert_eq!(
+            download_open_target(&entries, 0, ("c.pdf", "C:/D/c.pdf", "selesai", "https://x/9")),
+            None
+        );
+        // pesan hilang dwibahasa tanpa mengarang penyebab
+        assert_eq!(
+            download_missing_file_label(false),
+            "Berkas unduhan tidak ditemukan di lokasi tercatat."
+        );
+        assert_eq!(
+            download_missing_file_label(true),
+            "Downloaded file not found at its recorded location."
+        );
+        assert_eq!(
+            download_missing_folder_label(false),
+            "Folder unduhan tidak ditemukan di lokasi tercatat."
+        );
+        assert_eq!(
+            download_missing_folder_label(true),
+            "Download folder not found at its recorded location."
+        );
+        // argumen select satu argv terstruktur, spasi dan
+        // koma di path utuh di dalamnya
+        assert_eq!(
+            download_explorer_select_arg("C:\\Users\\A B\\Downloads\\a, b.pdf"),
+            "/select,C:\\Users\\A B\\Downloads\\a, b.pdf"
+        );
+        // kunci klik dobel: dalam jendela aktif, sesudahnya
+        // tidak
+        assert!(download_open_lock_active(0));
+        assert!(download_open_lock_active(DOWNLOAD_OPEN_LOCK_MS - 1));
+        assert!(!download_open_lock_active(DOWNLOAD_OPEN_LOCK_MS));
+        assert!(!download_open_lock_active(DOWNLOAD_OPEN_LOCK_MS + 5_000));
+    }
+
+    #[test]
+    fn unduhan_berkas_berisiko_konfirmasi_dulu() {
+        for name in [
+            "setup.exe",
+            "SETUP.EXE",
+            "paket.msi",
+            "jalan.bat",
+            "jalan.cmd",
+            "skrip.ps1",
+            "skrip.vbs",
+            "skrip.js",
+            "arsip.jar",
+            "layar.scr",
+            "perintah.com",
+            "daftar.reg",
+            "pintasan.lnk",
+            "tautan.url",
+            "citra.iso",
+            "citra.img",
+            "halaman.html",
+            "gambar.svg",
+            "dokumen.docm",
+            "lembar.xlsm",
+            "presentasi.pptm",
+            // ekstensi ganda: yang terakhir menentukan
+            "laporan.pdf.exe",
+            // titik/spasi ujung dibuang Windows
+            "jahat.exe.",
+            "jahat.exe ",
+            // alternate data stream dan karakter kontrol
+            "biasa.txt:jahat",
+            "biasa\u{7}.txt",
+        ] {
+            assert!(download_file_risky(name), "{name}");
+        }
+        for name in [
+            "laporan.pdf",
+            "foto.png",
+            "lagu.mp3",
+            "video.mp4",
+            "arsip.zip",
+            "dokumen.docx",
+            "lembar.xlsx",
+            "catatan.txt",
+            "jahat.exe.pdf",
+            "tanpa-ekstensi",
+            ".gitignore",
+            "",
+        ] {
+            assert!(!download_file_risky(name), "{name}");
+        }
     }
 
     #[test]

@@ -112,12 +112,12 @@ mod app {
     /// gagal/dibatalkan. Byte dan can_resume dibaca dari operation
     /// WebView2-nya tiap sync selama jalan/jeda; selesai
     /// yang berkasnya hilang ditandai missing (label berkas
-    /// tidak ditemukan, folder tidak dibuka). Entri
-    /// privat/Sekali Pakai selesai langsung meninggalkan
-    /// daftar; gagal/dibatalkan tinggal selama sesi
-    /// privatnya hidup supaya bisa dicoba lagi, URL-nya
-    /// hanya di memori dan entri hilang saat sesi itu
-    /// ditutup, tanpa pemulihan sesudah restart.
+    /// tidak ditemukan). Entri privat/Sekali Pakai terminal
+    /// (selesai, gagal, dibatalkan) tinggal hanya selama
+    /// sesi privatnya hidup supaya berkas selesai bisa
+    /// dibuka dan yang gagal bisa dicoba lagi; path dan
+    /// URL-nya hanya di memori dan entri hilang saat sesi
+    /// itu ditutup, tanpa pemulihan sesudah restart.
     #[derive(Clone)]
     struct Download {
         name: String,
@@ -1640,6 +1640,24 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
         /// saja, tidak ditulis ke disk/riwayat/sesi.
         download_clear_confirm:
             Option<(Vec<(String, String, String, String)>, Instant)>,
+        /// Konfirmasi buka berkas berisiko (program, skrip,
+        /// makro, penginstal) yang sedang dipersenjatai:
+        /// (indeks asli, nama, path, state, url, waktu klik
+        /// pertama) entri selesai yang terlihat. Klik kedua
+        /// di baris "Buka berkas…" yang sama dalam beberapa
+        /// detik membuka berkasnya lewat aplikasi bawaan
+        /// sistem; klik baris lain, Esc, tutup/ganti panel,
+        /// ganti profil, dan lewat batas waktu
+        /// membatalkannya. Memori saja.
+        download_open_confirm:
+            Option<(usize, String, String, String, String, Instant)>,
+        /// Kunci anti klik dobel buka berkas/folder:
+        /// (nama, path, buka folder?, waktu klik terakhir
+        /// yang benar-benar membuka). Klik beruntun entri
+        /// dan aksi yang sama dalam jendela kunci diabaikan
+        /// supaya berkas/folder tidak terbuka dua kali.
+        /// Memori saja.
+        download_open_lock: Option<(String, String, bool, Instant)>,
         /// Pilihan urutan panel Bookmark sedang dibuka.
         /// Memori saja; pilihan urutannya sendiri
         /// tersimpan per profil di settings profil aktif
@@ -3255,6 +3273,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 self.download_delete_confirm = None;
                 self.download_cancel_confirm = None;
                 self.download_clear_confirm = None;
+                self.download_open_confirm = None;
             }
             if self.panel != panel
                 && (self.panel == Panel::History || panel == Panel::History)
@@ -5364,9 +5383,10 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
         /// atau renderer baru. Terminal (selesai, atau
         /// interrupted yang tidak bisa dilanjutkan = gagal)
         /// melepas operation-nya; entri privat/Sekali Pakai
-        /// selesai ikut dihapus dari panel, gagal/dibatalkan
-        /// tinggal hanya selama sesi privatnya hidup supaya
-        /// bisa dicoba lagi lalu hilang bersama sesinya.
+        /// terminal tinggal hanya selama sesi privatnya
+        /// hidup supaya berkas selesai bisa dibuka dan yang
+        /// gagal/dibatalkan bisa dicoba lagi, lalu hilang
+        /// bersama sesinya tanpa pemulihan.
         /// Interrupted yang bisa dilanjutkan adalah jeda,
         /// bukan gagal: handler selesai wry ikut terpanggil
         /// saat jeda, jadi keadaan operation ini yang
@@ -5402,7 +5422,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             }
             // Entri privat/Sekali Pakai terminal yang
             // sesinya sudah ditutup hilang dari panel
-            // bersama URL-nya; selesai selalu hilang.
+            // bersama path dan URL-nya.
             let private_alive = self.tabs.iter().any(|t| t.kind == Kind::Private);
             let tab_ids: Vec<u64> = self.tabs.iter().map(|t| t.id).collect();
             self.downloads.retain(|d| {
@@ -5410,13 +5430,8 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                     return true;
                 }
                 match d.kind {
-                    Kind::Private => {
-                        download_retryable(&d.state) && private_alive
-                    }
-                    Kind::SekaliPakai => {
-                        download_retryable(&d.state)
-                            && tab_ids.contains(&d.tab_id)
-                    }
+                    Kind::Private => private_alive,
+                    Kind::SekaliPakai => tab_ids.contains(&d.tab_id),
                     Kind::Normal => true,
                 }
             });
@@ -5431,8 +5446,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             let panel_open = self.panel == Panel::Downloads;
             let now_ms = self.started_at.elapsed().as_millis() as u64;
             let mut lepas: Vec<String> = Vec::new();
-            let mut hapus: Vec<usize> = Vec::new();
-            for (i, d) in self.downloads.iter_mut().enumerate() {
+            for d in self.downloads.iter_mut() {
                 if d.state != "jalan" && d.state != "jeda" {
                     continue;
                 }
@@ -5466,11 +5480,13 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 };
                 d.state = state_now.into();
                 if state_now == "selesai" {
+                    // Selesai privat/Sekali Pakai tinggal
+                    // selama sesinya hidup buat dibuka
+                    // berkas/foldernya; pembersihan sesi di
+                    // atas yang menghapusnya saat sesi
+                    // ditutup.
                     d.can_resume = false;
                     lepas.push(key);
-                    if d.kind != Kind::Normal {
-                        hapus.push(i);
-                    }
                 } else if state_now == "gagal" {
                     // Gagal privat/Sekali Pakai tinggal
                     // selama sesinya hidup buat coba lagi;
@@ -5496,9 +5512,6 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                     .borrow_mut()
                     .retain(|p| !lepas.iter().any(|k| k.eq_ignore_ascii_case(p)));
             }
-            for i in hapus.into_iter().rev() {
-                self.downloads.remove(i);
-            }
         }
 
         /// Konfirmasi hapus satu entri, batalkan satu
@@ -5521,13 +5534,247 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                     self.download_clear_confirm = None;
                 }
             }
+            if let Some((_, _, _, _, _, armed_at)) = &self.download_open_confirm {
+                if !bookmark_delete_confirm_active(armed_at.elapsed().as_secs()) {
+                    self.download_open_confirm = None;
+                }
+            }
+        }
+
+        /// Buka berkas atau folder entri selesai di posisi
+        /// tampil `pos` (baris "Buka berkas"/"Buka folder"
+        /// di bawah entri, dan klik baris utama selesai
+        /// yang tetap membuka folder). Target dicocokkan
+        /// kunci persis (nama, path, state, url) sesudah
+        /// keadaan dibaca segar, jadi daftar bergeser tidak
+        /// pernah membuka entri lain. Berkas diperiksa ulang
+        /// saat diklik, bukan polling: harus berkas biasa
+        /// anak langsung folder unduhan dan hasil kanonisnya
+        /// tetap di folder itu, jadi symlink/junction yang
+        /// menunjuk keluar tidak pernah dibuka. Hilang
+        /// berarti toast jujur tanpa mengarang penyebab,
+        /// entri ditandai hilang dan tidak dihapus otomatis,
+        /// barisnya tetap bisa diklik buat memeriksa ulang.
+        /// "Buka berkas" semua jenis lewat aplikasi bawaan
+        /// sistem (ShellExecuteW, path satu argumen
+        /// terpisah, bukan string shell), tidak pernah
+        /// otomatis saat unduhan selesai dan tidak melewati
+        /// peringatan keamanan Windows; jenis yang bisa
+        /// menjalankan program/skrip/makro/penginstal
+        /// meminta konfirmasi klik kedua di baris yang sama
+        /// dulu. "Buka folder" membuka Explorer dengan
+        /// berkas terpilih bila berkasnya ada; berkas hilang
+        /// tapi folder ada membuka foldernya saja plus
+        /// toast berkas tidak ditemukan; folder hilang
+        /// gagal jujur tanpa membuka apa pun. Klik beruntun
+        /// entri dan aksi yang sama dalam jendela kunci
+        /// diabaikan. Nol webview/renderer/timer baru:
+        /// Explorer dan aplikasi pembuka adalah proses
+        /// sistem di luar Hampa. Entri privat/Sekali Pakai
+        /// selesai boleh selama sesinya hidup, path hanya
+        /// di memori.
+        fn open_download_entry(&mut self, pos: usize, folder: bool) {
+            let en = self.store.settings.lang == "en";
+            self.download_delete_confirm = None;
+            self.download_cancel_confirm = None;
+            self.download_clear_confirm = None;
+            let Some(idx) = self.downloads.len().checked_sub(1 + pos) else {
+                self.download_open_confirm = None;
+                return;
+            };
+            let d = &self.downloads[idx];
+            let key = (
+                d.name.clone(),
+                d.path.clone(),
+                d.state.clone(),
+                d.url.clone(),
+            );
+            let armed = !folder
+                && matches!(
+                    &self.download_open_confirm,
+                    Some((i, n, p, st, u, _))
+                        if *i == idx && *n == key.0 && *p == key.1
+                            && *st == key.2 && *u == key.3
+                );
+            if folder {
+                self.download_open_confirm = None;
+            }
+            // Keadaan dibaca segar dulu; entri yang berubah
+            // state atau hilang tidak pernah dibuka.
+            self.refresh_downloads();
+            let entries: Vec<(&str, &str, &str, &str)> = self
+                .downloads
+                .iter()
+                .map(|d| {
+                    (
+                        d.name.as_str(),
+                        d.path.as_str(),
+                        d.state.as_str(),
+                        d.url.as_str(),
+                    )
+                })
+                .collect();
+            let Some(at) =
+                download_open_target(&entries, idx, (&key.0, &key.1, &key.2, &key.3))
+            else {
+                self.download_open_confirm = None;
+                native::show_toast(
+                    self.hwnd,
+                    if en {
+                        "Download entry changed or not found. Nothing was opened."
+                    } else {
+                        "Entri unduhan berubah atau tidak ditemukan. Tidak ada yang dibuka."
+                    },
+                );
+                return;
+            };
+            let (name, path) = (
+                self.downloads[at].name.clone(),
+                self.downloads[at].path.clone(),
+            );
+            // Satu klik satu pembukaan: klik beruntun entri
+            // dan aksi yang sama dalam jendela kunci
+            // diabaikan diam-diam, yang pertama sudah jalan.
+            if let Some((n, p, f, since)) = &self.download_open_lock {
+                if *n == name
+                    && *p == path
+                    && *f == folder
+                    && download_open_lock_active(since.elapsed().as_millis() as u64)
+                {
+                    return;
+                }
+            }
+            let dir = downloads_dir();
+            let file_present = download_parent_is(&path, &dir.to_string_lossy())
+                && std::path::Path::new(&path).is_file()
+                && match (
+                    std::fs::canonicalize(&path),
+                    std::fs::canonicalize(&dir),
+                ) {
+                    (Ok(file), Ok(folder_path)) => {
+                        file.parent() == Some(folder_path.as_path())
+                    }
+                    _ => false,
+                };
+            if folder {
+                match download_open_folder_decision(
+                    &self.downloads[at].state,
+                    file_present,
+                    dir.is_dir(),
+                ) {
+                    DownloadOpenFolder::SelectFile => {
+                        let dibuka = std::process::Command::new("explorer.exe")
+                            .arg(download_explorer_select_arg(&path))
+                            .spawn()
+                            .is_ok();
+                        self.downloads[at].missing = false;
+                        if dibuka {
+                            self.download_open_lock =
+                                Some((name, path, true, Instant::now()));
+                        } else {
+                            native::show_toast(
+                                self.hwnd,
+                                if en {
+                                    "The folder could not be opened."
+                                } else {
+                                    "Folder tidak bisa dibuka."
+                                },
+                            );
+                        }
+                    }
+                    DownloadOpenFolder::FolderOnly => {
+                        self.downloads[at].missing = true;
+                        let dibuka = std::process::Command::new("explorer.exe")
+                            .arg(&dir)
+                            .spawn()
+                            .is_ok();
+                        if dibuka {
+                            self.download_open_lock =
+                                Some((name, path, true, Instant::now()));
+                        }
+                        native::show_toast(self.hwnd, download_missing_file_label(en));
+                    }
+                    DownloadOpenFolder::FolderMissing => {
+                        self.downloads[at].missing = true;
+                        native::show_toast(
+                            self.hwnd,
+                            download_missing_folder_label(en),
+                        );
+                    }
+                    DownloadOpenFolder::Nothing => {}
+                }
+                return;
+            }
+            match download_open_file_decision(
+                &self.downloads[at].state,
+                file_present,
+                download_file_risky(&name),
+                armed,
+            ) {
+                DownloadOpenFile::Missing => {
+                    self.download_open_confirm = None;
+                    self.downloads[at].missing = true;
+                    native::show_toast(self.hwnd, download_missing_file_label(en));
+                }
+                DownloadOpenFile::ConfirmRisky => {
+                    self.downloads[at].missing = false;
+                    self.download_open_confirm =
+                        Some((at, key.0, key.1, key.2, key.3, Instant::now()));
+                }
+                DownloadOpenFile::Open => {
+                    self.download_open_confirm = None;
+                    self.downloads[at].missing = false;
+                    // Aplikasi bawaan sistem lewat
+                    // ShellExecuteW: path satu argumen
+                    // terpisah, tanpa string shell, dan
+                    // peringatan keamanan Windows tetap
+                    // tampil apa adanya.
+                    use std::os::windows::ffi::OsStrExt;
+                    let verb: Vec<u16> =
+                        std::ffi::OsStr::new("open").encode_wide().chain([0]).collect();
+                    let file: Vec<u16> = std::ffi::OsStr::new(&path)
+                        .encode_wide()
+                        .chain([0])
+                        .collect();
+                    let dir_w: Vec<u16> =
+                        dir.as_os_str().encode_wide().chain([0]).collect();
+                    let result = unsafe {
+                        windows_sys::Win32::UI::Shell::ShellExecuteW(
+                            self.hwnd as windows_sys::Win32::Foundation::HWND,
+                            verb.as_ptr(),
+                            file.as_ptr(),
+                            std::ptr::null(),
+                            dir_w.as_ptr(),
+                            windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL,
+                        )
+                    };
+                    if result as usize > 32 {
+                        self.download_open_lock =
+                            Some((name, path, false, Instant::now()));
+                    } else {
+                        native::show_toast(
+                            self.hwnd,
+                            if en {
+                                "The file was found, but it could not be opened."
+                            } else {
+                                "Berkas ditemukan, tetapi tidak bisa dibuka."
+                            },
+                        );
+                    }
+                }
+                DownloadOpenFile::Nothing => {}
+            }
         }
 
         /// Klik baris panel Unduhan: baris utama jalan
         /// dijeda, jeda yang bisa dilanjutkan dilanjutkan,
         /// selesai membuka foldernya dengan berkas terpilih
         /// tanpa menjalankan berkas, gagal/dibatalkan tidak
-        /// membuka apa pun. Baris "Batalkan unduhan" di
+        /// membuka apa pun. Baris "Buka berkas" lalu "Buka
+        /// folder" di bawah entri selesai (sebelum baris
+        /// hapus) membuka berkasnya lewat aplikasi bawaan
+        /// sistem atau foldernya di Explorer, lewat
+        /// open_download_entry. Baris "Batalkan unduhan" di
         /// bawah entri aktif (berjalan/jeda) membatalkan
         /// tepat entri itu dua klik pola hapus bookmark:
         /// klik pertama mempersenjatai konfirmasi di baris
@@ -5545,9 +5792,9 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
         /// lain. Operation yang sudah dilepas lewat batas
         /// 32 jujur tidak bisa dibatalkan dari panel dan
         /// state-nya tidak diubah seolah batal. Entri
-        /// privat/Sekali Pakai yang dibatalkan tinggal
-        /// selama sesinya hidup buat coba lagi, selesai
-        /// langsung meninggalkan daftar. Baris "Coba lagi"
+        /// privat/Sekali Pakai terminal tinggal selama
+        /// sesinya hidup (selesai buat dibuka, dibatalkan
+        /// buat coba lagi). Baris "Coba lagi"
         /// di bawah entri gagal/dibatalkan (sebelum baris
         /// hapus) memulai unduhan baru dari URL tersimpan
         /// entri itu lewat tab sejenis sesi yang sudah ada,
@@ -5587,6 +5834,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 self.download_delete_confirm = None;
                 self.download_cancel_confirm = None;
                 self.download_clear_confirm = None;
+                self.download_open_confirm = None;
                 return;
             };
             let row = match kind {
@@ -5594,6 +5842,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                     let en = self.store.settings.lang == "en";
                     self.download_delete_confirm = None;
                     self.download_cancel_confirm = None;
+                    self.download_open_confirm = None;
                     // Keadaan dibaca segar dulu: snapshot
                     // klik pertama dan cek ulang klik kedua
                     // sama-sama dari state operation terkini,
@@ -5680,12 +5929,37 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                     self.download_delete_confirm = None;
                     self.download_cancel_confirm = None;
                     self.download_clear_confirm = None;
+                    self.download_open_confirm = None;
+                    // Baris utama selesai tetap membuka
+                    // foldernya seperti sebelumnya, lewat
+                    // jalur yang sama dengan baris "Buka
+                    // folder" di bawahnya.
+                    if self
+                        .downloads
+                        .len()
+                        .checked_sub(1 + pos)
+                        .is_some_and(|idx| {
+                            download_openable(&self.downloads[idx].state)
+                        })
+                    {
+                        self.open_download_entry(pos, true);
+                        return;
+                    }
                     pos
+                }
+                DownloadPanelRow::OpenFile(pos) => {
+                    self.open_download_entry(pos, false);
+                    return;
+                }
+                DownloadPanelRow::OpenFolder(pos) => {
+                    self.open_download_entry(pos, true);
+                    return;
                 }
                 DownloadPanelRow::Cancel(pos) => {
                     let en = self.store.settings.lang == "en";
                     self.download_delete_confirm = None;
                     self.download_clear_confirm = None;
+                    self.download_open_confirm = None;
                     let Some(idx) = self.downloads.len().checked_sub(1 + pos) else {
                         self.download_cancel_confirm = None;
                         return;
@@ -5792,21 +6066,16 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                     self.download_ops
                         .borrow_mut()
                         .retain(|(k, _)| k != &op_key);
-                    if self.downloads[at].kind != Kind::Normal && selesai {
-                        // Privat/Sekali Pakai selesai langsung
-                        // meninggalkan daftar; dibatalkan
-                        // tinggal selama sesinya hidup buat
-                        // coba lagi seperti gagal.
-                        self.downloads.remove(at);
+                    // Terminal privat/Sekali Pakai tinggal
+                    // selama sesinya hidup: selesai buat
+                    // dibuka, dibatalkan buat coba lagi.
+                    self.downloads[at].state = if selesai {
+                        "selesai".into()
                     } else {
-                        self.downloads[at].state = if selesai {
-                            "selesai".into()
-                        } else {
-                            "dibatalkan".into()
-                        };
-                        self.downloads[at].can_resume = false;
-                        self.downloads[at].missing = false;
-                    }
+                        "dibatalkan".into()
+                    };
+                    self.downloads[at].can_resume = false;
+                    self.downloads[at].missing = false;
                     native::show_toast(
                         self.hwnd,
                         if selesai {
@@ -5828,6 +6097,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                     self.download_delete_confirm = None;
                     self.download_cancel_confirm = None;
                     self.download_clear_confirm = None;
+                    self.download_open_confirm = None;
                     let Some(idx) = self.downloads.len().checked_sub(1 + pos) else {
                         return;
                     };
@@ -5997,6 +6267,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                     let en = self.store.settings.lang == "en";
                     self.download_cancel_confirm = None;
                     self.download_clear_confirm = None;
+                    self.download_open_confirm = None;
                     let Some(idx) = self.downloads.len().checked_sub(1 + pos) else {
                         self.download_delete_confirm = None;
                         return;
@@ -6108,22 +6379,12 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                     }
                 }
                 DownloadClick::OpenFolder => {
-                    // Berkas harus ada dan induknya folder
-                    // unduhan; hilang berarti label berkas tidak
-                    // ditemukan dan folder tidak dibuka. Explorer
-                    // menerima satu argumen terstruktur
-                    // /select,<path>, bukan string shell, dan
-                    // berkasnya sendiri tidak dijalankan.
-                    let ada = download_parent_is(
-                        &path,
-                        &downloads_dir().to_string_lossy(),
-                    ) && std::path::Path::new(&path).is_file();
-                    if ada {
-                        let _ = std::process::Command::new("explorer.exe")
-                            .arg(format!("/select,{path}"))
-                            .spawn();
-                    }
-                    self.downloads[idx].missing = !ada;
+                    // Selesai sudah dialihkan ke
+                    // open_download_entry di cabang Main di
+                    // atas sebelum keadaan dibaca segar;
+                    // cabang ini hanya jaga-jaga dan tidak
+                    // membuka apa pun dari posisi yang
+                    // mungkin sudah bergeser.
                 }
                 DownloadClick::Nothing => {}
             }
@@ -6557,9 +6818,9 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                     let now_ms = self.started_at.elapsed().as_millis() as u64;
                     (
                     if en {
-                        "Downloads (click a row: pause, resume, open folder; cancel below an active entry, retry below a failed or cancelled one)"
+                        "Downloads (click a row: pause, resume, open folder; open file and open folder below a finished entry, cancel below an active entry, retry below a failed or cancelled one)"
                     } else {
-                        "Unduhan (klik baris: jeda, lanjutkan, buka folder; batalkan di bawah entri aktif, coba lagi di bawah yang gagal atau dibatalkan)"
+                        "Unduhan (klik baris: jeda, lanjutkan, buka folder; buka berkas dan buka folder di bawah entri selesai, batalkan di bawah entri aktif, coba lagi di bawah yang gagal atau dibatalkan)"
                     }
                     .into(),
                     if self.downloads.is_empty() {
@@ -6760,6 +7021,107 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                                 });
                             } else if download_terminal(&d.state) {
                                 let idx = self.downloads.len() - 1 - pos;
+                                // Selesai: buka berkas lalu buka
+                                // folder dulu, hapus destruktif
+                                // terakhir. Berkas berisiko
+                                // labelnya "Buka berkas…" dan
+                                // klik pertama hanya
+                                // mempersenjatai konfirmasi di
+                                // baris yang sama. Entri privat/
+                                // Sekali Pakai selesai tinggal
+                                // selama sesinya hidup, path
+                                // hanya di memori.
+                                if download_openable(&d.state) {
+                                    let privat = if d.kind != Kind::Normal {
+                                        if en {
+                                            " · private, this session only; the entry is gone after a restart, the file stays in the Downloads folder"
+                                        } else {
+                                            " · privat, hanya sesi ini; entri hilang setelah restart, berkasnya tetap ada di folder Unduhan"
+                                        }
+                                    } else {
+                                        ""
+                                    };
+                                    let berisiko = download_file_risky(&d.name);
+                                    let armed = matches!(
+                                        &self.download_open_confirm,
+                                        Some((i, n, p, st, u, _))
+                                            if *i == idx && *n == d.name
+                                                && *p == d.path && *st == d.state
+                                                && *u == d.url
+                                    );
+                                    rows.push(if armed {
+                                        (
+                                            if en {
+                                                "Open this file? Click again to open".into()
+                                            } else {
+                                                "Buka berkas ini? Klik lagi untuk membuka".into()
+                                            },
+                                            if en {
+                                                format!(
+                                                    "{} · this file can run a program or macro; Windows security warnings still apply{privat}",
+                                                    d.name
+                                                )
+                                            } else {
+                                                format!(
+                                                    "{} · berkas ini dapat menjalankan program/makro; peringatan keamanan Windows tetap tampil{privat}",
+                                                    d.name
+                                                )
+                                            },
+                                        )
+                                    } else if berisiko {
+                                        (
+                                            if en {
+                                                "Open file\u{2026}".into()
+                                            } else {
+                                                "Buka berkas\u{2026}".into()
+                                            },
+                                            if en {
+                                                format!(
+                                                    "{} · this file can run a program or macro; click to confirm{privat}",
+                                                    d.name
+                                                )
+                                            } else {
+                                                format!(
+                                                    "{} · berkas ini dapat menjalankan program/makro; klik buat konfirmasi{privat}",
+                                                    d.name
+                                                )
+                                            },
+                                        )
+                                    } else {
+                                        (
+                                            if en {
+                                                "Open file".into()
+                                            } else {
+                                                "Buka berkas".into()
+                                            },
+                                            if d.missing {
+                                                format!(
+                                                    "{} · {}{privat}",
+                                                    d.name,
+                                                    download_missing_file_label(en)
+                                                )
+                                            } else {
+                                                format!("{}{privat}", d.name)
+                                            },
+                                        )
+                                    });
+                                    rows.push((
+                                        if en {
+                                            "Open folder".into()
+                                        } else {
+                                            "Buka folder".into()
+                                        },
+                                        if d.missing {
+                                            format!(
+                                                "{} · {}{privat}",
+                                                d.name,
+                                                download_missing_file_label(en)
+                                            )
+                                        } else {
+                                            format!("{}{privat}", d.name)
+                                        },
+                                    ));
+                                }
                                 // Coba lagi aksi utama dulu,
                                 // hapus destruktif terakhir.
                                 if download_retryable(&d.state) {
@@ -7550,6 +7912,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                     self.download_delete_confirm = None;
                     self.download_cancel_confirm = None;
                     self.download_clear_confirm = None;
+                    self.download_open_confirm = None;
                     let i = PROFILES.iter().position(|p| *p == s.profile).unwrap_or(0);
                     s.profile = PROFILES[(i + 1) % PROFILES.len()].into();
                     let _ = std::fs::create_dir_all(app_dir());
@@ -8157,6 +8520,8 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             download_delete_confirm: None,
             download_cancel_confirm: None,
             download_clear_confirm: None,
+            download_open_confirm: None,
+            download_open_lock: None,
             bookmark_sort_open: false,
             favicon_cache: FaviconCache::default(),
             profile: profile_name(),
@@ -8691,9 +9056,9 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 // dengan entri menunggu mana pun entri baru
                 // seperti biasa. Privat/Sekali Pakai tampil
                 // selama jalan/jeda supaya bisa dijeda;
-                // selesai dihapus dari panel, gagal/
-                // dibatalkan tinggal selama sesinya hidup
-                // buat coba lagi (refresh_downloads).
+                // terminal tinggal selama sesinya hidup
+                // buat dibuka/dicoba lagi
+                // (refresh_downloads).
                 let pending: Vec<(bool, &str, &str)> = app
                     .downloads
                     .iter()
@@ -8774,18 +9139,16 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                         .retain(|r| !r.eq_ignore_ascii_case(p));
                 }
                 if let Some(idx) = idx {
-                    if app.downloads[idx].kind != Kind::Normal && ok {
-                        // Selesai privat/Sekali Pakai langsung
-                        // meninggalkan daftar; gagal tinggal
-                        // selama sesinya hidup buat coba lagi.
-                        app.downloads.remove(idx);
-                    } else {
-                        app.downloads[idx].state =
-                            if ok { "selesai".into() } else { "gagal".into() };
-                        app.downloads[idx].can_resume = false;
-                        if let Some(p) = path {
-                            app.downloads[idx].path = p;
-                        }
+                    // Terminal privat/Sekali Pakai tinggal
+                    // selama sesinya hidup (selesai buat
+                    // dibuka, gagal buat coba lagi);
+                    // refresh_downloads yang menghapusnya
+                    // saat sesi ditutup.
+                    app.downloads[idx].state =
+                        if ok { "selesai".into() } else { "gagal".into() };
+                    app.downloads[idx].can_resume = false;
+                    if let Some(p) = path {
+                        app.downloads[idx].path = p;
                     }
                 }
             }
@@ -9128,11 +9491,13 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             && app.panel == Panel::Downloads
             && (app.download_delete_confirm.is_some()
                 || app.download_cancel_confirm.is_some()
-                || app.download_clear_confirm.is_some())
+                || app.download_clear_confirm.is_some()
+                || app.download_open_confirm.is_some())
         {
             app.download_delete_confirm = None;
             app.download_cancel_confirm = None;
             app.download_clear_confirm = None;
+            app.download_open_confirm = None;
             return;
         }
         // Editor bookmark memegang kolom alamat: shortcut
