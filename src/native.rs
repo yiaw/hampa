@@ -244,6 +244,13 @@ pub struct Snap {
     /// nonaktif berlabel alasannya; beranda tidak membuat
     /// WebView2 dan tab tidur tidak dibangunkan.
     pub reader_menu: String,
+    /// Keadaan item menu picture-in-picture tab aktif:
+    /// "active", "ok", "home", "sleeping", atau "invalid"
+    /// (logic::pip_menu_state). Label masuk/keluar berubah
+    /// mengikuti status PiP tab aktif; selain ok/active
+    /// item nonaktif berlabel alasannya, beranda tidak
+    /// membuat WebView2 dan tab tidur tidak dibangunkan.
+    pub pip_menu: String,
 }
 
 impl Default for Snap {
@@ -274,6 +281,7 @@ impl Default for Snap {
             closed_group: String::new(),
             copy_title_address: "invalid".to_string(),
             reader_menu: "invalid".to_string(),
+            pip_menu: "invalid".to_string(),
         }
     }
 }
@@ -1396,7 +1404,7 @@ fn reader_label(lang_en: bool, state: &str) -> String {
     }
 }
 
-unsafe fn show_menu(hwnd: HWND, x: i32, y: i32, lang_en: bool, close_others: usize, close_right: usize, group_items: Vec<(String, String)>, reading_add: &str, pdf_save: &str, screenshot_save: &str, open_private: &str, closed_group: &str, copy_title_address: &str, reader_menu: &str) {
+unsafe fn show_menu(hwnd: HWND, x: i32, y: i32, lang_en: bool, close_others: usize, close_right: usize, group_items: Vec<(String, String)>, reading_add: &str, pdf_save: &str, screenshot_save: &str, open_private: &str, closed_group: &str, copy_title_address: &str, reader_menu: &str, pip_menu: &str) {
     let menu = CreatePopupMenu();
     // Label tutup massal menyebut jumlah persis yang akan
     // tertutup (Baldur); nol target itemnya tidak ditampilkan.
@@ -1433,7 +1441,7 @@ unsafe fn show_menu(hwnd: HWND, x: i32, y: i32, lang_en: bool, close_others: usi
             ("Downloads\tCtrl+J".into(), "downloads".into(), 5, true),
             ("Search open tabs".into(), "tabSearch".into(), 30, true),
             (reader_label(lang_en, reader_menu), "reader".into(), 200, reader_menu == "ok"),
-            ("Picture-in-picture video".into(), "pip".into(), 201, true),
+            (hampa::logic::pip_menu_label(pip_menu, lang_en).into(), "pip".into(), 201, pip_menu == "ok" || pip_menu == "active"),
             ("Site security info".into(), "siteInfo".into(), 202, true),
             ("Site permissions".into(), "sitePermissions".into(), 203, true),
             (reading_add_label(lang_en, reading_add), "addReadingList".into(), 204, reading_add == "ok"),
@@ -1475,7 +1483,7 @@ unsafe fn show_menu(hwnd: HWND, x: i32, y: i32, lang_en: bool, close_others: usi
             ("Unduhan\tCtrl+J".into(), "downloads".into(), 5, true),
             ("Cari tab terbuka".into(), "tabSearch".into(), 30, true),
             (reader_label(lang_en, reader_menu), "reader".into(), 200, reader_menu == "ok"),
-            ("Picture-in-picture video".into(), "pip".into(), 201, true),
+            (hampa::logic::pip_menu_label(pip_menu, lang_en).into(), "pip".into(), 201, pip_menu == "ok" || pip_menu == "active"),
             ("Info keamanan situs".into(), "siteInfo".into(), 202, true),
             ("Izin situs".into(), "sitePermissions".into(), 203, true),
             (reading_add_label(lang_en, reading_add), "addReadingList".into(), 204, reading_add == "ok"),
@@ -1690,7 +1698,7 @@ unsafe fn on_click(hwnd: HWND, x: i32, y: i32) {
                                     ));
                                 }
                             }
-                            show_menu(hwnd, r.left, r.bottom, snap.lang_en, count(false), count(true), group_items, &snap.reading_add, &snap.pdf_save, &snap.screenshot_save, &snap.open_private, &snap.closed_group, &snap.copy_title_address, &snap.reader_menu)
+                            show_menu(hwnd, r.left, r.bottom, snap.lang_en, count(false), count(true), group_items, &snap.reading_add, &snap.pdf_save, &snap.screenshot_save, &snap.open_private, &snap.closed_group, &snap.copy_title_address, &snap.reader_menu, &snap.pip_menu)
                         }
                     }
                     _ => {}

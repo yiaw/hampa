@@ -5397,13 +5397,19 @@ pub enum PipStatus {
     /// Tidak ada video sama sekali di halaman yang bisa
     /// dijangkau script.
     TidakAdaVideo,
-    /// Situs menolak: semua video kandidat memakai
-    /// disablePictureInPicture, atau permintaan PiP
-    /// ditolak halaman/browser (NotAllowedError).
+    /// Situs melarang: semua video yang bisa dijangkau
+    /// memakai disablePictureInPicture. Atributnya tidak
+    /// pernah dihapus atau dipaksa.
     Ditolak,
+    /// Video hanya mungkin ada di iframe lintas origin
+    /// yang tidak bisa diakses dari halaman utama.
+    BingkaiLain,
+    /// Permintaan PiP ditolak halaman/browser karena
+    /// sebab lain (termasuk Permissions-Policy, yang tidak
+    /// bisa dibedakan host dari penolakan lain).
+    GagalMulai,
     /// PiP tidak tersedia di halaman ini: API tidak ada,
-    /// video hanya di iframe lintas origin, atau video ada
-    /// tapi tidak terlihat/belum siap.
+    /// atau video ada tapi tidak terlihat/belum siap.
     TidakTersedia,
 }
 
@@ -5433,6 +5439,8 @@ pub fn parse_pip_payload(body: &str) -> Option<(u64, u64, PipStatus)> {
         "pip_keluar" => PipStatus::Keluar,
         "tidak_ada_video" => PipStatus::TidakAdaVideo,
         "ditolak" => PipStatus::Ditolak,
+        "bingkai_lain" => PipStatus::BingkaiLain,
+        "gagal_mulai" => PipStatus::GagalMulai,
         "tidak_tersedia" => PipStatus::TidakTersedia,
         _ => return None,
     };
@@ -5465,8 +5473,24 @@ pub fn pip_label(status: PipStatus, lang_en: bool) -> Option<&'static str> {
     match (status, lang_en) {
         (PipStatus::TidakAdaVideo, true) => Some("No video on this page"),
         (PipStatus::TidakAdaVideo, false) => Some("Tidak ada video di halaman ini"),
-        (PipStatus::Ditolak, true) => Some("The site refused picture-in-picture"),
-        (PipStatus::Ditolak, false) => Some("Situs menolak picture-in-picture"),
+        (PipStatus::Ditolak, true) => {
+            Some("Picture-in-picture is not allowed by this site")
+        }
+        (PipStatus::Ditolak, false) => {
+            Some("Picture-in-picture tidak diizinkan situs")
+        }
+        (PipStatus::BingkaiLain, true) => Some(
+            "A video inside another site's frame cannot be opened as picture-in-picture from here.",
+        ),
+        (PipStatus::BingkaiLain, false) => Some(
+            "Video di dalam bingkai situs lain tidak bisa dibuka sebagai picture-in-picture dari sini.",
+        ),
+        (PipStatus::GagalMulai, true) => {
+            Some("Picture-in-picture could not be started for this video.")
+        }
+        (PipStatus::GagalMulai, false) => {
+            Some("Picture-in-picture tidak bisa dimulai untuk video ini.")
+        }
         (PipStatus::TidakTersedia, true) => {
             Some("Picture-in-picture is not available on this page")
         }
@@ -5477,17 +5501,96 @@ pub fn pip_label(status: PipStatus, lang_en: bool) -> Option<&'static str> {
     }
 }
 
+/// Keadaan item menu PiP tab aktif dari data host saja,
+/// tanpa evaluate script ke halaman hanya buat membuka
+/// menu: "active" bila tab ini pemilik PiP menurut
+/// laporan halaman terakhir, "home" beranda native,
+/// "sleeping" tab tidur (tidak dibangunkan), "ok" halaman
+/// web yang webview-nya hidup, selain itu "invalid".
+/// Ada/tidaknya video di halaman tidak diketahui host
+/// sebelum klik, jadi label "ok" tidak menjanjikan video;
+/// hasil klik dilaporkan toast apa adanya.
+pub fn pip_menu_state(
+    url: &str,
+    has_view: bool,
+    pip_active_this_tab: bool,
+) -> &'static str {
+    if pip_active_this_tab {
+        return "active";
+    }
+    if url == HOME_URL {
+        return "home";
+    }
+    if !has_view {
+        return "sleeping";
+    }
+    let scheme = url.split(':').next().unwrap_or("");
+    if matches!(scheme, "http" | "https" | "file") {
+        "ok"
+    } else {
+        "invalid"
+    }
+}
+
+/// Label item menu PiP sesudah Mode baca: kata kerja +
+/// objek jelas, berubah masuk/keluar mengikuti status
+/// PiP tab aktif, dan beralasan jujur (nonaktif) di
+/// beranda/tab tidur/halaman lain. Tanpa shortcut.
+pub fn pip_menu_label(state: &str, lang_en: bool) -> &'static str {
+    match (state, lang_en) {
+        ("active", true) => "Bring video back to the tab (PiP)",
+        ("active", false) => "Kembalikan video ke tab (PiP)",
+        ("home", true) => {
+            "Show floating video (PiP) (not available on the home page)"
+        }
+        ("home", false) => {
+            "Tampilkan video melayang (PiP) (tidak tersedia di beranda)"
+        }
+        ("sleeping", true) => {
+            "Show floating video (PiP) (sleeping tab \u{2014} open the tab first)"
+        }
+        ("sleeping", false) => {
+            "Tampilkan video melayang (PiP) (tab tidur \u{2014} aktifkan tab dulu)"
+        }
+        ("ok", true) => "Show floating video (PiP)",
+        ("ok", false) => "Tampilkan video melayang (PiP)",
+        (_, true) => {
+            "Show floating video (PiP) (not available on this page)"
+        }
+        (_, false) => {
+            "Tampilkan video melayang (PiP) (tidak tersedia di halaman ini)"
+        }
+    }
+}
+
+/// Toast saat PiP tab lain digantikan PiP tab ini: hanya
+/// satu PiP aktif, video lama kembali ke tabnya dengan
+/// status main/jeda dipertahankan halaman.
+pub fn pip_replaced_label(lang_en: bool) -> &'static str {
+    if lang_en {
+        "The previous floating video went back to its tab"
+    } else {
+        "Video melayang sebelumnya kembali ke tabnya"
+    }
+}
+
 /// Script picture-in-picture, di-evaluate ke tab aktif hanya
 /// saat menu diklik. Sudah PiP di tab ini (dokumen utama
 /// atau iframe se-origin) berarti toggle keluar, tidak
-/// pernah PiP kedua. Kandidat: video terlihat yang sedang
-/// diputar dan terbesar; kalau semua jeda, yang terbesar
-/// terlihat dan siap (readyState cukup, frame terakhir
-/// tampil). Video disablePictureInPicture dilewati mutlak:
+/// pernah PiP kedua. Kandidat dipilih berurutan: sedang
+/// main dulu, lalu terlihat, lalu terbesar; sesudah itu
+/// video main di luar layar, lalu video jeda/selesai
+/// terbesar yang terlihat dan siap (readyState cukup,
+/// frame terakhir tampil, jadi PiP dari video selesai
+/// tetap bisa diputar ulang di jendela yang sama).
+/// Video disablePictureInPicture dilewati mutlak:
 /// atributnya tidak dihapus dan tidak dipaksa. Iframe
 /// se-origin dicari terbatas (kedalaman dan jumlah dibatasi);
 /// lintas origin tidak ditembus, video yang hanya ada di
-/// sana dilaporkan tidak tersedia. Tidak ada unduhan/fetch,
+/// sana dilaporkan sebagai bingkai situs lain. Semua
+/// video terjangkau yang dilarang situs dilaporkan
+/// tidak diizinkan situs; permintaan yang ditolak sebab
+/// lain dilaporkan tidak bisa dimulai. Tidak ada unduhan/fetch,
 /// src tidak disalin, halaman tidak diubah selain masuk/
 /// keluar PiP itu sendiri dan satu listener
 /// leavepictureinpicture sekali pakai supaya host tahu
@@ -5508,12 +5611,13 @@ for(var d=0;d<docs.length;d++){var pipEl=null;try{pipEl=docs[d].pictureInPicture
 if(pipEl){var out;try{out=docs[d].exitPictureInPicture();}catch(e){send('tidak_tersedia');return;}
 if(out&&out.then){out.then(function(){send('pip_keluar');},function(){send('tidak_tersedia');});}else{send('pip_keluar');}
 return;}}
-var bestPlaying=null,bestPlayingArea=-1,bestPaused=null,bestPausedArea=-1;
-var anyVideo=false,anyDisabled=false;
+var bestPlaying=null,bestPlayingArea=-1,bestOffscreen=null,bestOffscreenArea=-1,bestPaused=null,bestPausedArea=-1;
+var anyVideo=false,anyLayak=false;
 for(var d2=0;d2<docs.length;d2++){var doc2=docs[d2];var view=doc2.defaultView;
 var videos;try{videos=doc2.querySelectorAll('video');}catch(e){continue;}
 for(var j=0;j<videos.length;j++){var v=videos[j];anyVideo=true;
-if(v.disablePictureInPicture){anyDisabled=true;continue;}
+if(v.disablePictureInPicture){continue;}
+anyLayak=true;
 if(v.readyState<2)continue;
 var rect;try{rect=v.getBoundingClientRect();}catch(e){continue;}
 if(!rect||rect.width<=0||rect.height<=0)continue;
@@ -5521,22 +5625,53 @@ try{var cs=view.getComputedStyle(v);if(cs.display==='none'||cs.visibility==='hid
 var vw=view?view.innerWidth:0,vh=view?view.innerHeight:0;
 var visW=Math.min(rect.right,vw)-Math.max(rect.left,0);
 var visH=Math.min(rect.bottom,vh)-Math.max(rect.top,0);
-if(visW<=0||visH<=0)continue;
-var area=visW*visH;
-if(!v.paused&&!v.ended){if(area>bestPlayingArea){bestPlayingArea=area;bestPlaying=v;}}
-else if(area>bestPausedArea){bestPausedArea=area;bestPaused=v;}}}
-var target=bestPlaying||bestPaused;
+var area=visW>0&&visH>0?visW*visH:0;
+if(!v.paused&&!v.ended){
+if(area>0){if(area>bestPlayingArea){bestPlayingArea=area;bestPlaying=v;}}
+else{var full=rect.width*rect.height;if(full>bestOffscreenArea){bestOffscreenArea=full;bestOffscreen=v;}}}
+else if(area>0&&area>bestPausedArea){bestPausedArea=area;bestPaused=v;}}}
+var target=bestPlaying||bestOffscreen||bestPaused;
 if(!target){
-if(anyDisabled&&!crossOrigin){send('ditolak');}
-else if(crossOrigin||anyVideo){send('tidak_tersedia');}
+if(anyVideo&&!anyLayak&&!crossOrigin){send('ditolak');}
+else if(!anyVideo&&crossOrigin){send('bingkai_lain');}
+else if(anyVideo){send('tidak_tersedia');}
 else{send('tidak_ada_video');}
 return;}
 try{target.addEventListener('leavepictureinpicture',function(){send('pip_keluar');},{once:true});}catch(e){}
-var req;try{req=target.requestPictureInPicture();}catch(e){send('ditolak');return;}
+var req;try{req=target.requestPictureInPicture();}catch(e){send('gagal_mulai');return;}
 if(req&&req.then){req.then(function(){send('pip_masuk');},function(err){
-send(err&&err.name==='NotAllowedError'?'ditolak':'tidak_tersedia');});}
+send('gagal_mulai');});}
 else{send('pip_masuk');}
 }catch(e){send('tidak_tersedia');}
+})();"#;
+    TEMPLATE
+        .replace("__ID__", &id.to_string())
+        .replace("__TOKEN__", &token.to_string())
+}
+
+/// Script keluar PiP buat tab pemilik lama saat tab lain
+/// meminta PiP: hanya satu PiP aktif, niat terakhir user
+/// yang menang. Di-evaluate ke webview tab lama yang
+/// sudah hidup (tidak membangunkan tab tidur; pemilik
+/// PiP memang tidak pernah ditidurkan), video kembali ke
+/// tabnya dengan status main/jeda dipertahankan halaman.
+/// Laporan pip_keluar memakai id + token masuk lama
+/// supaya host mencocokkannya; kalau PiP baru sudah
+/// tercatat duluan, laporan lama ini dibuang host.
+pub fn pip_exit_script(id: u64, token: u64) -> String {
+    const TEMPLATE: &str = r#"(function(){var ID=__ID__,TOKEN=__TOKEN__;
+function send(s){try{window.ipc.postMessage(JSON.stringify({src:'tab',id:ID,cmd:'pip',token:TOKEN,status:s}));}catch(e){}}
+try{
+var docs=[document];var queue=[[document,0]];
+while(queue.length&&docs.length<21){var item=queue.shift();var doc=item[0];var depth=item[1];if(depth>=3)continue;
+var frames;try{frames=doc.querySelectorAll('iframe');}catch(e){continue;}
+for(var i=0;i<frames.length&&docs.length<21;i++){var sub=null;try{sub=frames[i].contentDocument;}catch(e){sub=null;}
+if(sub&&sub!==doc){docs.push(sub);queue.push([sub,depth+1]);}}}
+for(var d=0;d<docs.length;d++){var pipEl=null;try{pipEl=docs[d].pictureInPictureElement;}catch(e){}
+if(pipEl){var out;try{out=docs[d].exitPictureInPicture();}catch(e){return;}
+if(out&&out.then){out.then(function(){send('pip_keluar');},function(){});}else{send('pip_keluar');}
+return;}}
+}catch(e){}
 })();"#;
     TEMPLATE
         .replace("__ID__", &id.to_string())
@@ -10188,6 +10323,8 @@ mod tests {
             ("pip_keluar", PipStatus::Keluar),
             ("tidak_ada_video", PipStatus::TidakAdaVideo),
             ("ditolak", PipStatus::Ditolak),
+            ("bingkai_lain", PipStatus::BingkaiLain),
+            ("gagal_mulai", PipStatus::GagalMulai),
             ("tidak_tersedia", PipStatus::TidakTersedia),
         ] {
             let body = format!(
@@ -10282,11 +10419,28 @@ mod tests {
         );
         assert_eq!(
             pip_label(PipStatus::Ditolak, false),
-            Some("Situs menolak picture-in-picture")
+            Some("Picture-in-picture tidak diizinkan situs")
         );
         assert_eq!(
             pip_label(PipStatus::Ditolak, true),
-            Some("The site refused picture-in-picture")
+            Some("Picture-in-picture is not allowed by this site")
+        );
+        assert_eq!(
+            pip_label(PipStatus::BingkaiLain, false),
+            Some(
+                "Video di dalam bingkai situs lain tidak bisa dibuka sebagai picture-in-picture dari sini."
+            )
+        );
+        assert!(pip_label(PipStatus::BingkaiLain, true)
+            .unwrap()
+            .contains("another site's frame"));
+        assert_eq!(
+            pip_label(PipStatus::GagalMulai, false),
+            Some("Picture-in-picture tidak bisa dimulai untuk video ini.")
+        );
+        assert_eq!(
+            pip_label(PipStatus::GagalMulai, true),
+            Some("Picture-in-picture could not be started for this video.")
         );
         assert_eq!(
             pip_label(PipStatus::TidakTersedia, false),
@@ -10319,11 +10473,22 @@ mod tests {
         // iframe se-origin terbatas, lintas origin tidak
         // ditembus; hasil hanya enum status pendek
         assert!(script.contains("contentDocument"));
+        // prioritas kandidat main terlihat, main di luar
+        // layar, lalu jeda terlihat; jeda tak terlihat
+        // tidak pernah dipilih
+        assert!(script.contains(
+            "var target=bestPlaying||bestOffscreen||bestPaused;"
+        ));
+        assert!(script.contains("area>0&&area>bestPausedArea"));
+        assert!(script.contains("anyVideo&&!anyLayak&&!crossOrigin"));
+        assert!(script.contains("!anyVideo&&crossOrigin"));
         for status in [
             "pip_masuk",
             "pip_keluar",
             "tidak_ada_video",
             "ditolak",
+            "bingkai_lain",
+            "gagal_mulai",
             "tidak_tersedia",
         ] {
             assert!(script.contains(status), "{status}");
@@ -10343,6 +10508,83 @@ mod tests {
             "document.title",
             "location",
             ".src",
+        ] {
+            assert!(!script.contains(terlarang), "{terlarang}");
+        }
+    }
+
+    #[test]
+    fn pip_menu_state_dan_label_masuk_keluar() {
+        // pemilik PiP: label keluar, tetap aktif walau
+        // video jeda/selesai (host tidak menutup PiP)
+        assert_eq!(
+            pip_menu_state("https://contoh.id/video", true, true),
+            "active"
+        );
+        assert_eq!(
+            pip_menu_label("active", false),
+            "Kembalikan video ke tab (PiP)"
+        );
+        assert_eq!(
+            pip_menu_label("active", true),
+            "Bring video back to the tab (PiP)"
+        );
+        // halaman web hidup: label masuk, tanpa janji ada
+        // video (host belum tahu sebelum klik)
+        assert_eq!(
+            pip_menu_state("https://contoh.id/video", true, false),
+            "ok"
+        );
+        assert_eq!(
+            pip_menu_state("file:///C:/video.html", true, false),
+            "ok"
+        );
+        assert_eq!(
+            pip_menu_label("ok", false),
+            "Tampilkan video melayang (PiP)"
+        );
+        assert_eq!(
+            pip_menu_label("ok", true),
+            "Show floating video (PiP)"
+        );
+        // beranda native dan tab tidur ditolak berlabel,
+        // tidak dibangunkan/dibuatkan webview
+        assert_eq!(pip_menu_state(HOME_URL, false, false), "home");
+        assert!(pip_menu_label("home", false).contains("beranda"));
+        assert_eq!(
+            pip_menu_state("https://contoh.id/video", false, false),
+            "sleeping"
+        );
+        assert!(pip_menu_label("sleeping", false).contains("tab tidur"));
+        assert!(pip_menu_label("sleeping", true).contains("sleeping tab"));
+        assert_eq!(
+            pip_menu_state("about:blank", true, false),
+            "invalid"
+        );
+        assert!(pip_menu_label("invalid", false)
+            .contains("tidak tersedia di halaman ini"));
+        // toast penggantian satu PiP aktif, dua bahasa
+        assert!(pip_replaced_label(false).contains("kembali ke tabnya"));
+        assert!(pip_replaced_label(true).contains("went back to its tab"));
+    }
+
+    #[test]
+    fn pip_exit_script_satu_pip_aktif() {
+        let script = pip_exit_script(9, 77);
+        assert!(script.contains("var ID=9,TOKEN=77;"));
+        assert!(script.contains("pictureInPictureElement"));
+        assert!(script.contains("exitPictureInPicture"));
+        assert!(script.contains("pip_keluar"));
+        // hanya mengeluarkan PiP lama: tidak meminta PiP
+        // baru, tidak mengunduh, tidak menyalin src/judul
+        for terlarang in [
+            "requestPictureInPicture",
+            "fetch",
+            "XMLHttpRequest",
+            "document.title",
+            "location",
+            ".src",
+            "innerHTML",
         ] {
             assert!(!script.contains(terlarang), "{terlarang}");
         }

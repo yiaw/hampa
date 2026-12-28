@@ -4039,11 +4039,28 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             }
         }
 
+        /// Keadaan item menu PiP tab aktif buat label
+        /// masuk/keluar dan nonaktif beralasan di menu tiga
+        /// titik (sesudah Mode baca): dari data host saja,
+        /// tanpa evaluate script hanya buat membuka menu.
+        fn pip_menu_state_active(&self) -> &'static str {
+            match self.tabs.get(self.active) {
+                Some(tab) => pip_menu_state(
+                    &tab.url,
+                    tab.view.is_some(),
+                    self.pip_tab == Some(tab.id),
+                ),
+                None => "invalid",
+            }
+        }
+
         /// Picture-in-picture video dari menu (tanpa shortcut
         /// tab baru): script tetap di-evaluate ke webview tab
         /// aktif yang sudah ada, nol renderer/proses baru,
         /// tanpa unduh ulang, tanpa menyalin src. Sudah PiP
-        /// di tab ini berarti toggle keluar (diurus script).
+        /// di tab ini berarti toggle keluar (diurus script);
+        /// PiP di tab lain dikeluarkan dulu dari tab lamanya
+        /// (satu PiP aktif, niat terakhir yang menang).
         /// Beranda native/tab tanpa webview jujur tidak
         /// tersedia lewat toast dan tidak pernah membuat
         /// WebView2. Hasil balik lewat IPC hanya enum status
@@ -4077,6 +4094,25 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 return;
             }
             let (id, url) = (tab.id, tab.url.clone());
+            // Satu PiP aktif: pemilik lama di tab lain
+            // dikeluarkan dari webview-nya yang sudah hidup
+            // sebelum permintaan baru jalan. Pemilik PiP
+            // tidak pernah ditidurkan, jadi view-nya ada;
+            // kalau sudah tidak ada, statusnya dibersihkan
+            // jalur tutup/navigasi yang sudah ada.
+            if let Some(old_id) = self.pip_tab {
+                if old_id != id {
+                    let exit = pip_exit_script(old_id, self.pip_token);
+                    if let Some(view) = self
+                        .tabs
+                        .iter()
+                        .find(|t| t.id == old_id)
+                        .and_then(|t| t.view.as_ref())
+                    {
+                        let _ = view.evaluate_script(&exit);
+                    }
+                }
+            }
             self.pip_seq += 1;
             let token = self.pip_seq;
             self.pip_pending = Some((token, id, url));
@@ -8642,6 +8678,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 open_private: self.open_private_state_active().to_string(),
                 copy_title_address: self.copy_title_address_state_active().to_string(),
                 reader_menu: self.reader_menu_state_active().to_string(),
+                pip_menu: self.pip_menu_state_active().to_string(),
                 closed_group: self
                     .closed_groups
                     .last()
@@ -9829,9 +9866,22 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                                 app.pip_pending = None;
                                 match status {
                                     PipStatus::Masuk => {
+                                        let diganti = matches!(
+                                            app.pip_tab,
+                                            Some(old) if old != id
+                                        );
                                         app.pip_tab = Some(id);
                                         app.pip_token = token;
                                         app.pip_url = url;
+                                        if diganti {
+                                            native::show_toast(
+                                                app.hwnd,
+                                                pip_replaced_label(
+                                                    app.store.settings.lang
+                                                        == "en",
+                                                ),
+                                            );
+                                        }
                                     }
                                     PipStatus::Keluar => {
                                         if app.pip_tab == Some(id) {
