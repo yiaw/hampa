@@ -3463,20 +3463,31 @@ pub fn download_terminal(state: &str) -> bool {
     matches!(state, "selesai" | "gagal")
 }
 
-/// Baris panel Unduhan: tiap entri satu baris utama,
-/// entri terminal dapat satu baris "Hapus dari daftar"
-/// tepat di bawahnya. `pos` posisi tampil (terbaru dulu).
+/// Baris panel Unduhan: baris "Bersihkan yang selesai
+/// dan gagal" di paling atas hanya bila ada entri
+/// terminal, lalu tiap entri satu baris utama dan
+/// entri terminal satu baris "Hapus dari daftar" tepat
+/// di bawahnya. `pos` posisi tampil (terbaru dulu).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DownloadPanelRow {
+    Clear,
     Main(usize),
     Delete(usize),
 }
 
 /// Petakan baris panel ke entri tampil dari state-nya
-/// urutan tampil (terbaru dulu). Baris di luar daftar
-/// None: pemanggil tidak melakukan apa-apa.
+/// urutan tampil (terbaru dulu). Tanpa entri terminal
+/// tidak ada baris bersihkan, jadi konfirmasi kosong
+/// tidak pernah bisa dipersenjatai. Baris di luar
+/// daftar None: pemanggil tidak melakukan apa-apa.
 pub fn download_panel_row(row: usize, states: &[&str]) -> Option<DownloadPanelRow> {
     let mut at = 0usize;
+    if states.iter().any(|st| download_terminal(st)) {
+        if row == 0 {
+            return Some(DownloadPanelRow::Clear);
+        }
+        at = 1;
+    }
     for (pos, state) in states.iter().enumerate() {
         if row == at {
             return Some(DownloadPanelRow::Main(pos));
@@ -3517,6 +3528,54 @@ pub fn download_delete_target(
         }
     }
     found
+}
+
+/// Snapshot bersihkan semua: kunci persis (nama, path,
+/// state, url) tiap entri terminal yang ada saat
+/// konfirmasi dipersenjatai, duplikat persis dihitung
+/// per salinan. Berjalan/jeda tidak pernah masuk
+/// snapshot, jadi operation-nya tidak disentuh dan
+/// berkas di disk (termasuk parsial gagal) tidak
+/// pernah dihapus oleh bersihkan daftar.
+pub fn download_clear_snapshot<'a>(
+    entries: &[(&'a str, &'a str, &'a str, &'a str)],
+) -> Vec<(&'a str, &'a str, &'a str, &'a str)> {
+    entries
+        .iter()
+        .filter(|e| download_terminal(e.2))
+        .copied()
+        .collect()
+}
+
+/// Indeks entri yang benar-benar dibersihkan saat klik
+/// kedua: hanya entri snapshot, dicocokkan per kunci
+/// persis dan per salinan (bukan indeks tampil), dan
+/// state-nya dicek ulang terminal saat eksekusi.
+/// Entri yang baru selesai/gagal sesudah snapshot
+/// tidak ada di snapshot jadi tetap tampil, termasuk
+/// salinan duplikat persis yang baru muncul; entri
+/// snapshot yang sudah hilang/berubah state dilewati.
+/// Hasil urut naik; pemanggil menghapus dari belakang.
+pub fn download_clear_targets(
+    entries: &[(&str, &str, &str, &str)],
+    snapshot: &[(&str, &str, &str, &str)],
+) -> Vec<usize> {
+    let mut claimed = vec![false; entries.len()];
+    let mut targets = Vec::new();
+    for key in snapshot {
+        if !download_terminal(key.2) {
+            continue;
+        }
+        for (i, e) in entries.iter().enumerate() {
+            if !claimed[i] && e == key && download_terminal(e.2) {
+                claimed[i] = true;
+                targets.push(i);
+                break;
+            }
+        }
+    }
+    targets.sort_unstable();
+    targets
 }
 
 /// Berkas unduhan benar-benar anak langsung folder unduhan?
@@ -6826,15 +6885,22 @@ mod tests {
         assert!(!download_terminal("jalan"));
         assert!(!download_terminal("jeda"));
         assert!(!download_terminal(""));
-        // baris: jalan(0) selesai(1)+hapus(2) gagal(3)+hapus(4)
+        // baris: bersihkan(0) jalan(1) selesai(2)+hapus(3)
+        // gagal(4)+hapus(5)
         let states = ["jalan", "selesai", "gagal"];
-        assert_eq!(download_panel_row(0, &states), Some(DownloadPanelRow::Main(0)));
-        assert_eq!(download_panel_row(1, &states), Some(DownloadPanelRow::Main(1)));
-        assert_eq!(download_panel_row(2, &states), Some(DownloadPanelRow::Delete(1)));
-        assert_eq!(download_panel_row(3, &states), Some(DownloadPanelRow::Main(2)));
-        assert_eq!(download_panel_row(4, &states), Some(DownloadPanelRow::Delete(2)));
-        assert_eq!(download_panel_row(5, &states), None);
+        assert_eq!(download_panel_row(0, &states), Some(DownloadPanelRow::Clear));
+        assert_eq!(download_panel_row(1, &states), Some(DownloadPanelRow::Main(0)));
+        assert_eq!(download_panel_row(2, &states), Some(DownloadPanelRow::Main(1)));
+        assert_eq!(download_panel_row(3, &states), Some(DownloadPanelRow::Delete(1)));
+        assert_eq!(download_panel_row(4, &states), Some(DownloadPanelRow::Main(2)));
+        assert_eq!(download_panel_row(5, &states), Some(DownloadPanelRow::Delete(2)));
+        assert_eq!(download_panel_row(6, &states), None);
         assert_eq!(download_panel_row(0, &[]), None);
+        // semua berjalan/jeda: tidak ada baris bersihkan
+        let aktif = ["jalan", "jeda"];
+        assert_eq!(download_panel_row(0, &aktif), Some(DownloadPanelRow::Main(0)));
+        assert_eq!(download_panel_row(1, &aktif), Some(DownloadPanelRow::Main(1)));
+        assert_eq!(download_panel_row(2, &aktif), None);
         // identitas persis: duplikat nama/path beda url
         let entries = [
             ("a.zip", "C:/D/a.zip", "selesai", "https://x/1"),
@@ -6858,6 +6924,60 @@ mod tests {
             download_delete_target(&entries, 0, ("c.zip", "C:/D/c.zip", "selesai", "https://x/9")),
             None
         );
+    }
+
+    #[test]
+    fn unduhan_bersihkan_snapshot_terminal_saja() {
+        // campuran: selesai, jalan, gagal, jeda, duplikat
+        // nama/path sama beda url, duplikat persis
+        let entries = [
+            ("a.zip", "C:/D/a.zip", "selesai", "https://x/1"),
+            ("b.zip", "C:/D/b.zip", "jalan", "https://x/2"),
+            ("c.zip", "C:/D/c.zip", "gagal", "https://x/3"),
+            ("d.zip", "C:/D/d.zip", "jeda", "https://x/4"),
+            ("a.zip", "C:/D/a.zip", "selesai", "https://x/9"),
+            ("e.zip", "C:/D/e.zip", "gagal", "https://x/5"),
+            ("e.zip", "C:/D/e.zip", "gagal", "https://x/5"),
+        ];
+        let snapshot = download_clear_snapshot(&entries);
+        assert_eq!(snapshot.len(), 5);
+        // berjalan/jeda utuh, semua terminal snapshot kena,
+        // duplikat nama/path dan duplikat persis keduanya
+        assert_eq!(
+            download_clear_targets(&entries, &snapshot),
+            vec![0, 2, 4, 5, 6]
+        );
+        // entri baru selesai sesudah snapshot tidak ikut:
+        // b.zip jalan -> selesai dan entri baru f.zip tetap
+        let sesudah = [
+            ("a.zip", "C:/D/a.zip", "selesai", "https://x/1"),
+            ("b.zip", "C:/D/b.zip", "selesai", "https://x/2"),
+            ("c.zip", "C:/D/c.zip", "gagal", "https://x/3"),
+            ("d.zip", "C:/D/d.zip", "jeda", "https://x/4"),
+            ("a.zip", "C:/D/a.zip", "selesai", "https://x/9"),
+            ("e.zip", "C:/D/e.zip", "gagal", "https://x/5"),
+            ("e.zip", "C:/D/e.zip", "gagal", "https://x/5"),
+            ("f.zip", "C:/D/f.zip", "gagal", "https://x/6"),
+            // salinan duplikat persis yang baru muncul:
+            // hanya sejumlah snapshot yang dibersihkan
+            ("e.zip", "C:/D/e.zip", "gagal", "https://x/5"),
+        ];
+        assert_eq!(
+            download_clear_targets(&sesudah, &snapshot),
+            vec![0, 2, 4, 5, 6]
+        );
+        // entri snapshot hilang/berubah state dilewati,
+        // yang lain tetap dibersihkan
+        let berubah = [
+            ("c.zip", "C:/D/c.zip", "jeda", "https://x/3"),
+            ("a.zip", "C:/D/a.zip", "selesai", "https://x/9"),
+        ];
+        assert_eq!(download_clear_targets(&berubah, &snapshot), vec![1]);
+        // snapshot kosong / semua aktif: tidak ada target
+        assert!(download_clear_snapshot(&entries[1..2]).is_empty());
+        assert!(download_clear_targets(&entries, &[]).is_empty());
+        // kunci snapshot non-terminal tidak pernah kena
+        assert!(download_clear_targets(&entries, &[entries[1], entries[3]]).is_empty());
     }
 
     fn reader_payload(blocks: &[(&str, &str)]) -> String {

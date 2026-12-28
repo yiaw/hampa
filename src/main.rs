@@ -1415,6 +1415,20 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
         /// lewat batas waktu membatalkannya. Memori saja.
         download_delete_confirm:
             Option<(usize, String, String, String, String, Instant)>,
+        /// Konfirmasi bersihkan semua catatan unduhan
+        /// terminal yang sedang dipersenjatai: snapshot
+        /// kunci persis (nama, path, state, url) entri
+        /// selesai/gagal saat klik pertama + waktunya.
+        /// Klik kedua baris bersihkan dalam beberapa
+        /// detik menghapus tepat entri snapshot itu dari
+        /// daftar saja; entri yang baru selesai/gagal
+        /// sesudahnya tetap tampil, berjalan/jeda tidak
+        /// disentuh, berkas di disk tetap ada. Klik baris
+        /// lain, Esc, tutup/ganti panel, ganti profil,
+        /// dan lewat batas waktu membatalkannya. Memori
+        /// saja, tidak ditulis ke disk/riwayat/sesi.
+        download_clear_confirm:
+            Option<(Vec<(String, String, String, String)>, Instant)>,
         /// Pilihan urutan panel Bookmark sedang dibuka.
         /// Memori saja; pilihan urutannya sendiri
         /// tersimpan per profil di settings profil aktif
@@ -2740,8 +2754,10 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 && (self.panel == Panel::Downloads || panel == Panel::Downloads)
             {
                 // Masuk/keluar panel Unduhan membatalkan
-                // konfirmasi hapus entri yang dipersenjatai.
+                // konfirmasi hapus/bersihkan entri yang
+                // dipersenjatai.
                 self.download_delete_confirm = None;
+                self.download_clear_confirm = None;
             }
             if self.panel != panel
                 && (self.panel == Panel::History || panel == Panel::History)
@@ -4516,6 +4532,22 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             }
         }
 
+        /// Konfirmasi hapus satu entri dan bersihkan
+        /// semua catatan terminal lewat beberapa detik
+        /// batal sendiri sebelum panel digambar/diklik.
+        fn expire_download_confirms(&mut self) {
+            if let Some((_, _, _, _, _, armed_at)) = &self.download_delete_confirm {
+                if !bookmark_delete_confirm_active(armed_at.elapsed().as_secs()) {
+                    self.download_delete_confirm = None;
+                }
+            }
+            if let Some((_, armed_at)) = &self.download_clear_confirm {
+                if !bookmark_delete_confirm_active(armed_at.elapsed().as_secs()) {
+                    self.download_clear_confirm = None;
+                }
+            }
+        }
+
         /// Klik baris panel Unduhan: baris utama jalan
         /// dijeda, jeda yang bisa dilanjutkan dilanjutkan,
         /// selesai membuka foldernya dengan berkas terpilih
@@ -4528,14 +4560,20 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
         /// menghapus tepat entri itu, berkas di disk tetap
         /// ada dan operation tidak disentuh. Berjalan/jeda
         /// tidak punya baris hapus, jadi hapus entri tidak
-        /// pernah jadi pembatalan terselubung. Klik baris
-        /// lain membatalkan konfirmasi.
+        /// pernah jadi pembatalan terselubung. Baris
+        /// "Bersihkan yang selesai dan gagal" di atas
+        /// daftar (hanya tampil bila ada entri terminal)
+        /// pola dua klik yang sama: klik pertama
+        /// mempersenjatai konfirmasi menyebut jumlah
+        /// persis snapshot entri terminal saat itu, klik
+        /// kedua membersihkan tepat snapshot itu dari
+        /// daftar saja; entri yang baru selesai/gagal
+        /// sesudahnya tetap tampil, berjalan/jeda dan
+        /// berkas di disk tidak disentuh, folder tidak
+        /// dibuka. Klik baris lain membatalkan konfirmasi
+        /// yang sedang dipersenjatai.
         fn click_download(&mut self, row: usize) {
-            if let Some((_, _, _, _, _, armed_at)) = &self.download_delete_confirm {
-                if !bookmark_delete_confirm_active(armed_at.elapsed().as_secs()) {
-                    self.download_delete_confirm = None;
-                }
-            }
+            self.expire_download_confirms();
             let states: Vec<&str> = self
                 .downloads
                 .iter()
@@ -4544,15 +4582,103 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 .collect();
             let Some(kind) = download_panel_row(row, &states) else {
                 self.download_delete_confirm = None;
+                self.download_clear_confirm = None;
                 return;
             };
             let row = match kind {
+                DownloadPanelRow::Clear => {
+                    let en = self.store.settings.lang == "en";
+                    self.download_delete_confirm = None;
+                    // Keadaan dibaca segar dulu: snapshot
+                    // klik pertama dan cek ulang klik kedua
+                    // sama-sama dari state operation terkini,
+                    // entri privat terminal yang baru hilang
+                    // tidak pernah ikut terhitung.
+                    self.refresh_downloads();
+                    if let Some((snapshot, _)) = self.download_clear_confirm.take() {
+                        let entries: Vec<(&str, &str, &str, &str)> = self
+                            .downloads
+                            .iter()
+                            .map(|d| {
+                                (
+                                    d.name.as_str(),
+                                    d.path.as_str(),
+                                    d.state.as_str(),
+                                    d.url.as_str(),
+                                )
+                            })
+                            .collect();
+                        let keys: Vec<(&str, &str, &str, &str)> = snapshot
+                            .iter()
+                            .map(|(n, p, st, u)| {
+                                (n.as_str(), p.as_str(), st.as_str(), u.as_str())
+                            })
+                            .collect();
+                        let targets = download_clear_targets(&entries, &keys);
+                        let n = targets.len();
+                        for at in targets.into_iter().rev() {
+                            self.downloads.remove(at);
+                        }
+                        // Panel tetap terbuka; sisa berjalan/
+                        // jeda tampil urutan sama atau keadaan
+                        // kosong yang sudah ada.
+                        native::show_toast(
+                            self.hwnd,
+                            &if n == 0 {
+                                if en {
+                                    "Nothing was cleared. The list had already changed."
+                                        .to_string()
+                                } else {
+                                    "Tidak ada yang dibersihkan. Daftar sudah berubah."
+                                        .to_string()
+                                }
+                            } else if en {
+                                format!(
+                                    "{n} download records cleared from the list. Files are still there."
+                                )
+                            } else {
+                                format!(
+                                    "{n} catatan unduhan dibersihkan dari daftar. Berkas tetap ada."
+                                )
+                            },
+                        );
+                    } else {
+                        let entries: Vec<(&str, &str, &str, &str)> = self
+                            .downloads
+                            .iter()
+                            .map(|d| {
+                                (
+                                    d.name.as_str(),
+                                    d.path.as_str(),
+                                    d.state.as_str(),
+                                    d.url.as_str(),
+                                )
+                            })
+                            .collect();
+                        let snapshot: Vec<(String, String, String, String)> =
+                            download_clear_snapshot(&entries)
+                                .into_iter()
+                                .map(|(n, p, st, u)| {
+                                    (n.into(), p.into(), st.into(), u.into())
+                                })
+                                .collect();
+                        // Tanpa entri terminal tidak ada
+                        // konfirmasi kosong yang dipersenjatai.
+                        if !snapshot.is_empty() {
+                            self.download_clear_confirm =
+                                Some((snapshot, Instant::now()));
+                        }
+                    }
+                    return;
+                }
                 DownloadPanelRow::Main(pos) => {
                     self.download_delete_confirm = None;
+                    self.download_clear_confirm = None;
                     pos
                 }
                 DownloadPanelRow::Delete(pos) => {
                     let en = self.store.settings.lang == "en";
+                    self.download_clear_confirm = None;
                     let Some(idx) = self.downloads.len().checked_sub(1 + pos) else {
                         self.download_delete_confirm = None;
                         return;
@@ -5071,6 +5197,49 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                             String::new(),
                         )]
                     } else {
+                    let mut panel = Vec::new();
+                    // Baris bersihkan hanya bila ada entri
+                    // terminal; yang dipersenjatai menyebut
+                    // jumlah persis snapshot-nya dan jujur
+                    // berkas tetap ada, berjalan/jeda tetap
+                    // di daftar.
+                    let terminal = self
+                        .downloads
+                        .iter()
+                        .filter(|d| download_terminal(&d.state))
+                        .count();
+                    if terminal > 0 {
+                        panel.push(match &self.download_clear_confirm {
+                            Some((snapshot, _)) => {
+                                let n = snapshot.len();
+                                (
+                                    if en {
+                                        format!("Clear {n} finished and failed entries?")
+                                    } else {
+                                        format!("Bersihkan {n} catatan selesai dan gagal?")
+                                    },
+                                    if en {
+                                        format!("Only these {n} finished and failed download records are removed from the list. Downloaded files stay. Running or paused downloads stay in the list.")
+                                    } else {
+                                        format!("Hanya {n} catatan unduhan selesai dan gagal ini yang dihapus dari daftar. Berkas yang sudah terunduh tetap ada. Unduhan yang berjalan atau dijeda tetap di daftar.")
+                                    },
+                                )
+                            }
+                            None => (
+                                if en {
+                                    "Clear finished and failed".into()
+                                } else {
+                                    "Bersihkan yang selesai dan gagal".into()
+                                },
+                                if en {
+                                    format!("{terminal} entries \u{b7} files stay")
+                                } else {
+                                    format!("{terminal} catatan \u{b7} berkas tetap ada")
+                                },
+                            ),
+                        });
+                    }
+                    panel.extend(
                     self.downloads
                         .iter()
                         .rev()
@@ -5166,7 +5335,9 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                             }
                             rows
                         })
-                        .collect()
+                        .collect::<Vec<_>>(),
+                    );
+                    panel
                     }
                     )
                 }
@@ -5861,6 +6032,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                     self.history_delete_confirm = None;
                     self.bookmark_delete_confirm = None;
                     self.download_delete_confirm = None;
+                    self.download_clear_confirm = None;
                     let i = PROFILES.iter().position(|p| *p == s.profile).unwrap_or(0);
                     s.profile = PROFILES[(i + 1) % PROFILES.len()].into();
                     let _ = std::fs::create_dir_all(app_dir());
@@ -5946,11 +6118,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             // Konfirmasi hapus bookmark lewat beberapa
             // detik batal sendiri sebelum panel digambar.
             self.expire_bookmark_delete_confirm();
-            if let Some((_, _, _, _, _, armed_at)) = &self.download_delete_confirm {
-                if !bookmark_delete_confirm_active(armed_at.elapsed().as_secs()) {
-                    self.download_delete_confirm = None;
-                }
-            }
+            self.expire_download_confirms();
             self.check_pdf_job();
             // Keadaan unduhan dibaca segar dari operation-nya
             // sebelum panel/pill digambar (tick 1 detik).
@@ -6327,6 +6495,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             history_delete_confirm: None,
             bookmark_delete_confirm: None,
             download_delete_confirm: None,
+            download_clear_confirm: None,
             bookmark_sort_open: false,
             favicon_cache: FaviconCache::default(),
             profile: profile_name(),
@@ -7208,6 +7377,19 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             && app.bookmark_delete_confirm.is_some()
         {
             app.bookmark_delete_confirm = None;
+            return;
+        }
+        // Esc saat konfirmasi hapus/bersihkan entri
+        // unduhan dipersenjatai hanya membatalkannya;
+        // panel Unduhan tetap terbuka.
+        app.expire_download_confirms();
+        if action == "stop"
+            && app.panel == Panel::Downloads
+            && (app.download_delete_confirm.is_some()
+                || app.download_clear_confirm.is_some())
+        {
+            app.download_delete_confirm = None;
+            app.download_clear_confirm = None;
             return;
         }
         // Editor bookmark memegang kolom alamat: shortcut
