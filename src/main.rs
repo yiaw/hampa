@@ -1944,6 +1944,81 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             self.save_session();
         }
 
+        /// Keadaan menu "Buka di tab privat" buat tab aktif:
+        /// hanya tab normal http/https yang webview-nya
+        /// hidup yang "ok" (Hel); selain itu item menu
+        /// nonaktif berlabel alasannya.
+        fn open_private_state_active(&self) -> &'static str {
+            match self.tabs.get(self.active) {
+                Some(tab) => open_private_state(tab.kind.as_str(), &tab.url, tab.view.is_some()),
+                None => "invalid",
+            }
+        }
+
+        /// Buka halaman tab aktif di tab privat baru dari
+        /// menu (tanpa shortcut): tab asal tetap terbuka,
+        /// yang ikut hanya URL terkonfirmasi (Urd) — judul
+        /// dari host, zoom 100%, tidak bisu, tanpa grup/pin
+        /// asal (Vali), dan sesi/riwayat/saran tidak
+        /// disentuh; tab privat hasil tidak masuk sesi
+        /// pulihan seperti tab privat lain. Hasil tepat di
+        /// kanan tab asal (sesudah blok pin/grup asal bila
+        /// perlu, lihat open_private_insert_index) dan
+        /// langsung aktif (Skadi). Satu-satunya proses baru
+        /// tab privat yang memang diminta user. Toast jujur
+        /// privat bukan anonimitas (Uzume).
+        fn open_private_active(&mut self, window: &tao::window::Window, w: f64, h: f64) {
+            let en = self.store.settings.lang == "en";
+            if self.open_private_state_active() != "ok" {
+                native::show_toast(self.hwnd, &open_private_status_label(en, "unavailable"));
+                return;
+            }
+            let Some(src) = self.tabs.get(self.active) else { return };
+            let url = src.url.clone();
+            let pinned: Vec<bool> = self.tabs.iter().map(|t| t.pinned).collect();
+            let groups: Vec<Option<String>> =
+                self.tabs.iter().map(|t| t.group.clone()).collect();
+            let at = open_private_insert_index(self.active, &pinned, &groups);
+            self.clear_suggestions();
+            let id = self.next_id;
+            self.next_id += 1;
+            let (view, ctx, data_dir) = self.make_view(window, id, Kind::Private, &url, w, h);
+            if let Some(view) = &view {
+                let _ = view.zoom(1.0);
+            }
+            let title = host_of(&url).unwrap_or_else(|| url.clone());
+            self.tabs.insert(at, Tab {
+                id,
+                kind: Kind::Private,
+                title,
+                url,
+                view,
+                ctx,
+                data_dir,
+                created: now_unix(),
+                last_active: Instant::now(),
+                zoom: 1.0,
+                skip_history_once: true,
+                pinned: false,
+                group: None,
+                muted: false,
+                busy: false,
+                scroll_y: 0.0,
+                restore_scroll: false,
+                favicon: None,
+                favicon_origin: None,
+                favicon_watermark: 0,
+            });
+            self.active = at;
+            self.close_panel();
+            self.layout(w, h);
+            if let Some(view) = &self.tabs[at].view {
+                let _ = view.focus();
+            }
+            self.save_session();
+            native::show_toast(self.hwnd, &open_private_status_label(en, "opened"));
+        }
+
         fn layout(&mut self, w: f64, h: f64) {
             let rect = self.content_rect(w, h);
             for (i, tab) in self.tabs.iter().enumerate() {
@@ -6830,6 +6905,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                     && self.panel == Panel::History,
                 pdf_save: self.pdf_save_state_active().to_string(),
                 screenshot_save: self.screenshot_save_state_active().to_string(),
+                open_private: self.open_private_state_active().to_string(),
                 suggestions: match active_tab {
                     Some(tab)
                         if tab.kind == Kind::Normal
@@ -8267,6 +8343,8 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             "new" => app.new_tab(window, Kind::Normal, HOME_URL, w, h, true),
             "newSekaliPakai" => app.new_tab(window, Kind::SekaliPakai, HOME_URL, w, h, true),
             "newPriv" => app.new_tab(window, Kind::Private, HOME_URL, w, h, true),
+            // Menu saja, sengaja tanpa shortcut keyboard.
+            "openPrivate" => app.open_private_active(window, w, h),
             "duplicate" => app.duplicate_tab(window, w, h),
             "pin" => app.toggle_pin_active(w, h),
             "newGroup" => app.new_group_active(w, h),

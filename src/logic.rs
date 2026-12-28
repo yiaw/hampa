@@ -4844,6 +4844,96 @@ pub fn screenshot_status_label(en: bool, outcome: &str, detail: &str) -> String 
     }
 }
 
+
+/// Buka halaman tab aktif di tab privat dari menu (tanpa
+/// shortcut): hanya tab normal http/https yang webview-nya
+/// hidup yang boleh (Hel). Beranda, tab privat, tab sekali
+/// pakai, tab tidur, dan URL tidak sah ditolak dengan
+/// keadaan jujur buat label menu nonaktif. Tab asal tetap
+/// terbuka; yang ikut ke tab privat hanya URL terkonfirmasi
+/// ini (Urd): riwayat, saran alamat, zoom per situs, bisu,
+/// grup, pin, dan sesi tab asal tidak ikut, dan kunjungan
+/// privatnya tidak tercatat seperti tab privat lain.
+/// Kredensial di URL (user:pass@host) ditolak supaya kata
+/// sandi tidak ikut terbawa ke tab lain.
+pub fn open_private_state(kind: &str, url: &str, has_view: bool) -> &'static str {
+    match kind {
+        "private" => "private",
+        "sekali-pakai" => "sekali",
+        "normal" if url == HOME_URL => "home",
+        "normal" if !has_view => "sleeping",
+        "normal" if open_private_url_ok(url) => "ok",
+        _ => "invalid",
+    }
+}
+
+/// URL yang boleh dibuka ulang di tab privat: http/https
+/// polos dengan host, tanpa kredensial, tanpa spasi/
+/// kontrol/backslash. view-source dan skema lain ditolak:
+/// yang dibuka halaman aslinya, bukan pembungkusnya.
+pub fn open_private_url_ok(url: &str) -> bool {
+    if url.chars().any(|c| c.is_whitespace() || c.is_control() || c == '\\') {
+        return false;
+    }
+    let Some((_, rest)) = url.split_once("://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    site_origin(url).is_some()
+}
+
+/// Posisi sisip tab privat hasil "Buka di tab privat":
+/// tepat di kanan tab asal dan langsung aktif (Skadi),
+/// tidak masuk grup/pin asal (Vali). Tab asal ter-pin:
+/// mendarat sesudah blok pin seperti duplikat, supaya
+/// blok pin tetap utuh di kiri. Tab asal bergrup:
+/// mendarat sesudah anggota terakhir grupnya, supaya
+/// grup tidak terbelah tab bukan anggota; tanpa grup
+/// dan tidak ter-pin persis active + 1.
+pub fn open_private_insert_index(
+    active: usize,
+    pinned: &[bool],
+    groups: &[Option<String>],
+) -> usize {
+    let count = pinned.len().min(groups.len());
+    if active >= count {
+        return count;
+    }
+    if pinned[active] {
+        return duplicate_insert_index(active, count, pinned);
+    }
+    if let Some(group) = &groups[active] {
+        let mut at = active + 1;
+        while at < count && groups[at].as_deref() == Some(group.as_str()) {
+            at += 1;
+        }
+        return at;
+    }
+    (active + 1).min(count)
+}
+
+/// Label toast jujur sesudah membuka tab privat (Uzume):
+/// privat bukan anonimitas, situs dan jaringan tetap
+/// bisa melihat kunjungan ini. "unavailable" buat
+/// penolakan balapan (tab berubah sebelum aksi jalan).
+pub fn open_private_status_label(en: bool, outcome: &str) -> String {
+    match (en, outcome) {
+        (true, "opened") => {
+            "Opened in a private tab. Private is not anonymity: sites and your network can still see this visit."
+                .into()
+        }
+        (false, "opened") => {
+            "Dibuka di tab privat. Privat bukan anonimitas: situs dan jaringanmu tetap bisa melihat kunjungan ini."
+                .into()
+        }
+        (true, _) => "This page cannot be opened in a private tab.".into(),
+        (false, _) => "Halaman ini tidak bisa dibuka di tab privat.".into(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8410,6 +8500,69 @@ mod tests {
         assert_eq!(
             screenshot_status_label(true, "busy", ""),
             "A screenshot is still being saved. Wait for it to finish."
+        );
+    }
+
+    #[test]
+    fn buka_privat_keadaan_menu() {
+        // Hanya tab normal http/https aktif yang boleh (Hel).
+        assert_eq!(open_private_state("normal", "https://contoh.id/a", true), "ok");
+        assert_eq!(open_private_state("normal", "http://localhost:8080/", true), "ok");
+        assert_eq!(open_private_state("normal", HOME_URL, false), "home");
+        assert_eq!(open_private_state("private", "https://contoh.id/", true), "private");
+        assert_eq!(open_private_state("sekali-pakai", "https://contoh.id/", true), "sekali");
+        // Tab tidur tidak dibangunkan diam-diam.
+        assert_eq!(open_private_state("normal", "https://contoh.id/", false), "sleeping");
+        for url in [
+            "about:blank",
+            "data:text/html,halo",
+            "file:///C:/x.txt",
+            "view-source:https://contoh.id/",
+            "https://user:rahasia@contoh.id/",
+            "https://contoh.id/a b",
+            "",
+        ] {
+            assert_eq!(open_private_state("normal", url, true), "invalid", "{url}");
+        }
+        assert_eq!(open_private_state("asing", "https://contoh.id/", true), "invalid");
+    }
+
+    #[test]
+    fn buka_privat_posisi_sisip() {
+        let none: Vec<Option<String>> = vec![None, None, None];
+        let unpinned = [false, false, false];
+        // Tepat di kanan tab asal (Skadi), termasuk ujung.
+        assert_eq!(open_private_insert_index(0, &unpinned, &none), 1);
+        assert_eq!(open_private_insert_index(2, &unpinned, &none), 3);
+        // Tab asal ter-pin: sesudah blok pin, tidak ikut pin (Vali).
+        let pinned = [true, true, false];
+        assert_eq!(open_private_insert_index(0, &pinned, &none), 2);
+        assert_eq!(open_private_insert_index(1, &pinned, &none), 2);
+        // Tab asal bergrup: sesudah anggota terakhir grupnya,
+        // grup tidak terbelah dan hasil tidak masuk grup (Vali).
+        let groups: Vec<Option<String>> = vec![
+            Some("kerja".into()),
+            Some("kerja".into()),
+            None,
+        ];
+        assert_eq!(open_private_insert_index(0, &unpinned, &groups), 2);
+        assert_eq!(open_private_insert_index(1, &unpinned, &groups), 2);
+        // Indeks di luar jangkauan mendarat di ujung, bukan panik.
+        assert_eq!(open_private_insert_index(9, &unpinned, &none), 3);
+    }
+
+    #[test]
+    fn buka_privat_label_toast_jujur() {
+        // Privat bukan anonimitas (Uzume), dua bahasa.
+        assert!(open_private_status_label(true, "opened").contains("not anonymity"));
+        assert!(open_private_status_label(false, "opened").contains("bukan anonimitas"));
+        assert_eq!(
+            open_private_status_label(true, "unavailable"),
+            "This page cannot be opened in a private tab."
+        );
+        assert_eq!(
+            open_private_status_label(false, "unavailable"),
+            "Halaman ini tidak bisa dibuka di tab privat."
         );
     }
 }

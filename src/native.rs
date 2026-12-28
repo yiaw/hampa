@@ -184,6 +184,12 @@ pub struct Snap {
     /// tidak membuat WebView2 baru dan tab tidur tidak
     /// dibangunkan diam-diam.
     pub screenshot_save: String,
+    /// Keadaan menu "Buka di tab privat" tab aktif: "ok",
+    /// "private", "sekali", "home", "sleeping", atau
+    /// "invalid" (logic::open_private_state). Selain ok
+    /// item menu nonaktif berlabel alasannya; hanya tab
+    /// normal http/https aktif yang boleh.
+    pub open_private: String,
 }
 
 impl Default for Snap {
@@ -209,6 +215,7 @@ impl Default for Snap {
             history_export_armed: false,
             pdf_save: "invalid".to_string(),
             screenshot_save: "invalid".to_string(),
+            open_private: "invalid".to_string(),
         }
     }
 }
@@ -1141,7 +1148,30 @@ fn screenshot_save_label(lang_en: bool, state: &str) -> String {
     }
 }
 
-unsafe fn show_menu(hwnd: HWND, x: i32, y: i32, lang_en: bool, close_others: usize, close_right: usize, group_items: Vec<(String, String)>, reading_add: &str, pdf_save: &str, screenshot_save: &str) {
+
+/// Label menu buka di tab privat: polos bila tab aktif
+/// boleh dibuka ulang di tab privat, beralasan jujur
+/// (dan nonaktif) bila beranda, tab privat/sekali pakai,
+/// tab tidur, atau halaman tidak sah. Tanpa shortcut
+/// keyboard, menu saja.
+fn open_private_label(lang_en: bool, state: &str) -> String {
+    match (lang_en, state) {
+        (true, "private") => "Open in private tab (already a private tab)".into(),
+        (false, "private") => "Buka di tab privat (sudah tab privat)".into(),
+        (true, "sekali") => "Open in private tab (single-use tab stays single-use)".into(),
+        (false, "sekali") => "Buka di tab privat (tab sekali pakai tetap sekali pakai)".into(),
+        (true, "home") => "Open in private tab (home page cannot be opened privately)".into(),
+        (false, "home") => "Buka di tab privat (beranda tidak bisa dibuka privat)".into(),
+        (true, "sleeping") => "Open in private tab (sleeping tab is not woken)".into(),
+        (false, "sleeping") => "Buka di tab privat (tab tidur tidak dibangunkan)".into(),
+        (true, "ok") => "Open in private tab".into(),
+        (false, "ok") => "Buka di tab privat".into(),
+        (true, _) => "Open in private tab (this page cannot be opened privately)".into(),
+        (false, _) => "Buka di tab privat (halaman ini tidak bisa dibuka privat)".into(),
+    }
+}
+
+unsafe fn show_menu(hwnd: HWND, x: i32, y: i32, lang_en: bool, close_others: usize, close_right: usize, group_items: Vec<(String, String)>, reading_add: &str, pdf_save: &str, screenshot_save: &str, open_private: &str) {
     let menu = CreatePopupMenu();
     // Label tutup massal menyebut jumlah persis yang akan
     // tertutup (Baldur); nol target itemnya tidak ditampilkan.
@@ -1159,6 +1189,7 @@ unsafe fn show_menu(hwnd: HWND, x: i32, y: i32, lang_en: bool, close_others: usi
         vec![
             ("New single-use tab\tCtrl+Shift+E".into(), "newSekaliPakai".into(), 1, true),
             ("New private tab\tCtrl+Shift+N".into(), "newPriv".into(), 2, true),
+            (open_private_label(lang_en, open_private), "openPrivate".into(), 208, open_private == "ok"),
             ("Reopen closed tab\tCtrl+Shift+T".into(), "reopen".into(), 14, true),
             ("Bookmarks\tCtrl+Shift+O".into(), "bookmarks".into(), 3, true),
             ("Bookmark all tabs\tCtrl+Shift+D".into(), "bookmarkAll".into(), 16, true),
@@ -1198,6 +1229,7 @@ unsafe fn show_menu(hwnd: HWND, x: i32, y: i32, lang_en: bool, close_others: usi
         vec![
             ("Tab Sekali Pakai baru\tCtrl+Shift+E".into(), "newSekaliPakai".into(), 1, true),
             ("Tab privat baru\tCtrl+Shift+N".into(), "newPriv".into(), 2, true),
+            (open_private_label(lang_en, open_private), "openPrivate".into(), 208, open_private == "ok"),
             ("Pulihkan tab tertutup\tCtrl+Shift+T".into(), "reopen".into(), 14, true),
             ("Bookmark\tCtrl+Shift+O".into(), "bookmarks".into(), 3, true),
             ("Bookmark semua tab\tCtrl+Shift+D".into(), "bookmarkAll".into(), 16, true),
@@ -1239,8 +1271,8 @@ unsafe fn show_menu(hwnd: HWND, x: i32, y: i32, lang_en: bool, close_others: usi
     // (1-29 item tetap lama, 30 cari tab terbuka, 200 mode
     // baca, 201 picture-in-picture, 202 info keamanan
     // situs, 203 izin situs, 204 tambah daftar bacaan,
-    // 205 daftar bacaan, 206 simpan PDF, dan 207 tangkapan
-    // layar PNG jauh di atas
+    // 205 daftar bacaan, 206 simpan PDF, 207 tangkapan
+    // layar PNG, dan 208 buka di tab privat jauh di atas
     // jangkauan grup
     // dinamis).
     for (i, (label, action)) in group_items.into_iter().enumerate() {
@@ -1419,7 +1451,7 @@ unsafe fn on_click(hwnd: HWND, x: i32, y: i32) {
                                     ));
                                 }
                             }
-                            show_menu(hwnd, r.left, r.bottom, snap.lang_en, count(false), count(true), group_items, &snap.reading_add, &snap.pdf_save, &snap.screenshot_save)
+                            show_menu(hwnd, r.left, r.bottom, snap.lang_en, count(false), count(true), group_items, &snap.reading_add, &snap.pdf_save, &snap.screenshot_save, &snap.open_private)
                         }
                     }
                     _ => {}
