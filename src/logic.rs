@@ -4582,18 +4582,26 @@ pub fn pdf_file_name(title: &str, url: &str) -> String {
 /// tanpa ekstensi ditambah. Folder dan nama tersembunyi
 /// berawalan titik tidak dirusak.
 pub fn pdf_force_extension(path: &str) -> String {
+    force_extension(path, "pdf")
+}
+
+/// Paksa satu ekstensi (tanpa titik) pada path pilihan
+/// dialog, pola pdf_force_extension buat semua format
+/// simpan dari menu.
+fn force_extension(path: &str, ext: &str) -> String {
     let name_start = path.rfind(['\\', '/']).map(|i| i + 1).unwrap_or(0);
     let name = &path[name_start..];
-    if name.len() > 4
+    let dotted = format!(".{ext}");
+    if name.len() > dotted.len()
         && name
-            .get(name.len() - 4..)
-            .map_or(false, |tail| tail.eq_ignore_ascii_case(".pdf"))
+            .get(name.len() - dotted.len()..)
+            .map_or(false, |tail| tail.eq_ignore_ascii_case(&dotted))
     {
         return path.to_string();
     }
     match name.rfind('.') {
-        Some(dot) if dot > 0 => format!("{}.pdf", &path[..name_start + dot]),
-        _ => format!("{path}.pdf"),
+        Some(dot) if dot > 0 => format!("{}.{ext}", &path[..name_start + dot]),
+        _ => format!("{path}.{ext}"),
     }
 }
 
@@ -4635,6 +4643,204 @@ pub fn pdf_status_label(en: bool, outcome: &str, detail: &str) -> String {
         (false, _) if detail.is_empty() => "Gagal menyimpan PDF.".into(),
         (true, _) => format!("Could not save the PDF. {detail}"),
         (false, _) => format!("Gagal menyimpan PDF. {detail}"),
+    }
+}
+
+/// Tangkapan layar halaman aktif sebagai PNG dari menu
+/// (tanpa shortcut): hanya bagian halaman yang terlihat
+/// di viewport tab aktif, ditangkap dari webview yang
+/// sudah hidup lewat CapturePreview host, nol renderer/
+/// proses/fetch baru. Bukan halaman penuh dan labelnya
+/// bilang begitu apa adanya. Satu tangkapan pada satu
+/// waktu. Berkas hasil adalah satu-satunya jejak: tidak
+/// masuk riwayat/unduhan/sesi/log/store, termasuk tab
+/// privat dan Sekali Pakai yang boleh menyimpan hanya
+/// atas perintah eksplisit user lewat dialog simpan
+/// (dengan peringatan berkasnya menetap di luar mode
+/// privat), dan nama usulannya tidak membawa host buat
+/// tab-tab itu.
+
+/// Batas waktu satu tangkapan layar; lewat ini job
+/// dianggap gagal, berkas sementara dibersihkan, dan
+/// hasil yang datang sesudahnya basi (token tidak
+/// cocok). CapturePreview viewport mestinya jauh lebih
+/// cepat dari cetak PDF, jadi batasnya lebih pendek.
+pub const SCREENSHOT_TIMEOUT_SECS: u64 = 30;
+
+/// Batas ukuran PNG hasil tangkapan yang diterima.
+/// Viewport terlihat PNG biasanya beberapa MiB; di atas
+/// ini hasilnya ditolak jujur, bukan ditulis setengah,
+/// supaya RAM dan disk tidak dibanjiri satu tangkapan.
+pub const SCREENSHOT_MAX_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Keadaan menu tangkapan layar buat tab aktif, pola
+/// pdf_save_state: "ok" hanya halaman http/https (atau
+/// view-source-nya) yang webview-nya hidup dan tidak
+/// ada tangkapan lain jalan. Beranda native "home"
+/// (tidak pernah membuat WebView2 baru), tab tanpa
+/// webview "sleeping" (tidak dibangunkan diam-diam),
+/// tangkapan lain jalan "busy", skema lain "invalid".
+/// Selain ok item menu nonaktif berlabel alasannya.
+pub fn screenshot_save_state(url: &str, has_view: bool, busy: bool) -> &'static str {
+    if url == HOME_URL {
+        "home"
+    } else if !has_view {
+        "sleeping"
+    } else if busy {
+        "busy"
+    } else if pdf_url_ok(url) {
+        "ok"
+    } else {
+        "invalid"
+    }
+}
+
+/// Host yang disanitasi buat nama berkas tangkapan
+/// layar: dari pdf_host (tanpa userinfo, port, path,
+/// query, fragment), hanya huruf/angka/titik/strip/
+/// garis bawah yang dipertahankan, karakter lain
+/// (termasuk titik dua IPv6) jadi strip, strip dan
+/// titik beruntun diratakan, tepi dibersihkan, dan
+/// panjang dibatasi. None bila tidak ada host yang
+/// bisa dipakai.
+pub fn screenshot_host(url: &str) -> Option<String> {
+    let host = pdf_host(url)?;
+    // Petakan dulu, lalu ratakan deretan pemisah jadi
+    // satu: titik menang bila ada di deretan itu, jadi
+    // "c!.contoh" tetap "c.contoh", bukan "c-contoh".
+    let mut cleaned = String::new();
+    let mut sep: Option<char> = None;
+    for c in host.chars() {
+        if c.is_alphanumeric() || c == '_' {
+            if let Some(s) = sep.take() {
+                if !cleaned.is_empty() {
+                    cleaned.push(s);
+                }
+            }
+            cleaned.push(c);
+        } else {
+            let mapped = if c == '.' { '.' } else { '-' };
+            sep = Some(match (sep, mapped) {
+                (Some('.'), _) | (_, '.') => '.',
+                _ => '-',
+            });
+        }
+    }
+    let mut host = cleaned
+        .trim_matches(['.', '-'])
+        .chars()
+        .take(80)
+        .collect::<String>()
+        .trim_matches(['.', '-'])
+        .to_string();
+    if !host.chars().any(|c| c.is_alphanumeric()) {
+        return None;
+    }
+    // Nama cadangan Windows tidak bisa jadi komponen
+    // pertama nama berkas; batang tangkapan selalu
+    // diawali "hampa-", tapi host tetap dijaga sendiri
+    // supaya fungsi ini aman dipakai di mana pun.
+    let first = host.split('.').next().unwrap_or("").to_ascii_uppercase();
+    if matches!(
+        first.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL"
+            | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9"
+            | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9"
+    ) {
+        host = match host.find('.') {
+            Some(dot) => format!("{}-{}", &host[..dot], &host[dot + 1..]),
+            None => format!("{host}_"),
+        };
+        host = host.trim_matches(['.', '-']).to_string();
+        if host.is_empty() {
+            return None;
+        }
+    }
+    Some(host)
+}
+
+/// Nama berkas usulan dialog simpan tangkapan layar
+/// dari waktu lokal pemanggil: tab normal
+/// hampa-<host>-YYYYMMDD-HHmmss.png dengan host
+/// tersanitasi, tab privat/Sekali Pakai
+/// hampa-privat-YYYYMMDD-HHmmss.png tanpa host sama
+/// sekali. URL penuh, query, dan userinfo tidak pernah
+/// masuk nama. Host yang tidak bisa dipakai pada tab
+/// normal jatuh ke hampa-halaman-... .
+pub fn screenshot_file_name(
+    url: &str,
+    private: bool,
+    year: u32,
+    month: u32,
+    day: u32,
+    hour: u32,
+    minute: u32,
+    second: u32,
+) -> String {
+    let stamp = format!("{year:04}{month:02}{day:02}-{hour:02}{minute:02}{second:02}");
+    if private {
+        return format!("hampa-privat-{stamp}.png");
+    }
+    match screenshot_host(url) {
+        Some(host) => format!("hampa-{host}-{stamp}.png"),
+        None => format!("hampa-halaman-{stamp}.png"),
+    }
+}
+
+/// Paksa ekstensi .png pada path pilihan dialog, pola
+/// pdf_force_extension.
+pub fn screenshot_force_extension(path: &str) -> String {
+    force_extension(path, "png")
+}
+
+/// Tanda tangan PNG di awal hasil CapturePreview:
+/// berkas yang tidak diawali magic PNG ditolak, bukan
+/// disimpan dengan ekstensi .png menipu.
+pub fn screenshot_png_signature_ok(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+}
+
+/// Label toast jujur hasil tangkapan layar dua bahasa,
+/// pola pdf_status_label. "saved" hanya sesudah berkas
+/// final ada dan ukurannya di atas nol, detailnya nama
+/// berkas. "failed" detailnya alasan pendek.
+/// "cancelled" batal dialog/peringatan, "tab_gone" tab
+/// ditutup atau navigasi sebelum selesai (berkas
+/// sementara dibuang, tidak ada klaim sukses), "busy"
+/// klik kedua selagi tangkapan jalan, "unavailable"
+/// beranda/tab tidur/halaman tidak sah.
+pub fn screenshot_status_label(en: bool, outcome: &str, detail: &str) -> String {
+    match (en, outcome) {
+        (true, "saved") => format!("Screenshot saved: {detail}"),
+        (false, "saved") => format!("Tangkapan layar tersimpan: {detail}"),
+        (true, "cancelled") => "Saving the screenshot was cancelled.".into(),
+        (false, "cancelled") => "Penyimpanan tangkapan layar dibatalkan.".into(),
+        (true, "tab_gone") => {
+            "Saving the screenshot was cancelled because the tab was closed or navigated away."
+                .into()
+        }
+        (false, "tab_gone") => {
+            "Penyimpanan tangkapan layar dibatalkan karena tab ditutup atau berpindah halaman."
+                .into()
+        }
+        (true, "timeout") => {
+            "Could not save the screenshot. It took too long and was cancelled.".into()
+        }
+        (false, "timeout") => {
+            "Gagal menyimpan tangkapan layar. Terlalu lama, penyimpanan dibatalkan.".into()
+        }
+        (true, "busy") => "A screenshot is still being saved. Wait for it to finish.".into(),
+        (false, "busy") => "Tangkapan layar masih disimpan. Tunggu sampai selesai.".into(),
+        (true, "unavailable") => {
+            "This page cannot be captured. Open an active tab first.".into()
+        }
+        (false, "unavailable") => {
+            "Halaman ini tidak bisa ditangkap. Buka tab aktif terlebih dahulu.".into()
+        }
+        (true, _) if detail.is_empty() => "Could not save the screenshot.".into(),
+        (false, _) if detail.is_empty() => "Gagal menyimpan tangkapan layar.".into(),
+        (true, _) => format!("Could not save the screenshot. {detail}"),
+        (false, _) => format!("Gagal menyimpan tangkapan layar. {detail}"),
     }
 }
 
@@ -8062,6 +8268,148 @@ mod tests {
         assert_eq!(
             pdf_status_label(true, "saved", "report.pdf"),
             "PDF saved: report.pdf"
+        );
+    }
+
+    #[test]
+    fn tangkapan_keadaan_menu() {
+        assert_eq!(
+            screenshot_save_state("https://contoh.id/a", true, false),
+            "ok"
+        );
+        assert_eq!(
+            screenshot_save_state("http://localhost:8080/", true, false),
+            "ok"
+        );
+        assert_eq!(
+            screenshot_save_state("view-source:https://contoh.id/", true, false),
+            "ok"
+        );
+        // Beranda tidak bisa ditangkap dan tidak membuat
+        // WebView2 baru, juga selagi tangkapan lain jalan.
+        assert_eq!(screenshot_save_state(HOME_URL, false, false), "home");
+        assert_eq!(screenshot_save_state(HOME_URL, true, true), "home");
+        // Tab tidur tidak dibangunkan diam-diam.
+        assert_eq!(
+            screenshot_save_state("https://contoh.id/", false, false),
+            "sleeping"
+        );
+        // Satu tangkapan pada satu waktu.
+        assert_eq!(
+            screenshot_save_state("https://contoh.id/", true, true),
+            "busy"
+        );
+        for url in ["about:blank", "data:text/html,halo", "file:///C:/x.txt", ""] {
+            assert_eq!(screenshot_save_state(url, true, false), "invalid", "{url}");
+        }
+    }
+
+    #[test]
+    fn tangkapan_nama_berkas_dan_host_aman() {
+        // Tab normal: hampa-<host>-YYYYMMDD-HHmmss.png,
+        // tanpa userinfo, port, path, query, fragment.
+        let url = "https://user:rahasia@Contoh.ID:8443/jalur?token=<redacted>#frag";
+        assert_eq!(
+            screenshot_file_name(url, false, 2026, 12, 28, 17, 1, 5),
+            "hampa-contoh.id-20261228-170105.png"
+        );
+        // Tab privat/sekali pakai: tanpa host sama sekali.
+        assert_eq!(
+            screenshot_file_name(url, true, 2026, 12, 28, 17, 1, 5),
+            "hampa-privat-20261228-170105.png"
+        );
+        // IPv6 titik duanya jadi strip, kurung siku hilang.
+        assert_eq!(
+            screenshot_file_name("http://[::1]:8080/", false, 2026, 1, 2, 3, 4, 5),
+            "hampa-1-20260102-030405.png"
+        );
+        assert_eq!(
+            screenshot_host("http://[2001:db8::1]/"),
+            Some("2001-db8-1".to_string())
+        );
+        // Karakter aneh di host jadi strip, tidak jadi path.
+        assert_eq!(
+            screenshot_host("https://a_b~c!.contoh.id/"),
+            Some("a_b-c.contoh.id".to_string())
+        );
+        // Host cadangan Windows tidak berdiri sendiri.
+        assert_eq!(screenshot_host("http://con/"), Some("con_".to_string()));
+        assert_eq!(
+            screenshot_host("http://con.contoh.id/"),
+            Some("con-contoh.id".to_string())
+        );
+        // Host sangat panjang dibatasi, tepi tetap bersih.
+        let panjang = format!("https://{}.contoh.id/", "a".repeat(120));
+        let host = screenshot_host(&panjang).expect("host panjang");
+        assert!(host.chars().count() <= 80, "{host}");
+        assert!(!host.ends_with(['.', '-']), "{host}");
+        // Tanpa host yang bisa dipakai: halaman, bukan kosong.
+        assert_eq!(screenshot_host("about:blank"), None);
+        assert_eq!(
+            screenshot_file_name("about:blank", false, 2026, 12, 28, 17, 1, 5),
+            "hampa-halaman-20261228-170105.png"
+        );
+    }
+
+    #[test]
+    fn tangkapan_ekstensi_label_dan_tanda_tangan() {
+        assert_eq!(
+            screenshot_force_extension("C:\\Unduhan\\tangkapan"),
+            "C:\\Unduhan\\tangkapan.png"
+        );
+        assert_eq!(
+            screenshot_force_extension("C:\\Unduhan\\tangkapan.jpg"),
+            "C:\\Unduhan\\tangkapan.png"
+        );
+        assert_eq!(
+            screenshot_force_extension("C:\\Unduhan\\tangkapan.PNG"),
+            "C:\\Unduhan\\tangkapan.PNG"
+        );
+        assert_eq!(
+            screenshot_force_extension("arsip.tar.gz"),
+            "arsip.tar.png"
+        );
+        assert_eq!(
+            screenshot_force_extension(".tersembunyi"),
+            ".tersembunyi.png"
+        );
+
+        assert!(screenshot_png_signature_ok(b"\x89PNG\r\n\x1a\nsisa"));
+        assert!(!screenshot_png_signature_ok(b"\xff\xd8\xffjpeg"));
+        assert!(!screenshot_png_signature_ok(b""));
+        assert!(!screenshot_png_signature_ok(b"\x89PNG"));
+
+        assert_eq!(
+            screenshot_status_label(false, "saved", "hampa-contoh.id-20261228-170105.png"),
+            "Tangkapan layar tersimpan: hampa-contoh.id-20261228-170105.png"
+        );
+        assert_eq!(
+            screenshot_status_label(false, "cancelled", ""),
+            "Penyimpanan tangkapan layar dibatalkan."
+        );
+        assert_eq!(
+            screenshot_status_label(false, "busy", ""),
+            "Tangkapan layar masih disimpan. Tunggu sampai selesai."
+        );
+        assert_eq!(
+            screenshot_status_label(false, "tab_gone", ""),
+            "Penyimpanan tangkapan layar dibatalkan karena tab ditutup atau berpindah halaman."
+        );
+        assert_eq!(
+            screenshot_status_label(false, "unavailable", ""),
+            "Halaman ini tidak bisa ditangkap. Buka tab aktif terlebih dahulu."
+        );
+        assert_eq!(
+            screenshot_status_label(false, "failed", "Folder tidak bisa ditulis."),
+            "Gagal menyimpan tangkapan layar. Folder tidak bisa ditulis."
+        );
+        assert_eq!(
+            screenshot_status_label(true, "saved", "shot.png"),
+            "Screenshot saved: shot.png"
+        );
+        assert_eq!(
+            screenshot_status_label(true, "busy", ""),
+            "A screenshot is still being saved. Wait for it to finish."
         );
     }
 }

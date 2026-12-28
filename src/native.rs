@@ -177,6 +177,13 @@ pub struct Snap {
     /// membuat WebView2 baru dan tab tidur tidak
     /// dibangunkan diam-diam.
     pub pdf_save: String,
+    /// Keadaan menu tangkapan layar PNG halaman terlihat
+    /// tab aktif: "ok", "home", "sleeping", "busy", atau
+    /// "invalid" (logic::screenshot_save_state). Selain
+    /// ok item menu nonaktif berlabel alasannya; beranda
+    /// tidak membuat WebView2 baru dan tab tidur tidak
+    /// dibangunkan diam-diam.
+    pub screenshot_save: String,
 }
 
 impl Default for Snap {
@@ -201,6 +208,7 @@ impl Default for Snap {
             reading_add: "invalid".to_string(),
             history_export_armed: false,
             pdf_save: "invalid".to_string(),
+            screenshot_save: "invalid".to_string(),
         }
     }
 }
@@ -1112,7 +1120,28 @@ fn pdf_save_label(lang_en: bool, state: &str) -> String {
     }
 }
 
-unsafe fn show_menu(hwnd: HWND, x: i32, y: i32, lang_en: bool, close_others: usize, close_right: usize, group_items: Vec<(String, String)>, reading_add: &str, pdf_save: &str) {
+/// Label menu tangkapan layar: menyebut jujur hanya
+/// halaman yang terlihat (bukan halaman penuh), polos
+/// bila tab aktif boleh ditangkap, beralasan jujur (dan
+/// nonaktif) bila beranda, tab tidur, tangkapan lain
+/// jalan, atau halaman tidak sah. Tanpa shortcut
+/// keyboard, menu saja.
+fn screenshot_save_label(lang_en: bool, state: &str) -> String {
+    match (lang_en, state) {
+        (true, "home") => "Save screenshot of visible page (PNG) (home page cannot be captured)".into(),
+        (false, "home") => "Simpan tangkapan layar halaman terlihat (PNG) (beranda tidak bisa ditangkap)".into(),
+        (true, "sleeping") => "Save screenshot of visible page (PNG) (sleeping tab is not woken)".into(),
+        (false, "sleeping") => "Simpan tangkapan layar halaman terlihat (PNG) (tab tidur tidak dibangunkan)".into(),
+        (true, "busy") => "Save screenshot of visible page (PNG) (another screenshot is still being saved)".into(),
+        (false, "busy") => "Simpan tangkapan layar halaman terlihat (PNG) (tangkapan layar lain masih disimpan)".into(),
+        (true, "ok") => "Save screenshot of visible page (PNG)".into(),
+        (false, "ok") => "Simpan tangkapan layar halaman terlihat (PNG)".into(),
+        (true, _) => "Save screenshot of visible page (PNG) (this page cannot be captured)".into(),
+        (false, _) => "Simpan tangkapan layar halaman terlihat (PNG) (halaman ini tidak bisa ditangkap)".into(),
+    }
+}
+
+unsafe fn show_menu(hwnd: HWND, x: i32, y: i32, lang_en: bool, close_others: usize, close_right: usize, group_items: Vec<(String, String)>, reading_add: &str, pdf_save: &str, screenshot_save: &str) {
     let menu = CreatePopupMenu();
     // Label tutup massal menyebut jumlah persis yang akan
     // tertutup (Baldur); nol target itemnya tidak ditampilkan.
@@ -1159,6 +1188,7 @@ unsafe fn show_menu(hwnd: HWND, x: i32, y: i32, lang_en: bool, close_others: usi
             ("Move tab right\tCtrl+Shift+PageDown".into(), "moveRight".into(), 22, true),
             ("Print\tCtrl+P".into(), "print".into(), 10, true),
             (pdf_save_label(lang_en, pdf_save), "savePdf".into(), 206, pdf_save == "ok"),
+            (screenshot_save_label(lang_en, screenshot_save), "saveScreenshot".into(), 207, screenshot_save == "ok"),
             ("Sleep other tabs".into(), "sleepOthers".into(), 11, true),
             ("Translate page".into(), "translate".into(), 13, true),
             ("Extensions".into(), "extensions".into(), 15, true),
@@ -1197,6 +1227,7 @@ unsafe fn show_menu(hwnd: HWND, x: i32, y: i32, lang_en: bool, close_others: usi
             ("Geser tab ke kanan\tCtrl+Shift+PageDown".into(), "moveRight".into(), 22, true),
             ("Cetak\tCtrl+P".into(), "print".into(), 10, true),
             (pdf_save_label(lang_en, pdf_save), "savePdf".into(), 206, pdf_save == "ok"),
+            (screenshot_save_label(lang_en, screenshot_save), "saveScreenshot".into(), 207, screenshot_save == "ok"),
             ("Tidurkan tab lain".into(), "sleepOthers".into(), 11, true),
             ("Terjemahkan halaman".into(), "translate".into(), 13, true),
             ("Ekstensi".into(), "extensions".into(), 15, true),
@@ -1208,7 +1239,8 @@ unsafe fn show_menu(hwnd: HWND, x: i32, y: i32, lang_en: bool, close_others: usi
     // (1-29 item tetap lama, 30 cari tab terbuka, 200 mode
     // baca, 201 picture-in-picture, 202 info keamanan
     // situs, 203 izin situs, 204 tambah daftar bacaan,
-    // 205 daftar bacaan, dan 206 simpan PDF jauh di atas
+    // 205 daftar bacaan, 206 simpan PDF, dan 207 tangkapan
+    // layar PNG jauh di atas
     // jangkauan grup
     // dinamis).
     for (i, (label, action)) in group_items.into_iter().enumerate() {
@@ -1387,7 +1419,7 @@ unsafe fn on_click(hwnd: HWND, x: i32, y: i32) {
                                     ));
                                 }
                             }
-                            show_menu(hwnd, r.left, r.bottom, snap.lang_en, count(false), count(true), group_items, &snap.reading_add, &snap.pdf_save)
+                            show_menu(hwnd, r.left, r.bottom, snap.lang_en, count(false), count(true), group_items, &snap.reading_add, &snap.pdf_save, &snap.screenshot_save)
                         }
                     }
                     _ => {}

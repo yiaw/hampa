@@ -199,6 +199,26 @@ mod app {
         started: Instant,
     }
 
+    /// Satu job tangkapan layar PNG yang sedang jalan
+    /// (maks satu pada satu waktu), pola PdfJob: hasil
+    /// CapturePreview viewport terlihat ditulis ke berkas
+    /// sementara di folder tujuan lalu dipindah atomik ke
+    /// target sesudah handler host selesai, tanda tangan
+    /// PNG cocok, dan ukurannya di atas nol. Gagal/
+    /// timeout/tab ditutup/navigasi membuang berkas
+    /// sementara; berkas lama di target tidak pernah
+    /// dirusak percobaan yang gagal. Memori saja, tidak
+    /// masuk riwayat/unduhan/sesi/log/store, termasuk tab
+    /// privat dan Sekali Pakai.
+    struct ScreenshotJob {
+        token: u64,
+        tab_id: u64,
+        url: String,
+        target: PathBuf,
+        temp: PathBuf,
+        started: Instant,
+    }
+
     enum UserEvent {
         Wake,
         Ipc(String),
@@ -237,6 +257,11 @@ mod app {
         /// dibatalkan timeout/tab ditutup/navigasi) hanya
         /// membersihkan berkas sementaranya, tanpa label.
         PdfDone(u64, bool, String),
+        /// Hasil CapturePreview host: (token job, sukses,
+        /// path berkas sementara). Token basi (job sudah
+        /// dibatalkan timeout/tab ditutup/navigasi) hanya
+        /// membersihkan berkas sementaranya, tanpa label.
+        ScreenshotDone(u64, bool, String),
     }
 
     /// Keadaan daftar cookie panel info keamanan.
@@ -488,6 +513,115 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 ),
             }
             .is_ok()
+        }
+    }
+
+    /// Salin stream hasil CapturePreview ke berkas
+    /// sementara per potongan 64 KiB, jadi PNG utuh tidak
+    /// digandakan di RAM shell (stream memori host yang
+    /// memegangnya, dibebaskan sesudah handler selesai).
+    /// Tanda tangan PNG wajib cocok di awal, ukuran total
+    /// dibatasi SCREENSHOT_MAX_BYTES, dan berkas kosong
+    /// atau stream rusak berarti gagal, bukan PNG setengah
+    /// yang diklaim sukses.
+    fn write_capture_stream(
+        stream: &windows::Win32::System::Com::IStream,
+        path: &std::path::Path,
+    ) -> bool {
+        use std::io::Write;
+        use windows::Win32::System::Com::STREAM_SEEK_SET;
+        unsafe {
+            if stream.Seek(0, STREAM_SEEK_SET, None).is_err() {
+                return false;
+            }
+        }
+        let Ok(mut file) = std::fs::File::create(path) else {
+            return false;
+        };
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut header: Vec<u8> = Vec::new();
+        let mut total: u64 = 0;
+        loop {
+            let mut read = 0u32;
+            let hr = unsafe {
+                stream.Read(
+                    buf.as_mut_ptr() as *mut core::ffi::c_void,
+                    buf.len() as u32,
+                    Some(&mut read),
+                )
+            };
+            if hr.is_err() {
+                return false;
+            }
+            if read == 0 {
+                break;
+            }
+            let chunk = &buf[..read as usize];
+            total += read as u64;
+            if total > SCREENSHOT_MAX_BYTES {
+                return false;
+            }
+            if header.len() < 8 {
+                header.extend_from_slice(chunk);
+                if header.len() < 8 {
+                    continue;
+                }
+                if !screenshot_png_signature_ok(&header) {
+                    return false;
+                }
+                if file.write_all(&header).is_err() {
+                    return false;
+                }
+                header.clear();
+                header.shrink_to_fit();
+            } else if file.write_all(chunk).is_err() {
+                return false;
+            }
+        }
+        total >= 8 && file.sync_all().is_ok()
+    }
+
+    /// Tangkap bagian halaman yang terlihat di viewport
+    /// satu webview yang sudah hidup sebagai PNG lewat
+    /// ICoreWebView2::CapturePreview host: nol renderer/
+    /// proses/fetch baru, tanpa unduh ulang, dan jujur
+    /// bukan halaman penuh. Hasil host singgah di stream
+    /// memori lalu disalin per potongan ke berkas
+    /// sementara oleh handler. True hanya bila permintaan
+    /// diterima host; hasil akhir datang lewat callback.
+    fn capture_view_png(
+        view: &WebView,
+        path: &std::path::Path,
+        done: impl FnOnce(bool) + 'static,
+    ) -> bool {
+        use webview2_com::CapturePreviewCompletedHandler;
+        use webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG;
+        use windows::Win32::Foundation::HGLOBAL;
+        use windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
+        // Stream memori yang tumbuh sendiri; HGLOBAL null
+        // dan fDeleteOnRelease true, jadi stream yang
+        // membebaskan memorinya sesudah handler selesai.
+        let stream = unsafe {
+            CreateStreamOnHGlobal(HGLOBAL(std::ptr::null_mut()), true)
+        };
+        let Ok(stream) = stream else {
+            return false;
+        };
+        let stream_done = stream.clone();
+        let path = path.to_path_buf();
+        let handler = CapturePreviewCompletedHandler::create(Box::new(move |code| {
+            let ok = code.is_ok() && write_capture_stream(&stream_done, &path);
+            done(ok);
+            Ok(())
+        }));
+        unsafe {
+            view.webview()
+                .CapturePreview(
+                    COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG,
+                    &stream,
+                    &handler,
+                )
+                .is_ok()
         }
     }
 
@@ -1354,6 +1488,10 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
         /// dan urutan tokennya.
         pdf_job: Option<PdfJob>,
         pdf_seq: u64,
+        /// Job tangkapan layar yang sedang jalan (maks
+        /// satu) dan urutan tokennya.
+        screenshot_job: Option<ScreenshotJob>,
+        screenshot_seq: u64,
         /// Editor bookmark yang sedang jalan (panel Bookmark
         /// + kolom alamat), memori saja. Selama aktif klik
         /// baris panel diabaikan dan aksi lain membatalkannya
@@ -2662,6 +2800,18 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             {
                 return;
             }
+            // Tab pemilik job tangkapan layar juga tidak
+            // ditidurkan selagi job jalan (maks batas
+            // waktu job), biar tangkapannya tidak mati di
+            // tengah jalan.
+            if self
+                .screenshot_job
+                .as_ref()
+                .map(|job| job.tab_id == self.tabs[index].id)
+                .unwrap_or(false)
+            {
+                return;
+            }
             // Pertanyaan izin tab yang ditidurkan ditolak
             // sekali sebelum webview-nya dibuang.
             let sleep_id = self.tabs[index].id;
@@ -3636,6 +3786,361 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             native::show_toast(
                 self.hwnd,
                 &pdf_status_label(en, if timed_out { "timeout" } else { "tab_gone" }, ""),
+            );
+        }
+
+        /// Keadaan menu tangkapan layar buat tab aktif
+        /// (logic murni): beranda native dan tab tidur
+        /// nonaktif berlabel, tangkapan lain jalan menahan
+        /// klik kedua.
+        fn screenshot_save_state_active(&self) -> &'static str {
+            match self.tabs.get(self.active) {
+                Some(tab) => screenshot_save_state(
+                    &tab.url,
+                    tab.view.is_some(),
+                    self.screenshot_job.is_some(),
+                ),
+                None => "invalid",
+            }
+        }
+
+        /// Simpan tangkapan layar halaman terlihat tab
+        /// aktif sebagai PNG dari menu (tanpa shortcut):
+        /// CapturePreview host pada webview yang sudah
+        /// hidup, hanya viewport terlihat (bukan halaman
+        /// penuh), nol renderer/proses/fetch baru, tanpa
+        /// unduh ulang. Dialog simpan native pola simpan
+        /// PDF, folder awal Downloads, nama usulan
+        /// hampa-<host>-YYYYMMDD-HHmmss.png waktu lokal
+        /// (tab privat/Sekali Pakai hampa-privat-... tanpa
+        /// host), ekstensi .png dipaksa dan timpa selalu
+        /// diperingatkan. Tab privat/Sekali Pakai hanya
+        /// menyimpan atas perintah eksplisit ini sesudah
+        /// diperingatkan berkasnya menetap di luar mode
+        /// privat; tidak dicatat riwayat/unduhan/sesi/log/
+        /// store. Batal di titik mana pun tidak membuat
+        /// berkas. Hasil ditulis ke berkas sementara lalu
+        /// dipindah atomik; label tersimpan hanya sesudah
+        /// berkas final ada dan ukurannya di atas nol.
+        /// Satu tangkapan pada satu waktu.
+        fn save_screenshot_active(&mut self) {
+            use std::os::windows::ffi::OsStrExt;
+            let en = self.store.settings.lang == "en";
+            match self.screenshot_save_state_active() {
+                "ok" => {}
+                "busy" => {
+                    native::show_toast(
+                        self.hwnd,
+                        &screenshot_status_label(en, "busy", ""),
+                    );
+                    return;
+                }
+                _ => {
+                    native::show_toast(
+                        self.hwnd,
+                        &screenshot_status_label(en, "unavailable", ""),
+                    );
+                    return;
+                }
+            }
+            let Some(tab) = self.tabs.get(self.active) else {
+                return;
+            };
+            let (tab_id, kind, url) = (tab.id, tab.kind, tab.url.clone());
+            if kind != Kind::Normal {
+                let text = if en {
+                    "Private mode: the screenshot file will stay on this device after the session ends."
+                } else {
+                    "Mode privat: berkas tangkapan layar akan tetap tersimpan di perangkat setelah sesi berakhir."
+                };
+                if !self.confirm_native(text, "Hampa") {
+                    native::show_toast(
+                        self.hwnd,
+                        &screenshot_status_label(en, "cancelled", ""),
+                    );
+                    return;
+                }
+            }
+            // Dialog simpan native, pola simpan PDF.
+            let chosen = {
+                use windows_sys::Win32::System::SystemInformation::GetLocalTime;
+                use windows_sys::Win32::UI::Controls::Dialogs::{
+                    GetSaveFileNameW, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT,
+                    OFN_PATHMUSTEXIST, OPENFILENAMEW,
+                };
+                let mut now: windows_sys::Win32::Foundation::SYSTEMTIME =
+                    unsafe { std::mem::zeroed() };
+                unsafe { GetLocalTime(&mut now) };
+                let default_name = screenshot_file_name(
+                    &url,
+                    kind != Kind::Normal,
+                    now.wYear as u32,
+                    now.wMonth as u32,
+                    now.wDay as u32,
+                    now.wHour as u32,
+                    now.wMinute as u32,
+                    now.wSecond as u32,
+                );
+                let mut file = [0u16; 1024];
+                for (i, c) in default_name.encode_utf16().enumerate() {
+                    if i < file.len() - 1 {
+                        file[i] = c;
+                    }
+                }
+                let filter: Vec<u16> = "PNG\0*.png\0\0".encode_utf16().collect();
+                let def_ext: Vec<u16> = "png\0".encode_utf16().collect();
+                let title_w: Vec<u16> = std::ffi::OsStr::new(if en {
+                    "Save screenshot of visible page (PNG)"
+                } else {
+                    "Simpan tangkapan layar halaman terlihat (PNG)"
+                })
+                .encode_wide()
+                .chain([0])
+                .collect();
+                let dl = downloads_dir();
+                let initial_dir: Vec<u16> = if dl.is_dir() {
+                    dl.as_os_str().encode_wide().chain([0]).collect()
+                } else {
+                    Vec::new()
+                };
+                unsafe {
+                    let mut ofn: OPENFILENAMEW = std::mem::zeroed();
+                    ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+                    ofn.hwndOwner = self.hwnd as _;
+                    ofn.lpstrFilter = filter.as_ptr();
+                    ofn.lpstrFile = file.as_mut_ptr();
+                    ofn.nMaxFile = file.len() as u32;
+                    ofn.lpstrTitle = title_w.as_ptr();
+                    ofn.lpstrDefExt = def_ext.as_ptr();
+                    if !initial_dir.is_empty() {
+                        ofn.lpstrInitialDir = initial_dir.as_ptr();
+                    }
+                    ofn.Flags =
+                        OFN_PATHMUSTEXIST | OFN_OVERWRITEPROMPT | OFN_NOCHANGEDIR;
+                    if GetSaveFileNameW(&mut ofn) == 0 {
+                        None
+                    } else {
+                        let end =
+                            file.iter().position(|c| *c == 0).unwrap_or(file.len());
+                        Some(String::from_utf16_lossy(&file[..end]))
+                    }
+                }
+            };
+            let Some(chosen) = chosen else {
+                native::show_toast(
+                    self.hwnd,
+                    &screenshot_status_label(en, "cancelled", ""),
+                );
+                return;
+            };
+            // Ekstensi .png dipaksa; kalau pemaksaan itu
+            // menunjuk berkas lain yang sudah ada, timpa
+            // diperingatkan dulu (dialog hanya memperingatkan
+            // nama persis yang diketik user).
+            let forced = screenshot_force_extension(&chosen);
+            if forced != chosen && std::path::Path::new(&forced).exists() {
+                let name = std::path::Path::new(&forced)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| forced.clone());
+                let text = if en {
+                    format!("{name} already exists. Replace it?")
+                } else {
+                    format!("Berkas {name} sudah ada. Timpa?")
+                };
+                if !self.confirm_native(&text, "Hampa") {
+                    native::show_toast(
+                        self.hwnd,
+                        &screenshot_status_label(en, "cancelled", ""),
+                    );
+                    return;
+                }
+            }
+            // Tab bisa saja berubah selagi dialog terbuka
+            // (dialog modal, tapi jujur tetap dicek): job
+            // hanya jalan buat tab yang sama persis.
+            let still = self
+                .tabs
+                .get(self.active)
+                .map(|t| t.id == tab_id && t.url == url && t.view.is_some())
+                .unwrap_or(false);
+            if !still || self.screenshot_job.is_some() {
+                native::show_toast(
+                    self.hwnd,
+                    &screenshot_status_label(
+                        en,
+                        if self.screenshot_job.is_some() {
+                            "busy"
+                        } else {
+                            "tab_gone"
+                        },
+                        "",
+                    ),
+                );
+                return;
+            }
+            self.screenshot_seq += 1;
+            let token = self.screenshot_seq;
+            let target = PathBuf::from(&forced);
+            let temp = target.with_file_name(format!(".hampa-screenshot-{token}.tmp"));
+            let _ = std::fs::remove_file(&temp);
+            self.screenshot_job = Some(ScreenshotJob {
+                token,
+                tab_id,
+                url: url.clone(),
+                target,
+                temp: temp.clone(),
+                started: Instant::now(),
+            });
+            let proxy = self.proxy.clone();
+            let temp_event = temp.to_string_lossy().into_owned();
+            let started = self
+                .tabs
+                .get(self.active)
+                .and_then(|t| t.view.as_ref())
+                .map(|view| capture_view_png(view, &temp, move |ok| {
+                    let _ = proxy
+                        .send_event(UserEvent::ScreenshotDone(token, ok, temp_event));
+                }))
+                .unwrap_or(false);
+            if !started {
+                self.screenshot_job = None;
+                let _ = std::fs::remove_file(&temp);
+                native::show_toast(
+                    self.hwnd,
+                    &screenshot_status_label(
+                        en,
+                        "failed",
+                        if en {
+                            "The page could not be captured."
+                        } else {
+                            "Halaman tidak bisa ditangkap."
+                        },
+                    ),
+                );
+            }
+        }
+
+        /// Hasil CapturePreview host. Token basi (job sudah
+        /// dibatalkan) hanya membuang berkas sementaranya
+        /// tanpa label. Gagal membuang berkas sementara
+        /// dan berlabel alasan. Sukses dipindah atomik ke
+        /// target, lalu label tersimpan hanya sesudah
+        /// berkas final ada dan ukurannya di atas nol.
+        fn finish_screenshot(&mut self, token: u64, ok: bool, temp: &str) {
+            let en = self.store.settings.lang == "en";
+            let current = self
+                .screenshot_job
+                .as_ref()
+                .map(|job| job.token == token)
+                .unwrap_or(false);
+            if !current {
+                let _ = std::fs::remove_file(temp);
+                return;
+            }
+            let job = self.screenshot_job.take().expect("job tangkapan layar");
+            let fail = |app: &App, reason: &str| {
+                let _ = std::fs::remove_file(&job.temp);
+                native::show_toast(
+                    app.hwnd,
+                    &screenshot_status_label(en, "failed", reason),
+                );
+            };
+            if !ok {
+                fail(
+                    self,
+                    if en {
+                        "The page could not be captured."
+                    } else {
+                        "Halaman tidak bisa ditangkap."
+                    },
+                );
+                return;
+            }
+            let size = std::fs::metadata(&job.temp).map(|m| m.len()).unwrap_or(0);
+            if size == 0 || size > SCREENSHOT_MAX_BYTES {
+                fail(
+                    self,
+                    if en {
+                        "The resulting file was empty or too large."
+                    } else {
+                        "Berkas hasil kosong atau terlalu besar."
+                    },
+                );
+                return;
+            }
+            // Pindah atomik dalam folder yang sama; di
+            // Windows rename menggantikan target yang
+            // sudah diperingatkan dialog/konfirmasi.
+            if std::fs::rename(&job.temp, &job.target).is_err() {
+                fail(
+                    self,
+                    if en {
+                        "The file could not be written to that folder."
+                    } else {
+                        "Berkas tidak bisa ditulis ke folder itu."
+                    },
+                );
+                return;
+            }
+            let final_size =
+                std::fs::metadata(&job.target).map(|m| m.len()).unwrap_or(0);
+            if final_size == 0 {
+                let _ = std::fs::remove_file(&job.target);
+                native::show_toast(
+                    self.hwnd,
+                    &screenshot_status_label(
+                        en,
+                        "failed",
+                        if en {
+                            "The resulting file was empty."
+                        } else {
+                            "Berkas hasil kosong."
+                        },
+                    ),
+                );
+                return;
+            }
+            let name = job
+                .target
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            native::show_toast(
+                self.hwnd,
+                &screenshot_status_label(en, "saved", &name),
+            );
+        }
+
+        /// Jaga job tangkapan layar tiap tick sync: tab
+        /// ditutup atau navigasi ke URL lain sebelum
+        /// selesai membatalkan job (berkas sementara
+        /// dibuang, hasil yang datang sesudahnya basi),
+        /// lewat batas waktu juga gagal jujur. Pindah tab
+        /// saja tidak membatalkan.
+        fn check_screenshot_job(&mut self) {
+            let Some(job) = &self.screenshot_job else {
+                return;
+            };
+            let tab_ok = self
+                .tabs
+                .iter()
+                .any(|t| t.id == job.tab_id && t.url == job.url && t.view.is_some());
+            let timed_out =
+                job.started.elapsed() > Duration::from_secs(SCREENSHOT_TIMEOUT_SECS);
+            if tab_ok && !timed_out {
+                return;
+            }
+            let job = self.screenshot_job.take().expect("job tangkapan layar");
+            let _ = std::fs::remove_file(&job.temp);
+            let en = self.store.settings.lang == "en";
+            native::show_toast(
+                self.hwnd,
+                &screenshot_status_label(
+                    en,
+                    if timed_out { "timeout" } else { "tab_gone" },
+                    "",
+                ),
             );
         }
 
@@ -6249,6 +6754,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             self.expire_bookmark_delete_confirm();
             self.expire_download_confirms();
             self.check_pdf_job();
+            self.check_screenshot_job();
             // Keadaan unduhan dibaca segar dari operation-nya
             // sebelum panel/pill digambar (tick 1 detik).
             self.refresh_downloads();
@@ -6323,6 +6829,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 history_export_armed: self.history_export_confirm
                     && self.panel == Panel::History,
                 pdf_save: self.pdf_save_state_active().to_string(),
+                screenshot_save: self.screenshot_save_state_active().to_string(),
                 suggestions: match active_tab {
                     Some(tab)
                         if tab.kind == Kind::Normal
@@ -6738,6 +7245,8 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             perm_list_keys: Vec::new(),
             pdf_job: None,
             pdf_seq: 0,
+            screenshot_job: None,
+            screenshot_seq: 0,
             bookmark_edit: None,
             bookmark_search_query: String::new(),
             bookmark_search_active: false,
@@ -7165,6 +7674,9 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             }
             UserEvent::PdfDone(token, ok, temp) => {
                 app.finish_pdf(token, ok, &temp);
+            }
+            UserEvent::ScreenshotDone(token, ok, temp) => {
+                app.finish_screenshot(token, ok, &temp);
             }
             UserEvent::PermissionAsk(_token) => {
                 // Pertanyaan izin dari host: panel native
@@ -7845,6 +8357,8 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             "readingList" => app.open_reading_list(),
             // Menu saja, sengaja tanpa shortcut keyboard.
             "savePdf" => app.save_pdf_active(),
+            // Menu saja, sengaja tanpa shortcut keyboard.
+            "saveScreenshot" => app.save_screenshot_active(),
             "translate" => {
                 let url = app.tabs.get(app.active).map(|t| t.url.clone()).unwrap_or_default();
                 if let Some(t) = translate_url(&url, &app.store.settings.lang) {
