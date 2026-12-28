@@ -1619,47 +1619,137 @@ pub fn tab_search_includes(active_kind: &str, tab_kind: &str) -> bool {
         && active_kind == tab_kind
 }
 
-/// Saring tab terbuka menurut kueri: tiap token (pisah
-/// spasi) harus muncul di judul atau alamat, tidak peka
-/// huruf besar/kecil, token boleh cocok di judul dan token
-/// lain di alamat tab yang sama. Kueri kosong/spasi saja
+/// Hasil saring tab terbuka: indeks tab yang ditampilkan
+/// (urutan strip, maks `limit`) dan jumlah semua yang
+/// cocok, jadi hitungan "N dari M tab" di panel jujur
+/// walau tampilannya dipotong (masukan Bragi), pola
+/// HistorySearch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TabSearch {
+    pub indices: Vec<usize>,
+    pub total: usize,
+}
+
+/// Saring tab terbuka menurut kueri, metadata memori saja
+/// (masukan Skadi): tiap kata (pisah spasi) harus muncul
+/// sebagai substring di judul, host, atau alamat tab yang
+/// sama, kata boleh cocok di bidang berbeda, aturan lipat
+/// kapital dan diakritik Latin sama persis dengan saring
+/// bookmark/riwayat/daftar bacaan (masukan Forseti).
+/// Judul kosong tetap ketemu lewat host+path alamatnya
+/// (history_display_title). Kueri kosong/spasi saja
 /// mengembalikan semua tab. Urutan masukan dipertahankan
-/// (urutan strip kiri-ke-kanan pemanggil), judul sama tetap
-/// tampil semua karena yang dikembalikan indeks, bukan
-/// judul. Hasil dipotong `limit`; kueri dipotong 128
-/// karakter pertama sebelum ditokenkan.
+/// (urutan tab tampil kiri-ke-kanan pemanggil, bukan
+/// relevansi), judul+alamat sama tetap tampil baris
+/// terpisah karena yang dikembalikan indeks, bukan judul
+/// (masukan Hodr). Yang ditampilkan dipotong `limit`,
+/// total menghitung semua yang cocok; kueri dipotong 128
+/// karakter pertama sebelum ditokenkan. Tab tidur,
+/// beranda, privat, dan sekali pakai disaring dari
+/// metadata yang sudah di memori saja, tidak dibangunkan
+/// dan tidak dibaca halamannya (masukan Frigg).
 pub fn filter_open_tabs(
     tabs: &[(&str, &str)],
     query: &str,
     limit: usize,
-) -> Vec<usize> {
-    if limit == 0 {
-        return Vec::new();
-    }
+) -> TabSearch {
     let capped: String = query.chars().take(MAX_TAB_SEARCH_QUERY_CHARS).collect();
     let tokens: Vec<String> = capped
         .split_whitespace()
-        .map(|t| t.to_lowercase())
+        .map(fold_bookmark_search_text)
+        .filter(|t| !t.is_empty())
         .collect();
-    let mut out: Vec<usize> = Vec::new();
+    let mut indices: Vec<usize> = Vec::new();
+    let mut total = 0usize;
     for (i, (title, url)) in tabs.iter().enumerate() {
-        if out.len() >= limit {
-            break;
-        }
-        if tokens.is_empty() {
-            out.push(i);
-            continue;
-        }
-        let title_lower = title.to_lowercase();
-        let url_lower = url.to_lowercase();
-        if tokens
-            .iter()
-            .all(|t| title_lower.contains(t.as_str()) || url_lower.contains(t.as_str()))
-        {
-            out.push(i);
+        let cocok = if tokens.is_empty() {
+            true
+        } else {
+            let title_fold = fold_bookmark_search_text(title);
+            let host_fold = host_of(url)
+                .map(|h| fold_bookmark_search_text(&h))
+                .unwrap_or_default();
+            let url_fold = fold_bookmark_search_text(url);
+            // Judul kosong tampil host+path; bentuk tampil
+            // itu ikut dicari supaya yang terlihat persis
+            // yang bisa diketik buat menemukannya.
+            let display_fold =
+                fold_bookmark_search_text(&history_display_title(title, url));
+            tokens.iter().all(|t| {
+                title_fold.contains(t.as_str())
+                    || host_fold.contains(t.as_str())
+                    || url_fold.contains(t.as_str())
+                    || display_fold.contains(t.as_str())
+            })
+        };
+        if cocok {
+            total += 1;
+            if indices.len() < limit {
+                indices.push(i);
+            }
         }
     }
-    out
+    TabSearch { indices, total }
+}
+
+/// Label hitungan panel cari tab: "N dari M tab"
+/// (masukan Bragi), N semua yang cocok dan M semua tab
+/// yang ikut dicari, angka berformat ribuan panel.
+pub fn tab_search_count_label(matched: usize, total_tabs: usize, en: bool) -> String {
+    if en {
+        format!(
+            "{} of {} tabs",
+            format_grouped_count(matched, true),
+            format_grouped_count(total_tabs, true)
+        )
+    } else {
+        format!(
+            "{} dari {} tab",
+            format_grouped_count(matched, false),
+            format_grouped_count(total_tabs, false)
+        )
+    }
+}
+
+/// Pindah sorotan panel cari tab satu langkah panah
+/// atas/bawah (masukan Hathor): hanya sorotannya yang
+/// pindah, fokus dan teks tetap di kolom cari. Sorotan
+/// memutar di kedua ujung seperti pilihan saran alamat;
+/// tanpa sorotan, bawah memilih hasil pertama dan atas
+/// hasil terakhir. Hasil kosong tidak punya sorotan.
+pub fn tab_search_highlight_move(
+    current: Option<usize>,
+    count: usize,
+    down: bool,
+) -> Option<usize> {
+    if count == 0 {
+        return None;
+    }
+    Some(match (current, down) {
+        (None, true) => 0,
+        (None, false) => count - 1,
+        (Some(i), true) => (i + 1) % count,
+        (Some(0), false) => count - 1,
+        (Some(i), false) => i - 1,
+    })
+}
+
+/// Baris sorotan panel cari tab dari id tab yang
+/// disorot: sorotan terikat TabId stabil, bukan nomor
+/// baris, jadi daftar yang berubah urutan/isi di antara
+/// render tidak memindahkan sorotan ke tab lain
+/// (masukan Khonsu). Id yang sudah tidak ada di hasil
+/// (tab ditutup atau tidak lagi cocok) jatuh ke hasil
+/// pertama; hasil kosong tidak punya baris sorotan.
+pub fn tab_search_highlight_row(ids: &[u64], highlighted: Option<u64>) -> Option<usize> {
+    if ids.is_empty() {
+        return None;
+    }
+    Some(
+        highlighted
+            .and_then(|id| ids.iter().position(|x| *x == id))
+            .unwrap_or(0),
+    )
 }
 
 /// Domain iklan/tracker pihak ketiga umum. Titik integrasi blocking:
@@ -9267,17 +9357,17 @@ mod tests {
             ("Tab baru", HOME_URL),
         ];
         // kosong/spasi saja: semua, urutan strip
-        assert_eq!(filter_open_tabs(&tabs, "", 50), vec![0, 1, 2]);
-        assert_eq!(filter_open_tabs(&tabs, "   ", 50), vec![0, 1, 2]);
+        assert_eq!(filter_open_tabs(&tabs, "", 50).indices, vec![0, 1, 2]);
+        assert_eq!(filter_open_tabs(&tabs, "   ", 50).indices, vec![0, 1, 2]);
         // token tidak peka huruf, boleh judul + alamat
-        assert_eq!(filter_open_tabs(&tabs, "BERITA", 50), vec![0]);
-        assert_eq!(filter_open_tabs(&tabs, "berita contoh", 50), vec![0]);
-        assert_eq!(filter_open_tabs(&tabs, "rendang DAPUR", 50), vec![1]);
-        assert_eq!(filter_open_tabs(&tabs, "beranda", 50), vec![2]);
+        assert_eq!(filter_open_tabs(&tabs, "BERITA", 50).indices, vec![0]);
+        assert_eq!(filter_open_tabs(&tabs, "berita contoh", 50).indices, vec![0]);
+        assert_eq!(filter_open_tabs(&tabs, "rendang DAPUR", 50).indices, vec![1]);
+        assert_eq!(filter_open_tabs(&tabs, "beranda", 50).indices, vec![2]);
         // semua token wajib cocok; tidak cocok = kosong
-        assert!(filter_open_tabs(&tabs, "berita dapur", 50).is_empty());
-        assert!(filter_open_tabs(&tabs, "tidakada", 50).is_empty());
-        assert!(filter_open_tabs(&[], "berita", 50).is_empty());
+        assert!(filter_open_tabs(&tabs, "berita dapur", 50).indices.is_empty());
+        assert!(filter_open_tabs(&tabs, "tidakada", 50).indices.is_empty());
+        assert!(filter_open_tabs(&[], "berita", 50).indices.is_empty());
     }
 
     #[test]
@@ -9288,8 +9378,8 @@ mod tests {
             ("Sama", "https://dua.test/"),
             ("Lain", "https://tiga.test/"),
         ];
-        assert_eq!(filter_open_tabs(&tabs, "sama", 50), vec![0, 1]);
-        assert_eq!(filter_open_tabs(&tabs, "sama dua", 50), vec![1]);
+        assert_eq!(filter_open_tabs(&tabs, "sama", 50).indices, vec![0, 1]);
+        assert_eq!(filter_open_tabs(&tabs, "sama dua", 50).indices, vec![1]);
         // batas hasil dipotong sesudah saring, urutan tetap
         let banyak: Vec<(String, String)> = (0..60)
             .map(|i| (format!("Tab {i}"), format!("https://situs{i}.test/")))
@@ -9297,18 +9387,22 @@ mod tests {
         let refs: Vec<(&str, &str)> =
             banyak.iter().map(|(t, u)| (t.as_str(), u.as_str())).collect();
         let out = filter_open_tabs(&refs, "tab", MAX_TAB_SEARCH_RESULTS);
-        assert_eq!(out.len(), 50);
-        assert_eq!(out[0], 0);
-        assert_eq!(out[49], 49);
-        assert_eq!(filter_open_tabs(&refs, "", 3), vec![0, 1, 2]);
-        assert!(filter_open_tabs(&refs, "tab", 0).is_empty());
+        assert_eq!(out.indices.len(), 50);
+        assert_eq!(out.indices[0], 0);
+        assert_eq!(out.indices[49], 49);
+        // total jujur walau tampilan dipotong batas
+        assert_eq!(out.total, 60);
+        assert_eq!(filter_open_tabs(&refs, "", 3).indices, vec![0, 1, 2]);
+        assert_eq!(filter_open_tabs(&refs, "", 3).total, 60);
+        assert!(filter_open_tabs(&refs, "tab", 0).indices.is_empty());
+        assert_eq!(filter_open_tabs(&refs, "tab", 0).total, 60);
         // kueri lewat 128 karakter: ekornya tidak dipakai,
         // jadi token sesudah batas tidak menggagalkan cocok
         let panjang = format!("{} tidakada", "a".repeat(128));
         let tabs = [("Judul", &format!("https://{}.test/", "a".repeat(128)))];
         let refs: Vec<(&str, &str)> =
             tabs.iter().map(|(t, u)| (*t, u.as_str())).collect();
-        assert_eq!(filter_open_tabs(&refs, &panjang, 50), vec![0]);
+        assert_eq!(filter_open_tabs(&refs, &panjang, 50).indices, vec![0]);
     }
 
     #[test]
@@ -9326,6 +9420,68 @@ mod tests {
         assert!(!tab_search_includes("sekali-pakai", "private"));
         assert!(!tab_search_includes("asing", "asing"));
         assert!(!tab_search_includes("", ""));
+    }
+
+    #[test]
+    fn cari_tab_diakritik_judul_kosong_dan_duplikat_persis() {
+        let tabs = [
+            ("Café Pagi", "https://kopi.test/menu"),
+            ("", "https://dapur.test/resep/rendang"),
+            ("Sama", "https://sama.test/"),
+            ("Sama", "https://sama.test/"),
+        ];
+        // diakritik dilipat dua arah, kapital diabaikan
+        assert_eq!(filter_open_tabs(&tabs, "cafe", 50).indices, vec![0]);
+        assert_eq!(filter_open_tabs(&tabs, "CAFÉ kopi", 50).indices, vec![0]);
+        // judul kosong ketemu lewat host+path tampilannya
+        assert_eq!(
+            filter_open_tabs(&tabs, "dapur.test/resep", 50).indices,
+            vec![1]
+        );
+        assert_eq!(filter_open_tabs(&tabs, "rendang", 50).indices, vec![1]);
+        // duplikat judul+alamat persis: baris terpisah dua-duanya
+        let dup = filter_open_tabs(&tabs, "sama", 50);
+        assert_eq!(dup.indices, vec![2, 3]);
+        assert_eq!(dup.total, 2);
+        // urutan hasil urutan tab tampil, bukan relevansi
+        assert_eq!(
+            filter_open_tabs(&tabs, "test", 50).indices,
+            vec![0, 1, 2, 3]
+        );
+    }
+
+    #[test]
+    fn cari_tab_label_hitung_dan_sorotan_panah() {
+        assert_eq!(tab_search_count_label(3, 12, false), "3 dari 12 tab");
+        assert_eq!(tab_search_count_label(3, 12, true), "3 of 12 tabs");
+        assert_eq!(tab_search_count_label(0, 1, false), "0 dari 1 tab");
+        assert_eq!(
+            tab_search_count_label(1234, 5678, false),
+            "1.234 dari 5.678 tab"
+        );
+        // panah memutar, tanpa sorotan bawah=pertama atas=terakhir
+        assert_eq!(tab_search_highlight_move(None, 3, true), Some(0));
+        assert_eq!(tab_search_highlight_move(None, 3, false), Some(2));
+        assert_eq!(tab_search_highlight_move(Some(0), 3, true), Some(1));
+        assert_eq!(tab_search_highlight_move(Some(2), 3, true), Some(0));
+        assert_eq!(tab_search_highlight_move(Some(0), 3, false), Some(2));
+        assert_eq!(tab_search_highlight_move(Some(2), 3, false), Some(1));
+        assert_eq!(tab_search_highlight_move(Some(0), 1, true), Some(0));
+        assert_eq!(tab_search_highlight_move(None, 0, true), None);
+        assert_eq!(tab_search_highlight_move(Some(0), 0, false), None);
+    }
+
+    #[test]
+    fn cari_tab_sorotan_terikat_id_bukan_baris() {
+        // daftar bergeser: id yang disorot tetap tab yang sama
+        assert_eq!(tab_search_highlight_row(&[10, 20, 30], Some(20)), Some(1));
+        assert_eq!(tab_search_highlight_row(&[30, 10, 20], Some(20)), Some(2));
+        assert_eq!(tab_search_highlight_row(&[20], Some(20)), Some(0));
+        // id hilang (tab ditutup/tidak lagi cocok): hasil pertama
+        assert_eq!(tab_search_highlight_row(&[10, 30], Some(20)), Some(0));
+        assert_eq!(tab_search_highlight_row(&[10, 30], None), Some(0));
+        assert_eq!(tab_search_highlight_row(&[], Some(20)), None);
+        assert_eq!(tab_search_highlight_row(&[], None), None);
     }
 
     #[test]

@@ -1480,6 +1480,12 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
         tab_search_query: String,
         tab_search_indices: Vec<usize>,
         tab_search_ids: Vec<u64>,
+        /// Id tab yang disorot panah atas/bawah panel cari
+        /// tab (masukan Hathor/Khonsu): terikat TabId
+        /// stabil, bukan nomor baris, jadi Enter membuka
+        /// tab persis itu walau daftar berubah. None =
+        /// hasil pertama. Memori saja seperti kuerinya.
+        tab_search_highlight: Option<u64>,
         /// Mode baca: dokumen hasil ekstraksi tab
         /// `reader_tab` pada URL `reader_url`, memori saja
         /// dan dibersihkan saat panel ditutup/diganti, ganti
@@ -3310,6 +3316,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             self.tab_search_query.clear();
             self.tab_search_indices.clear();
             self.tab_search_ids.clear();
+            self.tab_search_highlight = None;
         }
 
         fn clear_bookmark_search(&mut self) {
@@ -4818,17 +4825,62 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             w: f64,
             h: f64,
         ) {
-            let (Some(&index), Some(&id)) = (
-                self.tab_search_indices.get(row),
-                self.tab_search_ids.get(row),
+            let Some(&id) = self.tab_search_ids.get(row) else {
+                return;
+            };
+            self.open_tab_search_id(window, id, w, h);
+        }
+
+        /// Enter panel cari tab: lompat ke tab yang disorot
+        /// menurut id-nya (awal: hasil pertama), panel
+        /// tutup lewat activate/close_panel. Hasil kosong
+        /// tidak melakukan apa-apa, panel tetap terbuka.
+        fn enter_tab_search(
+            &mut self,
+            window: &tao::window::Window,
+            w: f64,
+            h: f64,
+        ) {
+            let Some(row) = tab_search_highlight_row(
+                &self.tab_search_ids,
+                self.tab_search_highlight,
             ) else {
                 return;
             };
-            let index = if self.tabs.get(index).map(|t| t.id) == Some(id) {
-                index
-            } else if let Some(pos) = self.tabs.iter().position(|t| t.id == id) {
-                pos
-            } else {
+            let id = self.tab_search_ids[row];
+            self.open_tab_search_id(window, id, w, h);
+        }
+
+        /// Panah atas/bawah panel cari tab: sorotan pindah
+        /// satu hasil (memutar), fokus dan teks tetap di
+        /// kolom cari, tab yang disorot tidak dibangunkan
+        /// dan tidak diaktifkan (masukan Hathor/Frigg).
+        fn move_tab_search_highlight(&mut self, down: bool) {
+            let current = tab_search_highlight_row(
+                &self.tab_search_ids,
+                self.tab_search_highlight,
+            );
+            if let Some(row) = tab_search_highlight_move(
+                current,
+                self.tab_search_ids.len(),
+                down,
+            ) {
+                self.tab_search_highlight = Some(self.tab_search_ids[row]);
+            }
+        }
+
+        /// Buka tab panel cari tab menurut id stabilnya:
+        /// daftar yang bergeser sesudah render tidak
+        /// membuat klik/Enter mengenai tab lain; tab yang
+        /// sudah tertutup tidak melakukan apa-apa.
+        fn open_tab_search_id(
+            &mut self,
+            window: &tao::window::Window,
+            id: u64,
+            w: f64,
+            h: f64,
+        ) {
+            let Some(index) = self.tabs.iter().position(|t| t.id == id) else {
                 return;
             };
             if index == self.active {
@@ -4864,6 +4916,9 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                     .chars()
                     .take(MAX_TAB_SEARCH_QUERY_CHARS)
                     .collect();
+                // Saringan berubah: sorotan kembali ke
+                // hasil pertama daftar yang baru.
+                self.tab_search_highlight = None;
                 self.clear_suggestions();
                 return;
             }
@@ -7658,20 +7713,51 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                         &self.tab_search_query,
                         MAX_TAB_SEARCH_RESULTS,
                     );
-                    self.tab_search_indices =
-                        matched.iter().map(|pos| candidates[*pos]).collect();
+                    self.tab_search_indices = matched
+                        .indices
+                        .iter()
+                        .map(|pos| candidates[*pos])
+                        .collect();
                     self.tab_search_ids = self
                         .tab_search_indices
                         .iter()
                         .map(|i| self.tabs[*i].id)
                         .collect();
-                    let title = if en {
-                        "Search open tabs (type in the address bar, click a row to jump)"
+                    // Sorotan terikat id: tetap di tab yang
+                    // sama selama masih cocok, hilang jatuh
+                    // ke hasil pertama (masukan Khonsu).
+                    self.tab_search_highlight = tab_search_highlight_row(
+                        &self.tab_search_ids,
+                        self.tab_search_highlight,
+                    )
+                    .map(|row| self.tab_search_ids[row]);
+                    // Label + hitungan jujur "N dari M tab"
+                    // (masukan Bragi); tampilan yang dipotong
+                    // batas 50 disebut apa adanya.
+                    let count = tab_search_count_label(
+                        matched.total,
+                        candidates.len(),
+                        en,
+                    );
+                    let shown_note = if matched.total > matched.indices.len() {
+                        if en {
+                            format!(", {} shown", matched.indices.len())
+                        } else {
+                            format!(", {} ditampilkan", matched.indices.len())
+                        }
                     } else {
-                        "Cari tab terbuka (ketik di bilah alamat, klik baris untuk lompat)"
-                    }
-                    .into();
-                    if matched.is_empty() {
+                        String::new()
+                    };
+                    let title = if en {
+                        format!(
+                            "Search open tabs · {count}{shown_note} (type in the address bar, arrow keys choose, Enter jumps)"
+                        )
+                    } else {
+                        format!(
+                            "Cari tab terbuka · {count}{shown_note} (ketik di bilah alamat, panah atas/bawah memilih, Enter lompat)"
+                        )
+                    };
+                    if matched.indices.is_empty() {
                         // Baris jujur tanpa indeks: klik/Enter
                         // tidak melakukan apa-apa.
                         return (
@@ -7691,16 +7777,15 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                         );
                     }
                     let rows = matched
+                        .indices
                         .iter()
                         .map(|pos| {
                             let index = candidates[*pos];
                             let t = &self.tabs[index];
                             let url = &entries[*pos].1;
-                            let main = if t.title.trim().is_empty() {
-                                url.clone()
-                            } else {
-                                t.title.clone()
-                            };
+                            // Judul kosong tampil host+path
+                            // (masukan Forseti), pola riwayat.
+                            let main = history_display_title(&t.title, url);
                             // Penanda di sub-baris sebelum
                             // alamat: aktif, pin, grup, bisu,
                             // tidur. Judul sama dibedakan
@@ -8535,6 +8620,14 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 panel: self.panel,
                 panel_title,
                 panel_rows,
+                panel_highlight: if self.panel == Panel::Tabs {
+                    tab_search_highlight_row(
+                        &self.tab_search_ids,
+                        self.tab_search_highlight,
+                    )
+                } else {
+                    None
+                },
                 downloads_active: self.downloads.iter().filter(|d| d.state == "jalan").count(),
                 scale: self.scale,
                 // Saran hanya buat tab normal yang sama dengan
@@ -8941,6 +9034,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             tab_search_query: String::new(),
             tab_search_indices: Vec::new(),
             tab_search_ids: Vec::new(),
+            tab_search_highlight: None,
             reader_doc: None,
             reader_tab: None,
             reader_url: String::new(),
@@ -9937,7 +10031,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 // pertama (native juga sudah memetakannya
                 // ke PanelRow(0)).
                 if app.panel == Panel::Tabs {
-                    app.click_tab_search_row(window, 0, w, h);
+                    app.enter_tab_search(window, w, h);
                 } else {
                     app.navigate_active(window, &url, w, h);
                 }
@@ -10007,6 +10101,16 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 native::end_reading_search();
             }
             Action::ReadingSearchCancel => app.clear_reading_search(),
+            Action::TabSearchMove(down) => {
+                if app.panel == Panel::Tabs {
+                    app.move_tab_search_highlight(down);
+                }
+            }
+            Action::TabSearchEnter => {
+                if app.panel == Panel::Tabs {
+                    app.enter_tab_search(window, w, h);
+                }
+            }
             Action::AddressEdited(text) => app.address_edited(&text),
         }
     }

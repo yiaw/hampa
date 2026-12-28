@@ -122,6 +122,15 @@ pub enum Action {
     /// saringan, panel kembali penuh tanpa navigasi
     /// dan tanpa mengubah daftar bacaan apa pun.
     ReadingSearchCancel,
+    /// Panah atas/bawah di kolom cari tab: hanya sorotan
+    /// hasil yang pindah (true = bawah), fokus dan teks
+    /// tetap di kolom cari, tab tidur tidak dibangunkan
+    /// (masukan Hathor/Frigg).
+    TabSearchMove(bool),
+    /// Enter di kolom cari tab: lompat ke tab yang sedang
+    /// disorot menurut id-nya, panel tutup; teks kueri
+    /// tidak pernah jadi navigasi (masukan Khonsu/Hathor).
+    TabSearchEnter,
     /// Teks kolom alamat berubah oleh pengguna (ketik, hapus,
     /// tempel, potong): main menghitung saran alamat lokal.
     /// Perubahan programatis tidak pernah mengirim ini.
@@ -177,6 +186,10 @@ pub struct Snap {
     pub panel: Panel,
     pub panel_title: String,
     pub panel_rows: Vec<(String, String)>,
+    /// Baris panel cari tab yang disorot panah atas/bawah;
+    /// None di panel lain atau hasil kosong. Main yang
+    /// memetakannya dari TabId yang disorot.
+    pub panel_highlight: Option<usize>,
     pub downloads_active: usize,
     pub scale: f64,
     /// Saran alamat maks 8 dari bookmark+riwayat profil
@@ -249,6 +262,7 @@ impl Default for Snap {
             panel: Panel::None,
             panel_title: String::new(),
             panel_rows: Vec::new(),
+            panel_highlight: None,
             downloads_active: 0,
             scale: 1.0,
             suggestions: Vec::new(),
@@ -1006,7 +1020,7 @@ unsafe fn paint_panel(hdc: HDC, w: i32, h: i32, sh: &Shared, p: &Palette) {
         text(hdc, &r, if snap.lang_en { "Empty" } else { "Kosong" }, p.muted, DT_SINGLELINE | DT_VCENTER);
     }
     let rects = panel_row_rects(w, h, snap.panel_rows.len(), scale, import_row);
-    for ((main, sub), r0) in snap.panel_rows.iter().zip(rects.iter()) {
+    for (row, ((main, sub), r0)) in snap.panel_rows.iter().zip(rects.iter()).enumerate() {
         let r = &RECT { top: r0.top - scroll, bottom: r0.bottom - scroll, ..*r0 };
         if r.bottom < CHROME_H + s(scale, 100) {
             continue;
@@ -1014,7 +1028,10 @@ unsafe fn paint_panel(hdc: HDC, w: i32, h: i32, sh: &Shared, p: &Palette) {
         if r.top >= h {
             break;
         }
-        if in_rect(r, hover.0, hover.1) {
+        // Baris tersorot panah panel cari tab digambar
+        // kartu yang sama seperti hover, jadi tujuan
+        // Enter terlihat walau fokus tetap di kolom cari.
+        if in_rect(r, hover.0, hover.1) || snap.panel_highlight == Some(row) {
             let card = RECT { left: r.left - s(scale, 6), top: r.top + s(scale, 1), right: r.right + s(scale, 6), bottom: r.bottom - s(scale, 1) };
             round_card(hdc, &card, p.field, p.line);
         }
@@ -2120,6 +2137,24 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
     if msg == WM_KEYDOWN && matches!(wparam as u32, 0x26 | 0x28)
         && !ctrl_down() && !alt_down() && !shift_down() && !meta_down()
     {
+        // Panel cari tab: panah hanya memindah sorotan
+        // hasil, fokus dan teks kueri tetap di kolom ini,
+        // tab yang disorot tidak dibangunkan (Hathor/Frigg).
+        let tab_search = SHARED.with(|cell| {
+            cell.borrow().as_ref().map(|sh| {
+                sh.snap.panel == Panel::Tabs
+                    && !sh.find_mode
+                    && sh.rename_mode.is_none()
+                    && !sh.bookmark_edit
+                    && !sh.bookmark_search
+                    && !sh.history_search
+                    && !sh.reading_search
+            }).unwrap_or(false)
+        });
+        if tab_search {
+            push_action(Action::TabSearchMove(wparam as u32 == 0x28));
+            return 0;
+        }
         // Panah atas/bawah memilih saran, memutar konsisten:
         // teks ketikan asli -> saran 1..n -> kembali ke teks
         // asli. Pratinjau URL pilihan di kolom alamat tanpa
@@ -2206,11 +2241,11 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
                     push_action(Action::ReadingSearchApply);
                     return 0;
                 }
-                // Enter di panel cari tab memilih hasil
-                // pertama (baris 0), tidak pernah menavigasi
-                // ke teks kueri. Hasil kosong baris 0-nya
-                // baris "tidak ada tab cocok" dan main
-                // mengabaikannya, panel tetap terbuka.
+                // Enter di panel cari tab lompat ke tab
+                // yang disorot (awal: hasil pertama) menurut
+                // id-nya dan panel tutup, tidak pernah
+                // menavigasi ke teks kueri. Hasil kosong:
+                // main mengabaikannya, panel tetap terbuka.
                 let tab_search = SHARED.with(|cell| {
                     cell.borrow().as_ref().map(|sh| {
                         sh.snap.panel == Panel::Tabs
@@ -2224,7 +2259,7 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
                 });
                 if tab_search {
                     hide_suggestions(true);
-                    push_action(Action::PanelRow(0));
+                    push_action(Action::TabSearchEnter);
                     return 0;
                 }
                 // Enter dengan saran terpilih membuka saran
@@ -2603,6 +2638,9 @@ pub fn take_actions() -> Vec<Action> {
 pub fn sync(hwnd_isize: isize, snap: Snap) {
     unsafe {
         let hwnd = hwnd_isize as HWND;
+        let mut client = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        GetClientRect(hwnd, &mut client);
+        let client_h = client.bottom - client.top;
         // Borrow dilepas sebelum panggilan Win32 apa pun:
         // SetWindowText memicu edit_proc secara reentrant.
         let got = SHARED.with(|cell| {
@@ -2651,6 +2689,30 @@ pub fn sync(hwnd_isize: isize, snap: Snap) {
                     && !sh.bookmark_edit;
                 if panel_changed {
                     sh.panel_scroll = 0;
+                }
+                // Sorotan panah panel cari tab selalu
+                // terlihat: gulir seperlunya saja mengikuti
+                // baris tersorot (geometri panel_row_rects
+                // tanpa baris tombol: atas CHROME_H+64,
+                // tinggi baris 40, semua diskalakan). Hanya
+                // saat baris sorotan berubah, supaya gulir
+                // roda mouse tidak dilawan sync berikutnya.
+                if snap.panel == Panel::Tabs
+                    && (panel_changed
+                        || sh.snap.panel_highlight != snap.panel_highlight)
+                {
+                    if let Some(row) = snap.panel_highlight {
+                        let scale = snap.scale;
+                        let top = CHROME_H + s(scale, 64) + row as i32 * s(scale, 40);
+                        let bottom = top + s(scale, 40);
+                        let view_top = CHROME_H + s(scale, 64);
+                        if top - sh.panel_scroll < view_top {
+                            sh.panel_scroll = top - view_top;
+                        } else if bottom - sh.panel_scroll > client_h {
+                            sh.panel_scroll = bottom - client_h;
+                        }
+                        sh.panel_scroll = sh.panel_scroll.max(0);
+                    }
                 }
                 // Panel terbuka juga menutup daftar dan
                 // mematikannya, tidak muncul lagi saat panel
