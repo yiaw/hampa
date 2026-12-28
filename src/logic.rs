@@ -2685,6 +2685,105 @@ pub fn copyable_address(url: &str) -> Option<&str> {
     ada_isi.then_some(url)
 }
 
+/// Batas judul pada salinan judul+alamat, dalam char.
+/// Judul lebih panjang dipotong dan diakhiri … supaya
+/// penerima tahu judulnya tidak utuh; alamat tidak pernah
+/// dipotong.
+pub const COPY_TITLE_MAX_CHARS: usize = 300;
+
+/// Judul bersih buat salinan judul+alamat (menu, tanpa
+/// shortcut): karakter kontrol dan baris baru diratakan
+/// jadi spasi, spasi beruntun dirapatkan, ujung dipangkas,
+/// dan karakter pengarah teks tersembunyi (bidi) dibuang
+/// supaya judul tidak bisa menyisipkan baris alamat palsu
+/// atau menipu arah bacaan. Emoji dan teks RTL dipertahankan
+/// apa adanya. Hasil kosong berarti tidak ada judul yang
+/// layak disalin.
+pub fn clean_copy_title(title: &str) -> String {
+    let mut out = String::new();
+    let mut pending_space = false;
+    for c in title.chars() {
+        // Pengarah teks tersembunyi dibuang, bukan jadi spasi:
+        // LRM/RLM/ALM, embedding/override bidi, isolate bidi,
+        // dan BOM. ZWJ (U+200D) dipertahankan buat emoji gabungan.
+        if matches!(
+            c,
+            '\u{200e}' | '\u{200f}' | '\u{061c}' | '\u{202a}'..='\u{202e}'
+                | '\u{2066}'..='\u{2069}' | '\u{feff}'
+        ) {
+            continue;
+        }
+        if c.is_control() || c.is_whitespace() {
+            pending_space = !out.is_empty();
+            continue;
+        }
+        if pending_space {
+            out.push(' ');
+            pending_space = false;
+        }
+        out.push(c);
+    }
+    if out.chars().count() <= COPY_TITLE_MAX_CHARS {
+        return out;
+    }
+    // Potong ke batas char, mundur dari tengah rangkaian
+    // emoji/tanda gabung supaya tidak membelahnya, lalu
+    // akhiri … sebagai tanda jujur judul dipotong.
+    let chars: Vec<char> = out.chars().collect();
+    let mut cut = COPY_TITLE_MAX_CHARS - 1;
+    while cut > 0 {
+        let next = chars[cut];
+        let prev = chars[cut - 1];
+        let joins_next = matches!(next, '\u{200d}' | '\u{fe0e}' | '\u{fe0f}'
+            | '\u{1f3fb}'..='\u{1f3ff}' | '\u{0300}'..='\u{036f}');
+        if joins_next || prev == '\u{200d}' {
+            cut -= 1;
+        } else {
+            break;
+        }
+    }
+    let mut truncated: String = chars[..cut].iter().collect();
+    while truncated.ends_with(' ') {
+        truncated.pop();
+    }
+    truncated.push('…');
+    truncated
+}
+
+/// Teks salinan menu "Salin judul dan alamat": dua baris,
+/// judul bersih lalu alamat persis apa adanya (termasuk
+/// query/fragment, karena klik eksplisit user). Judul
+/// kosong/spasi saja menghasilkan alamat saja satu baris,
+/// tanpa teks pengganti. Alamat yang tidak boleh disalin
+/// (copyable_address None: beranda, about:, data:,
+/// javascript:, internal lain) menghasilkan None, jadi
+/// clipboard lama tidak ditimpa.
+pub fn copy_title_address_text(title: &str, url: &str) -> Option<String> {
+    let address = copyable_address(url)?;
+    let title = clean_copy_title(title);
+    if title.is_empty() {
+        Some(address.to_string())
+    } else {
+        Some(format!("{title}\n{address}"))
+    }
+}
+
+/// Keadaan menu "Salin judul dan alamat" tab aktif:
+/// "ok" bila alamatnya boleh disalin (termasuk tab tidur
+/// dan tab privat/sekali pakai, dari judul+alamat di
+/// memori tab tanpa membangunkan), "home" buat beranda
+/// native, "invalid" buat about:/data:/javascript:/internal
+/// lain. Selain ok item menu nonaktif berlabel alasannya.
+pub fn copy_title_address_state(url: &str) -> &'static str {
+    if url == HOME_URL {
+        "home"
+    } else if copyable_address(url).is_some() {
+        "ok"
+    } else {
+        "invalid"
+    }
+}
+
 /// Tujuan kursor lompat per kata di editor teks (Alt+Left/
 /// Alt+Right di kolom alamat/ganti nama grup/cari): kiri ke
 /// awal kata sebelumnya, kanan ke awal kata berikutnya. Kata
@@ -7069,6 +7168,72 @@ mod tests {
         assert_eq!(copyable_address("file:"), None);
         // draft kolom alamat tanpa skema bukan alamat committed
         assert_eq!(copyable_address("contoh.id/belum-enter"), None);
+    }
+    #[test]
+    fn salin_judul_dan_alamat_dua_baris() {
+        // judul baris pertama, alamat persis baris kedua
+        // termasuk query/fragment, tanpa label apa pun
+        assert_eq!(
+            copy_title_address_text("Halaman Contoh", "https://contoh.id/a?b=1#c"),
+            Some("Halaman Contoh\nhttps://contoh.id/a?b=1#c".to_string())
+        );
+        assert_eq!(
+            copy_title_address_text("Dokumen", "file:///C:/dokumen/a.html"),
+            Some("Dokumen\nfile:///C:/dokumen/a.html".to_string())
+        );
+        // judul kosong/spasi saja: alamat saja satu baris,
+        // tanpa teks pengganti
+        assert_eq!(
+            copy_title_address_text("", "https://contoh.id/"),
+            Some("https://contoh.id/".to_string())
+        );
+        assert_eq!(
+            copy_title_address_text("  \t \n ", "https://contoh.id/"),
+            Some("https://contoh.id/".to_string())
+        );
+        // alamat tidak boleh disalin: tidak ada teks sama
+        // sekali, clipboard lama tidak ditimpa
+        for url in [HOME_URL, "about:blank", "data:text/html,halo", "javascript:alert(1)", ""] {
+            assert_eq!(copy_title_address_text("Judul", url), None, "{url}");
+        }
+        // keadaan menu mengikuti alamat yang sama
+        assert_eq!(copy_title_address_state("https://contoh.id/"), "ok");
+        assert_eq!(copy_title_address_state("file:///C:/a.html"), "ok");
+        assert_eq!(copy_title_address_state(HOME_URL), "home");
+        assert_eq!(copy_title_address_state("about:blank"), "invalid");
+        assert_eq!(copy_title_address_state("data:text/html,halo"), "invalid");
+        assert_eq!(copy_title_address_state("javascript:alert(1)"), "invalid");
+    }
+    #[test]
+    fn salin_judul_dibersihkan_tanpa_mengubah_alamat() {
+        // baris baru/tab/kontrol diratakan jadi satu spasi,
+        // jadi judul tidak bisa menyisipkan baris alamat palsu
+        assert_eq!(
+            copy_title_address_text(
+                "Judul\r\nhttps://palsu.example/\t\u{0007}  akhir",
+                "https://contoh.id/asli"
+            ),
+            Some("Judul https://palsu.example/ akhir\nhttps://contoh.id/asli".to_string())
+        );
+        // pengarah teks tersembunyi dibuang, spasi ujung dipangkas
+        assert_eq!(clean_copy_title("  \u{202e}abc\u{2066} def\u{200f}  "), "abc def");
+        // emoji (termasuk gabungan ZWJ) dan teks RTL dipertahankan
+        assert_eq!(
+            copy_title_address_text("Keluarga 👨‍👩‍👧 مرحبا بالعالم 🎉", "https://contoh.id/"),
+            Some("Keluarga 👨‍👩‍👧 مرحبا بالعالم 🎉\nhttps://contoh.id/".to_string())
+        );
+        // judul sangat panjang dipotong ke batas char dengan
+        // tanda … jujur; alamat tetap utuh persis
+        let long_title = "a".repeat(400);
+        let text = copy_title_address_text(&long_title, "https://contoh.id/a?token=x#y")
+            .expect("alamat sah");
+        let (title_line, address_line) = text.split_once('\n').expect("dua baris");
+        assert_eq!(title_line.chars().count(), COPY_TITLE_MAX_CHARS);
+        assert!(title_line.ends_with('…'));
+        assert_eq!(address_line, "https://contoh.id/a?token=x#y");
+        // tepat di batas tidak dipotong dan tanpa …
+        let exact = "b".repeat(COPY_TITLE_MAX_CHARS);
+        assert_eq!(clean_copy_title(&exact), exact);
     }
     #[test]
     fn lompat_kata_editor_teks() {

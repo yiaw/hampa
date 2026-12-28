@@ -193,6 +193,12 @@ pub struct Snap {
     /// Grup tertutup terakhir yang bisa dipulihkan utuh:
     /// "nama\tjumlah", kosong bila tidak ada. Memori saja.
     pub closed_group: String,
+    /// Keadaan menu "Salin judul dan alamat" tab aktif:
+    /// "ok", "home", atau "invalid"
+    /// (logic::copy_title_address_state). Selain ok item
+    /// menu nonaktif berlabel alasannya; tab tidur dan
+    /// tab privat/sekali pakai yang alamatnya sah tetap ok.
+    pub copy_title_address: String,
 }
 
 impl Default for Snap {
@@ -220,6 +226,7 @@ impl Default for Snap {
             screenshot_save: "invalid".to_string(),
             open_private: "invalid".to_string(),
             closed_group: String::new(),
+            copy_title_address: "invalid".to_string(),
         }
     }
 }
@@ -1175,7 +1182,22 @@ fn open_private_label(lang_en: bool, state: &str) -> String {
     }
 }
 
-unsafe fn show_menu(hwnd: HWND, x: i32, y: i32, lang_en: bool, close_others: usize, close_right: usize, group_items: Vec<(String, String)>, reading_add: &str, pdf_save: &str, screenshot_save: &str, open_private: &str, closed_group: &str) {
+/// Label menu salin judul dan alamat: polos bila alamat
+/// tab aktif boleh disalin, beralasan jujur (dan nonaktif)
+/// bila beranda atau alamat internal yang tidak bisa
+/// disalin. Tanpa shortcut keyboard, menu saja.
+fn copy_title_address_label(lang_en: bool, state: &str) -> String {
+    match (lang_en, state) {
+        (true, "home") => "Copy title and address (home page has no web address)".into(),
+        (false, "home") => "Salin judul dan alamat (beranda tidak punya alamat web)".into(),
+        (true, "ok") => "Copy title and address".into(),
+        (false, "ok") => "Salin judul dan alamat".into(),
+        (true, _) => "Copy title and address (this address cannot be copied)".into(),
+        (false, _) => "Salin judul dan alamat (alamat ini tidak bisa disalin)".into(),
+    }
+}
+
+unsafe fn show_menu(hwnd: HWND, x: i32, y: i32, lang_en: bool, close_others: usize, close_right: usize, group_items: Vec<(String, String)>, reading_add: &str, pdf_save: &str, screenshot_save: &str, open_private: &str, closed_group: &str, copy_title_address: &str) {
     let menu = CreatePopupMenu();
     // Label tutup massal menyebut jumlah persis yang akan
     // tertutup (Baldur); nol target itemnya tidak ditampilkan.
@@ -1225,6 +1247,7 @@ unsafe fn show_menu(hwnd: HWND, x: i32, y: i32, lang_en: bool, close_others: usi
             ("Reload bypassing cache\tCtrl+Shift+R".into(), "hardReload".into(), 24, true),
             ("Stop loading\tEsc".into(), "stop".into(), 25, true),
             ("Copy address\tCtrl+Shift+C".into(), "copyAddress".into(), 26, true),
+            (copy_title_address_label(lang_en, copy_title_address), "copyTitleAddress".into(), 210, copy_title_address == "ok"),
             ("Paste and go\tCtrl+Shift+V".into(), "pasteGo".into(), 29, true),
             ("View source\tCtrl+U".into(), "viewSource".into(), 20, true),
             ("Mute tab\tCtrl+M".into(), "mute".into(), 17, true),
@@ -1266,6 +1289,7 @@ unsafe fn show_menu(hwnd: HWND, x: i32, y: i32, lang_en: bool, close_others: usi
             ("Muat ulang lewati cache\tCtrl+Shift+R".into(), "hardReload".into(), 24, true),
             ("Hentikan muatan\tEsc".into(), "stop".into(), 25, true),
             ("Salin alamat\tCtrl+Shift+C".into(), "copyAddress".into(), 26, true),
+            (copy_title_address_label(lang_en, copy_title_address), "copyTitleAddress".into(), 210, copy_title_address == "ok"),
             ("Tempel dan jalan\tCtrl+Shift+V".into(), "pasteGo".into(), 29, true),
             ("Lihat sumber\tCtrl+U".into(), "viewSource".into(), 20, true),
             ("Bisukan tab\tCtrl+M".into(), "mute".into(), 17, true),
@@ -1288,9 +1312,9 @@ unsafe fn show_menu(hwnd: HWND, x: i32, y: i32, lang_en: bool, close_others: usi
     // baca, 201 picture-in-picture, 202 info keamanan
     // situs, 203 izin situs, 204 tambah daftar bacaan,
     // 205 daftar bacaan, 206 simpan PDF, 207 tangkapan
-    // layar PNG, dan 208 buka di tab privat jauh di atas
-    // jangkauan grup
-    // dinamis).
+    // layar PNG, 208 buka di tab privat, 209 pulihkan grup
+    // tertutup, dan 210 salin judul dan alamat jauh di atas
+    // jangkauan grup dinamis).
     for (i, (label, action)) in group_items.into_iter().enumerate() {
         items.push((label, action, 31 + i as u32, true));
     }
@@ -1467,7 +1491,7 @@ unsafe fn on_click(hwnd: HWND, x: i32, y: i32) {
                                     ));
                                 }
                             }
-                            show_menu(hwnd, r.left, r.bottom, snap.lang_en, count(false), count(true), group_items, &snap.reading_add, &snap.pdf_save, &snap.screenshot_save, &snap.open_private, &snap.closed_group)
+                            show_menu(hwnd, r.left, r.bottom, snap.lang_en, count(false), count(true), group_items, &snap.reading_add, &snap.pdf_save, &snap.screenshot_save, &snap.open_private, &snap.closed_group, &snap.copy_title_address)
                         }
                     }
                     _ => {}

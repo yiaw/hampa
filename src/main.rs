@@ -2283,6 +2283,74 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             }
         }
 
+        /// Keadaan menu "Salin judul dan alamat" tab aktif
+        /// buat label menu: dari alamat tab di memori, jadi
+        /// tab tidur yang alamatnya sah tetap ok tanpa
+        /// dibangunkan.
+        fn copy_title_address_state_active(&self) -> &'static str {
+            match self.tabs.get(self.active) {
+                Some(tab) => copy_title_address_state(&tab.url),
+                None => "invalid",
+            }
+        }
+
+        /// Salin judul dan alamat tab aktif (menu saja, tanpa
+        /// shortcut): dua baris, judul bersih lalu alamat
+        /// persis apa adanya termasuk query/fragment, lewat
+        /// jalur clipboard in-process yang sama dengan salin
+        /// alamat. Judul kosong menyalin alamat saja. Judul
+        /// dan alamat diambil dari memori tab (webview hidup
+        /// ditanya Source-nya sesudah redirect, seperti salin
+        /// alamat), tab tidur tidak dibangunkan, nol proses/
+        /// renderer/fetch baru. Tab privat dan sekali pakai
+        /// boleh menyalin atas klik eksplisit ini, tapi hasil
+        /// salinan tidak dicatat ke riwayat, sesi, log, atau
+        /// disk apa pun. Beranda dan alamat internal tidak
+        /// menyalin apa-apa (item menu nonaktif beralasan);
+        /// kegagalan clipboard dilaporkan jujur lewat toast
+        /// tanpa memuat judul/alamat.
+        fn copy_title_address_active(&self) {
+            let en = self.store.settings.lang == "en";
+            let Some(tab) = self.tabs.get(self.active) else { return };
+            let candidate = tab
+                .view
+                .as_ref()
+                .and_then(|view| view.url().ok())
+                .unwrap_or_else(|| tab.url.clone());
+            let Some(text) = copy_title_address_text(&tab.title, &candidate) else {
+                native::show_toast(
+                    self.hwnd,
+                    if en {
+                        "Failed to copy title and address"
+                    } else {
+                        "Gagal menyalin judul dan alamat"
+                    },
+                );
+                return;
+            };
+            let title_included = !clean_copy_title(&tab.title).is_empty();
+            if native::copy_to_clipboard(self.hwnd, &text) {
+                native::show_toast(
+                    self.hwnd,
+                    match (en, title_included) {
+                        (true, true) => "Title and address copied. Check before sharing.",
+                        (false, true) => "Judul dan alamat disalin. Periksa sebelum membagikan.",
+                        (true, false) => "Address copied",
+                        (false, false) => "Alamat tersalin",
+                    },
+                );
+            } else {
+                native::show_toast(
+                    self.hwnd,
+                    if en {
+                        "Failed to copy title and address"
+                    } else {
+                        "Gagal menyalin judul dan alamat"
+                    },
+                );
+            }
+        }
+
         /// Tempel dan jalan (Ctrl+Shift+V/menu, Athena/Baldur/
         /// Surtur): baca teks clipboard Windows, klasifikasikan
         /// persis address bar, buka tab baru tepat sesudah tab
@@ -7009,6 +7077,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 pdf_save: self.pdf_save_state_active().to_string(),
                 screenshot_save: self.screenshot_save_state_active().to_string(),
                 open_private: self.open_private_state_active().to_string(),
+                copy_title_address: self.copy_title_address_state_active().to_string(),
                 closed_group: self
                     .closed_groups
                     .last()
@@ -8479,6 +8548,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             "back" => app.history_nav_active(true),
             "forward" => app.history_nav_active(false),
             "copyAddress" => app.copy_address_active(),
+            "copyTitleAddress" => app.copy_title_address_active(),
             "pasteGo" => app.paste_go_active(window, w, h),
             "viewSource" => app.view_source_active(window, w, h),
             "reload" => app.reload_active(false),
