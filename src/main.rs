@@ -1373,6 +1373,19 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
         bookmark_search_active: bool,
         bookmark_search_indices: Vec<usize>,
         bookmark_search_keys: Vec<(String, String)>,
+        /// Saring riwayat panel Riwayat: kata kunci,
+        /// apakah kolom alamat sedang jadi kolom cari,
+        /// dan peta posisi hasil render terakhir ke
+        /// indeks entri asli + pasangan judul/alamat
+        /// yang terlihat buat cek baris basi. Memori
+        /// saja: tidak pernah masuk disk/log/riwayat/
+        /// sesi/saran alamat, dibersihkan saat panel
+        /// ditutup/diganti dan saat profil diganti.
+        /// Saringan tetap berlaku sesudah Enter.
+        history_search_query: String,
+        history_search_active: bool,
+        history_search_indices: Vec<usize>,
+        history_search_keys: Vec<(String, String)>,
         /// Pilihan urutan panel Bookmark sedang dibuka.
         /// Memori saja; pilihan urutannya sendiri
         /// tersimpan per profil di settings profil aktif
@@ -2633,6 +2646,14 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             native::end_bookmark_search();
         }
 
+        fn clear_history_search(&mut self) {
+            self.history_search_query.clear();
+            self.history_search_active = false;
+            self.history_search_indices.clear();
+            self.history_search_keys.clear();
+            native::end_history_search();
+        }
+
         fn clear_reader(&mut self) {
             self.reader_doc = None;
             self.reader_tab = None;
@@ -2658,6 +2679,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             if self.panel == Panel::Tabs && panel != Panel::Tabs {
                 self.clear_tab_search();
                 self.clear_bookmark_search();
+                self.clear_history_search();
             }
             if self.panel == Panel::Reader && panel != Panel::Reader {
                 self.clear_reader();
@@ -2679,6 +2701,14 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 // memori; tidak pernah dibawa antar panel.
                 self.clear_bookmark_search();
             }
+            if self.panel != panel
+                && (self.panel == Panel::History || panel == Panel::History)
+            {
+                // Masuk panel Riwayat mulai tanpa saringan,
+                // keluar panel saringan dibersihkan dari
+                // memori; tidak pernah dibawa antar panel.
+                self.clear_history_search();
+            }
             self.panel = panel;
         }
 
@@ -2696,6 +2726,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             self.clear_site_info();
             self.clear_tab_search();
             self.clear_bookmark_search();
+            self.clear_history_search();
             self.clear_suggestions();
             let Some(tab) = self.tabs.get(self.active) else {
                 self.reader_unavailable = true;
@@ -2778,6 +2809,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             self.clear_site_info();
             self.clear_tab_search();
             self.clear_bookmark_search();
+            self.clear_history_search();
             self.clear_suggestions();
             self.clear_reader();
             let Some(tab) = self.tabs.get(self.active) else {
@@ -2909,6 +2941,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             self.dismiss_permission_asks();
             self.clear_tab_search();
             self.clear_bookmark_search();
+            self.clear_history_search();
             self.clear_suggestions();
             self.clear_reader();
             self.clear_site_info();
@@ -3071,6 +3104,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             self.dismiss_permission_asks();
             self.clear_tab_search();
             self.clear_bookmark_search();
+            self.clear_history_search();
             self.clear_suggestions();
             self.clear_reader();
             self.clear_site_info();
@@ -3147,6 +3181,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             self.close_panel();
             self.clear_tab_search();
             self.clear_bookmark_search();
+            self.clear_history_search();
             self.clear_suggestions();
             // Panel tertutup dan halaman tampil lagi sebelum
             // script jalan, biar video yang dipilih memang
@@ -3536,6 +3571,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             self.clear_suggestions();
             self.clear_tab_search();
             self.clear_bookmark_search();
+            self.clear_history_search();
             self.clear_reader();
             self.clear_site_info();
             self.panel = Panel::Tabs;
@@ -3615,6 +3651,18 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 self.bookmark_search_query = text
                     .chars()
                     .take(MAX_BOOKMARK_SEARCH_QUERY_CHARS)
+                    .collect();
+                self.clear_suggestions();
+                return;
+            }
+            // Kolom cari riwayat: ketikan menyaring panel
+            // Riwayat profil aktif di memori, bukan saran
+            // alamat dan tidak pernah menavigasi/mencari
+            // internet. Kata kunci maks 200 karakter.
+            if self.panel == Panel::History && self.history_search_active {
+                self.history_search_query = text
+                    .chars()
+                    .take(MAX_HISTORY_SEARCH_QUERY_CHARS)
                     .collect();
                 self.clear_suggestions();
                 return;
@@ -3775,6 +3823,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 .collect();
             self.store.bookmark_tabs(&tabs);
             self.clear_bookmark_search();
+            self.clear_history_search();
             self.set_panel(Panel::Bookmarks);
         }
 
@@ -3950,6 +3999,96 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                                 format!("{}://{rest}", scheme.to_ascii_lowercase())
                             }
                             None => bookmark.url.clone(),
+                        };
+                        self.navigate_active(window, &url, w, h);
+                    } else {
+                        native::show_toast(
+                            self.hwnd,
+                            if self.store.settings.lang == "en" {
+                                "This link cannot be opened"
+                            } else {
+                                "Tautan ini tidak bisa dibuka"
+                            },
+                        );
+                    }
+                }
+            }
+        }
+
+        /// Klik baris panel Riwayat: baris 0 "Cari
+        /// riwayat" mengubah kolom alamat jadi kolom
+        /// cari (ketikan menyaring langsung, Enter
+        /// selesai, Esc keluar saringan), baris "Hapus
+        /// saringan" selama saringan aktif, lalu satu
+        /// baris per hasil. Hasil membuka di tab aktif
+        /// yang sama seperti klik riwayat biasa dan
+        /// menutup panel, tidak pernah tab baru
+        /// diam-diam. Baris hasil dipetakan ke indeks
+        /// entri asli render terakhir dan pasangan
+        /// judul/alamatnya dicek, jadi membuka hasil
+        /// tersaring selalu mengenai entri yang terlihat
+        /// itu. Alamat divalidasi ulang saat dibuka:
+        /// entri hasil edit tangan berskema berbahaya
+        /// atau beruserinfo tidak pernah dinavigasikan.
+        /// Panel ini tidak punya hapus per entri; hapus
+        /// semua riwayat tetap di Pengaturan.
+        fn click_history_row(
+            &mut self,
+            window: &tao::window::Window,
+            row: usize,
+            w: f64,
+            h: f64,
+        ) {
+            let filter_active = !self.history_search_query.trim().is_empty();
+            let Some(kind) = history_panel_row(
+                row,
+                self.history_search_indices.len(),
+                filter_active,
+            ) else {
+                return;
+            };
+            match kind {
+                HistoryPanelRow::Search => {
+                    self.clear_suggestions();
+                    self.history_search_active = true;
+                    let query = self.history_search_query.clone();
+                    native::begin_history_search(&query);
+                }
+                HistoryPanelRow::ClearFilter => {
+                    // Kembali daftar penuh tanpa navigasi
+                    // dan tanpa mengubah riwayat apa pun.
+                    self.clear_history_search();
+                }
+                HistoryPanelRow::Empty => {}
+                HistoryPanelRow::Open(pos) => {
+                    let (Some(&index), Some((title, url))) = (
+                        self.history_search_indices.get(pos),
+                        self.history_search_keys.get(pos),
+                    ) else {
+                        return;
+                    };
+                    let refs: Vec<(&str, &str)> = self
+                        .store
+                        .history
+                        .iter()
+                        .map(|x| (x.title.as_str(), x.url.as_str()))
+                        .collect();
+                    let Some(index) =
+                        resolve_history_index(&refs, index, title, url)
+                    else {
+                        return;
+                    };
+                    let entry = self.store.history[index].clone();
+                    if reading_list_url_ok(&entry.url) {
+                        // Skema huruf besar (edit tangan)
+                        // tetap dibuka sebagai alamat, bukan
+                        // pencarian. Navigasi menutup panel
+                        // dan membersihkan saringan.
+                        let url = match entry.url.split_once("://") {
+                            Some((scheme, rest)) => {
+                                format!("{}://{rest}", scheme.to_ascii_lowercase())
+                            }
+                            None => entry.url.clone(),
                         };
                         self.navigate_active(window, &url, w, h);
                     } else {
@@ -4372,15 +4511,132 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                     }
                     (title, rows)
                 }
-                Panel::History => (
-                    if en { "History" } else { "Riwayat" }.into(),
-                    self.store
+                Panel::History => {
+                    // Baris "Cari riwayat" di atas daftar,
+                    // baris "Hapus saringan" selama
+                    // saringan aktif, lalu hasil kronologis
+                    // terbaru dulu. Saringan hanya riwayat
+                    // profil aktif di memori (privat/sekali
+                    // pakai tidak pernah masuk riwayat):
+                    // urutan dan isi tersimpan tidak
+                    // berubah, hasil tersaring ditampilkan
+                    // maks 200 terbaru dengan hitungan
+                    // jujur, tanpa saringan daftar penuh.
+                    // Peta posisi hasil ke indeks asli +
+                    // pasangan judul/alamat disimpan buat
+                    // klik render ini. Judul kosong tampil
+                    // host+path alamatnya.
+                    let plain = |t: &str| t.replace('&', "&&");
+                    let title = match (self.history_search_active, en) {
+                        (true, true) => {
+                            "Search history \u{b7} Type a history title or address \u{b7} Enter Done \u{b7} Esc Clear filter".into()
+                        }
+                        (true, false) => {
+                            "Cari riwayat \u{b7} Ketik judul atau alamat riwayat \u{b7} Enter Selesai \u{b7} Esc Hapus saringan".into()
+                        }
+                        (false, true) => "History".into(),
+                        (false, false) => "Riwayat".into(),
+                    };
+                    let refs: Vec<(&str, &str)> = self
+                        .store
                         .history
                         .iter()
-                        .rev()
-                        .map(|x| (x.title.clone(), x.url.clone()))
-                        .collect(),
-                ),
+                        .map(|x| (x.title.as_str(), x.url.as_str()))
+                        .collect();
+                    let hasil = filter_history(&refs, &self.history_search_query);
+                    self.history_search_indices = hasil.indices.clone();
+                    self.history_search_keys = hasil
+                        .indices
+                        .iter()
+                        .map(|i| {
+                            let x = &self.store.history[*i];
+                            (x.title.clone(), x.url.clone())
+                        })
+                        .collect();
+                    let filter_active = !self.history_search_query.trim().is_empty();
+                    let count = if filter_active && hasil.total > hasil.indices.len() {
+                        if en {
+                            format!(
+                                "{} of {} match, narrow your keywords",
+                                format_grouped_count(hasil.indices.len(), en),
+                                format_grouped_count(hasil.total, en)
+                            )
+                        } else {
+                            format!(
+                                "{} dari {} cocok, persempit kata kunci",
+                                format_grouped_count(hasil.indices.len(), en),
+                                format_grouped_count(hasil.total, en)
+                            )
+                        }
+                    } else if en {
+                        format!(
+                            "{} {}",
+                            format_grouped_count(hasil.total, en),
+                            if hasil.total == 1 { "result" } else { "results" }
+                        )
+                    } else {
+                        format!("{} hasil", format_grouped_count(hasil.total, en))
+                    };
+                    let mut rows: Vec<(String, String)> = Vec::new();
+                    rows.push((
+                        if en { "Search history".into() } else { "Cari riwayat".into() },
+                        if filter_active {
+                            format!(
+                                "\u{201c}{}\u{201d} \u{b7} {count}",
+                                plain(self.history_search_query.trim())
+                            )
+                        } else if en {
+                            format!("Type a history title or address \u{b7} {count}")
+                        } else {
+                            format!("Ketik judul atau alamat riwayat \u{b7} {count}")
+                        },
+                    ));
+                    if filter_active {
+                        rows.push((
+                            if en { "Clear filter".into() } else { "Hapus saringan".into() },
+                            count.clone(),
+                        ));
+                    }
+                    if hasil.indices.is_empty() {
+                        rows.push(if filter_active {
+                            (
+                                if en {
+                                    format!(
+                                        "No history matches \u{201c}{}\u{201d}",
+                                        plain(self.history_search_query.trim())
+                                    )
+                                } else {
+                                    format!(
+                                        "Tidak ada riwayat yang cocok dengan \u{201c}{}\u{201d}",
+                                        plain(self.history_search_query.trim())
+                                    )
+                                },
+                                count,
+                            )
+                        } else {
+                            (
+                                if en {
+                                    "No history yet.".into()
+                                } else {
+                                    "Belum ada riwayat.".into()
+                                },
+                                if en {
+                                    "Pages you visit in this profile will appear here".into()
+                                } else {
+                                    "Halaman yang dikunjungi di profil ini akan tampil di sini".into()
+                                },
+                            )
+                        });
+                    }
+                    for i in &hasil.indices {
+                        let x = &self.store.history[*i];
+                        rows.push((
+                            plain(&history_display_title(&x.title, &x.url)),
+                            plain(&x.url),
+                        ));
+                    }
+                    (title, rows)
+                }
                 Panel::Downloads => {
                     let ops: Vec<_> = self.download_ops.borrow().clone();
                     (
@@ -5092,10 +5348,12 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
 
         fn cycle_setting(&mut self, row: usize) {
             if row == 8 {
-                // Ganti profil: saringan bookmark profil
-                // lama tidak dibawa (berlaku sesudah restart,
-                // kueri memang hanya di memori).
+                // Ganti profil: saringan bookmark dan
+                // riwayat profil lama tidak dibawa (berlaku
+                // sesudah restart, kueri memang hanya di
+                // memori).
                 self.clear_bookmark_search();
+                self.clear_history_search();
             }
             let mut apply_autofill = false;
             let s = &mut self.store.settings;
@@ -5585,6 +5843,10 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             bookmark_search_active: false,
             bookmark_search_indices: Vec::new(),
             bookmark_search_keys: Vec::new(),
+            history_search_query: String::new(),
+            history_search_active: false,
+            history_search_indices: Vec::new(),
+            history_search_keys: Vec::new(),
             bookmark_sort_open: false,
             favicon_cache: FaviconCache::default(),
             profile: profile_name(),
@@ -6007,6 +6269,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                     app.clear_suggestions();
                     app.clear_tab_search();
                     app.clear_bookmark_search();
+                    app.clear_history_search();
                     app.clear_reader();
                     app.clear_site_info();
                     app.panel = Panel::PermissionAsk;
@@ -6315,7 +6578,40 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                     app.clear_bookmark_search();
                     return;
                 }
+                // Kueri tidak pernah jadi navigasi, walau
+                // aksi Navigate sampai ke sini: anggap
+                // Enter selesai seperti BookmarkSearchApply.
+                Action::Navigate(_) => {
+                    app.bookmark_search_active = false;
+                    native::end_bookmark_search();
+                    return;
+                }
                 _ => app.clear_bookmark_search(),
+            }
+        }
+        // Sama buat kolom cari riwayat: ketikan, klik
+        // baris panel (cari/hapus/buka hasil), Enter
+        // selesai, dan Esc keluar saringan diteruskan;
+        // Esc jendela utama juga hanya keluar saringan;
+        // aksi lain apa pun membersihkan saringan dulu
+        // baru jalan, jadi kueri tidak pernah tertinggal
+        // jadi alamat.
+        if app.history_search_active {
+            match &action {
+                Action::AddressEdited(_)
+                | Action::PanelRow(_)
+                | Action::HistorySearchApply
+                | Action::HistorySearchCancel => {}
+                Action::Shortcut(a) if a == "stop" => {
+                    app.clear_history_search();
+                    return;
+                }
+                Action::Navigate(_) => {
+                    app.history_search_active = false;
+                    native::end_history_search();
+                    return;
+                }
+                _ => app.clear_history_search(),
             }
         }
         match action {
@@ -6349,18 +6645,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             }
             Action::PanelRow(i) => match app.panel {
                 Panel::Bookmarks => app.click_bookmark_row(window, i, w, h),
-                Panel::History => {
-                    let url = app
-                        .store
-                        .history
-                        .iter()
-                        .rev()
-                        .nth(i)
-                        .map(|x| x.url.clone());
-                    if let Some(url) = url {
-                        app.navigate_active(window, &url, w, h);
-                    }
-                }
+                Panel::History => app.click_history_row(window, i, w, h),
                 Panel::Downloads => app.click_download(i),
                 Panel::Settings => app.cycle_setting(i),
                 Panel::Extensions => app.toggle_extension_row(i),
@@ -6405,6 +6690,14 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 native::end_bookmark_search();
             }
             Action::BookmarkSearchCancel => app.clear_bookmark_search(),
+            Action::HistorySearchApply => {
+                // Selesai mengetik: saringan tetap
+                // berlaku, panel tetap terbuka, kolom
+                // alamat kembali ke URL tab aktif.
+                app.history_search_active = false;
+                native::end_history_search();
+            }
+            Action::HistorySearchCancel => app.clear_history_search(),
             Action::AddressEdited(text) => app.address_edited(&text),
         }
     }
@@ -6426,6 +6719,25 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             if action == "stop" {
                 app.clear_bookmark_search();
             }
+            return;
+        }
+        // Kolom cari riwayat memegang kolom alamat:
+        // shortcut halaman/menu tidak merebutnya. Esc
+        // hanya keluar saringan, panel kembali penuh.
+        if app.history_search_active {
+            if action == "stop" {
+                app.clear_history_search();
+            }
+            return;
+        }
+        // Saringan riwayat masih berlaku sesudah Enter:
+        // satu Esc keluar saringan dulu (panel tetap
+        // terbuka), Esc berikutnya menutup panel.
+        if action == "stop"
+            && app.panel == Panel::History
+            && !app.history_search_query.trim().is_empty()
+        {
+            app.clear_history_search();
             return;
         }
         // Saringan bookmark masih berlaku sesudah Enter:

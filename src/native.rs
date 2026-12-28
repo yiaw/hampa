@@ -97,6 +97,14 @@ pub enum Action {
     /// panel kembali penuh tanpa navigasi dan tanpa
     /// mengubah bookmark apa pun.
     BookmarkSearchCancel,
+    /// Enter di kolom cari riwayat: selesai mengetik,
+    /// saringan tetap berlaku dan panel tetap terbuka;
+    /// teks kueri tidak pernah jadi navigasi.
+    HistorySearchApply,
+    /// Esc di kolom cari riwayat: keluar saringan,
+    /// panel kembali penuh tanpa navigasi dan tanpa
+    /// mengubah riwayat apa pun.
+    HistorySearchCancel,
     /// Teks kolom alamat berubah oleh pengguna (ketik, hapus,
     /// tempel, potong): main menghitung saran alamat lokal.
     /// Perubahan programatis tidak pernah mengirim ini.
@@ -233,6 +241,12 @@ struct Shared {
     /// AddressEdited, Enter sebagai BookmarkSearchApply,
     /// dan Esc sebagai BookmarkSearchCancel.
     bookmark_search: bool,
+    /// True selama kolom alamat dipakai menyaring panel
+    /// Riwayat. Kueri dan hasil milik main; native hanya
+    /// menahan saran, meneruskan ketikan sebagai
+    /// AddressEdited, Enter sebagai HistorySearchApply,
+    /// dan Esc sebagai HistorySearchCancel.
+    history_search: bool,
     panel_scroll: i32,
     hover: (i32, i32),
     /// Umpan balik singkat di chrome native (mis. "Alamat
@@ -1597,7 +1611,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                             sh.suppress_edit_change,
                             sh.find_mode || sh.rename_mode.is_some() || sh.bookmark_edit,
                             sh.list,
-                            sh.snap.panel == Panel::Tabs || sh.bookmark_search,
+                            sh.snap.panel == Panel::Tabs || sh.bookmark_search || sh.history_search,
                         )
                     })
                 });
@@ -1611,7 +1625,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     }
                     let text = edit_text(lparam as HWND);
                     if tab_search {
-                        // Panel cari tab/bookmark: ketikan
+                        // Panel cari tab/bookmark/riwayat: ketikan
                         // menyaring daftar di main, bukan saran
                         // alamat. Daftar saran tidak pernah
                         // di-arm, kueri tidak disimpan di
@@ -1788,7 +1802,7 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
                 let got = SHARED.with(|cell| {
                     cell.borrow_mut().as_mut().and_then(|sh| {
                         if sh.find_mode || sh.rename_mode.is_some() || sh.bookmark_edit
-                            || sh.bookmark_search
+                            || sh.bookmark_search || sh.history_search
                             || sh.snap.suggestions.is_empty()
                         {
                             return None;
@@ -1839,6 +1853,17 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
                     push_action(Action::BookmarkSearchApply);
                     return 0;
                 }
+                // Enter di kolom cari riwayat selesai
+                // mengetik: saringan tetap berlaku, panel
+                // tetap terbuka, kueri tidak menavigasi.
+                let history_search = SHARED.with(|cell| {
+                    cell.borrow().as_ref().map(|sh| sh.history_search).unwrap_or(false)
+                });
+                if history_search {
+                    hide_suggestions(true);
+                    push_action(Action::HistorySearchApply);
+                    return 0;
+                }
                 // Enter di panel cari tab memilih hasil
                 // pertama (baris 0), tidak pernah menavigasi
                 // ke teks kueri. Hasil kosong baris 0-nya
@@ -1851,6 +1876,7 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
                             && sh.rename_mode.is_none()
                             && !sh.bookmark_edit
                             && !sh.bookmark_search
+                            && !sh.history_search
                     }).unwrap_or(false)
                 });
                 if tab_search {
@@ -1865,7 +1891,7 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
                 let chosen = SHARED.with(|cell| {
                     cell.borrow().as_ref().and_then(|sh| {
                         if sh.find_mode || sh.rename_mode.is_some() || sh.bookmark_edit
-                            || sh.bookmark_search
+                            || sh.bookmark_search || sh.history_search
                         {
                             return None;
                         }
@@ -1922,7 +1948,7 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
                 let saran = SHARED.with(|cell| {
                     cell.borrow().as_ref().and_then(|sh| {
                         if sh.find_mode || sh.rename_mode.is_some() || sh.bookmark_edit
-                            || sh.bookmark_search
+                            || sh.bookmark_search || sh.history_search
                         {
                             return None;
                         }
@@ -1946,6 +1972,16 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
                 });
                 if bookmark_search {
                     push_action(Action::BookmarkSearchCancel);
+                    return 0;
+                }
+                // Esc saat cari riwayat: keluar saringan,
+                // main membersihkan kueri dan panel kembali
+                // penuh; tidak ada navigasi/perubahan.
+                let history_search = SHARED.with(|cell| {
+                    cell.borrow().as_ref().map(|sh| sh.history_search).unwrap_or(false)
+                });
+                if history_search {
+                    push_action(Action::HistorySearchCancel);
                     return 0;
                 }
                 // Esc saat edit bookmark: batal eksplisit,
@@ -2177,6 +2213,7 @@ pub fn install(hwnd_isize: isize, scale: f64, wake: Box<dyn Fn()>) {
                 rename_mode: None,
                 bookmark_edit: false,
                 bookmark_search: false,
+                history_search: false,
                 panel_scroll: 0,
                 hover: (-1, -1),
                 toast: None,
@@ -2206,8 +2243,10 @@ pub fn sync(hwnd_isize: isize, snap: Snap) {
             let mut borrow = cell.borrow_mut();
             borrow.as_mut().map(|sh| {
                 let dark_changed = sh.snap.dark != snap.dark;
-                let editing_rename =
-                    sh.rename_mode.is_some() || sh.bookmark_edit || sh.bookmark_search;
+                let editing_rename = sh.rename_mode.is_some()
+                    || sh.bookmark_edit
+                    || sh.bookmark_search
+                    || sh.history_search;
                 // Ganti panel: gulir kembali ke atas, baris
                 // pertama panel baru tidak tersembunyi sisa
                 // gulir panel lama. Keluar dari panel cari
@@ -2223,9 +2262,16 @@ pub fn sync(hwnd_isize: isize, snap: Snap) {
                 if leaving_bookmark_search {
                     sh.bookmark_search = false;
                 }
+                let leaving_history_search = sh.history_search
+                    && sh.snap.panel == Panel::History
+                    && snap.panel != Panel::History;
+                if leaving_history_search {
+                    sh.history_search = false;
+                }
                 let restore_addr = ((sh.snap.panel == Panel::Tabs
                     && snap.panel != Panel::Tabs)
-                    || leaving_bookmark_search)
+                    || leaving_bookmark_search
+                    || leaving_history_search)
                     && !sh.find_mode
                     && sh.rename_mode.is_none()
                     && !sh.bookmark_edit;
@@ -2335,6 +2381,7 @@ pub fn begin_tab_search() {
             sh.rename_mode = None;
             sh.bookmark_edit = false;
             sh.bookmark_search = false;
+            sh.history_search = false;
             sh.suggest_query.clear();
             sh.suggest_sel = None;
             sh.suggest_armed = false;
@@ -2358,6 +2405,7 @@ pub fn set_find_mode() {
             sh.find_mode = true;
             sh.bookmark_edit = false;
             sh.bookmark_search = false;
+            sh.history_search = false;
             sh.edit
         })
     });
@@ -2383,6 +2431,7 @@ pub fn set_rename_mode(old: &str) {
             sh.find_mode = false;
             sh.bookmark_edit = false;
             sh.bookmark_search = false;
+            sh.history_search = false;
             sh.edit
         })
     });
@@ -2411,6 +2460,7 @@ pub fn set_bookmark_edit_mode(text: &str) {
             sh.find_mode = false;
             sh.rename_mode = None;
             sh.bookmark_search = false;
+            sh.history_search = false;
             sh.suggest_query.clear();
             sh.suggest_sel = None;
             sh.suggest_armed = false;
@@ -2458,6 +2508,7 @@ pub fn begin_bookmark_search(query: &str) {
         let mut borrow = cell.borrow_mut();
         borrow.as_mut().map(|sh| {
             sh.bookmark_search = true;
+            sh.history_search = false;
             sh.bookmark_edit = false;
             sh.find_mode = false;
             sh.rename_mode = None;
@@ -2491,6 +2542,63 @@ pub fn end_bookmark_search() {
                 return None;
             }
             sh.bookmark_search = false;
+            Some((sh.edit, sh.snap.url.clone()))
+        })
+    });
+    if let Some((edit, url)) = got {
+        unsafe {
+            hide_suggestions(true);
+            set_edit_text(edit, &url);
+        }
+    }
+}
+
+/// Mulai menyaring riwayat di kolom alamat yang sama:
+/// kueri yang sedang berlaku terisi dan terseleksi,
+/// ketikan menyaring daftar langsung lewat
+/// Action::AddressEdited, Enter selesai
+/// (HistorySearchApply), Esc keluar saringan
+/// (HistorySearchCancel). Saran alamat tidak pernah
+/// tampil. Nol proses/renderer baru, tanpa jaringan.
+pub fn begin_history_search(query: &str) {
+    let edit = SHARED.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        borrow.as_mut().map(|sh| {
+            sh.history_search = true;
+            sh.bookmark_search = false;
+            sh.bookmark_edit = false;
+            sh.find_mode = false;
+            sh.rename_mode = None;
+            sh.suggest_query.clear();
+            sh.suggest_sel = None;
+            sh.suggest_armed = false;
+            sh.panel_scroll = 0;
+            sh.edit
+        })
+    });
+    if let Some(edit) = edit {
+        unsafe {
+            hide_suggestions(true);
+            set_edit_text(edit, query);
+            SetFocus(edit);
+            SendMessageW(edit, 0x00B1, 0, -1);
+        }
+    }
+}
+
+/// Selesai/keluar menyaring riwayat: kolom alamat
+/// kembali ke URL tab aktif, tapi hanya bila mode cari
+/// memang sedang memegang kolom itu, jadi draf alamat
+/// yang diketik sesudah Enter tidak ditimpa. Panel dan
+/// saringan yang masih berlaku urusan main.
+pub fn end_history_search() {
+    let got = SHARED.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        borrow.as_mut().and_then(|sh| {
+            if !sh.history_search {
+                return None;
+            }
+            sh.history_search = false;
             Some((sh.edit, sh.snap.url.clone()))
         })
     });

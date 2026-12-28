@@ -670,6 +670,186 @@ pub fn resolve_bookmark_index(
     }
 }
 
+/// Batas kata kunci saring riwayat: 200 karakter pertama
+/// yang dipakai, sama seperti saring bookmark.
+pub const MAX_HISTORY_SEARCH_QUERY_CHARS: usize = 200;
+
+/// Batas baris hasil saringan riwayat yang ditampilkan:
+/// hasil cocok dihitung semua buat hitungan jujur, yang
+/// ditampilkan 200 terbaru. Tanpa saringan daftar penuh
+/// ditampilkan apa adanya.
+pub const MAX_HISTORY_SEARCH_RESULTS: usize = 200;
+
+/// Hasil saring riwayat: indeks entri asli yang
+/// ditampilkan (terbaru dulu, maks
+/// MAX_HISTORY_SEARCH_RESULTS selama saringan aktif)
+/// dan jumlah semua yang cocok, jadi hitungan di panel
+/// jujur walau tampilannya dipotong.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistorySearch {
+    pub indices: Vec<usize>,
+    pub total: usize,
+}
+
+/// Saring riwayat profil aktif menurut kata kunci, di
+/// memori saja: tiap kata (pisah spasi) harus muncul di
+/// judul, host, atau alamat entri yang sama, kata boleh
+/// cocok di bidang berbeda, aturan lipat kapital dan
+/// diakritik Latin sama persis dengan saring bookmark.
+/// Entri masukan urutan tersimpan lama ke baru; hasil
+/// selalu kronologis terbaru dulu seperti daftar
+/// riwayat biasa, bukan urutan relevansi, dan urutan
+/// tersimpan tidak pernah diubah. Kata kunci
+/// kosong/spasi saja mengembalikan semua entri terbaru
+/// dulu. Selama saringan aktif yang ditampilkan maks
+/// 200 terbaru, tapi total menghitung semua yang cocok.
+/// Kata kunci dipotong 200 karakter pertama sebelum
+/// ditokenkan.
+pub fn filter_history(entries: &[(&str, &str)], query: &str) -> HistorySearch {
+    let capped: String = query
+        .chars()
+        .take(MAX_HISTORY_SEARCH_QUERY_CHARS)
+        .collect();
+    let tokens: Vec<String> = capped
+        .split_whitespace()
+        .map(fold_bookmark_search_text)
+        .filter(|t| !t.is_empty())
+        .collect();
+    if tokens.is_empty() {
+        return HistorySearch {
+            indices: (0..entries.len()).rev().collect(),
+            total: entries.len(),
+        };
+    }
+    let mut indices: Vec<usize> = Vec::new();
+    let mut total = 0usize;
+    for (i, (title, url)) in entries.iter().enumerate().rev() {
+        let title_fold = fold_bookmark_search_text(title);
+        let host_fold = host_of(url)
+            .map(|h| fold_bookmark_search_text(&h))
+            .unwrap_or_default();
+        let url_fold = fold_bookmark_search_text(url);
+        if tokens.iter().all(|t| {
+            title_fold.contains(t.as_str())
+                || host_fold.contains(t.as_str())
+                || url_fold.contains(t.as_str())
+        }) {
+            total += 1;
+            if indices.len() < MAX_HISTORY_SEARCH_RESULTS {
+                indices.push(i);
+            }
+        }
+    }
+    HistorySearch { indices, total }
+}
+
+/// Judul baris riwayat yang ditampilkan: judul apa
+/// adanya, kecuali kosong/spasi saja tampil host+path
+/// alamatnya (tanpa skema, query, fragment, dan tanpa
+/// kredensial di authority), jadi entri tanpa judul
+/// tetap bisa dikenali dan dicari lewat alamatnya.
+/// Alamat yang tidak berbentuk skema://host tampil apa
+/// adanya.
+pub fn history_display_title(title: &str, url: &str) -> String {
+    if !title.trim().is_empty() {
+        return title.to_string();
+    }
+    let Some((_, rest)) = url.split_once("://") else {
+        return url.to_string();
+    };
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    // Kredensial (user:pass@host) tidak pernah tampil.
+    let host = authority.rsplit('@').next().unwrap_or(authority);
+    if host.is_empty() {
+        return url.to_string();
+    }
+    let path = if authority_end < rest.len() && rest.as_bytes()[authority_end] == b'/' {
+        let tail = &rest[authority_end..];
+        let path_end = tail.find(['?', '#']).unwrap_or(tail.len());
+        &tail[..path_end]
+    } else {
+        ""
+    };
+    format!("{host}{path}")
+}
+
+/// Arti satu baris panel Riwayat: baris 0 selalu "Cari
+/// riwayat", baris berikutnya "Hapus saringan" hanya
+/// selama saringan aktif, lalu satu baris per hasil
+/// yang ditampilkan atau satu baris kosong bila tidak
+/// ada hasil. Posisi di Open adalah posisi hasil
+/// tampil; pemanggil memetakannya ke indeks entri asli
+/// lewat peta render yang sama.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HistoryPanelRow {
+    Search,
+    ClearFilter,
+    Empty,
+    Open(usize),
+}
+
+/// Petakan nomor baris panel Riwayat ke artinya.
+/// `shown` jumlah hasil yang ditampilkan (sudah
+/// dipotong batas tampil), `filter_active` kata kunci
+/// bukan kosong/spasi saja. Baris di luar daftar None,
+/// kliknya tidak melakukan apa-apa.
+pub fn history_panel_row(
+    row: usize,
+    shown: usize,
+    filter_active: bool,
+) -> Option<HistoryPanelRow> {
+    if row == 0 {
+        return Some(HistoryPanelRow::Search);
+    }
+    let mut rest = row - 1;
+    if filter_active {
+        if rest == 0 {
+            return Some(HistoryPanelRow::ClearFilter);
+        }
+        rest -= 1;
+    }
+    if shown == 0 {
+        return (rest == 0).then_some(HistoryPanelRow::Empty);
+    }
+    (rest < shown).then_some(HistoryPanelRow::Open(rest))
+}
+
+/// Tunjuk entri riwayat asli dari baris hasil: indeks
+/// render terakhir dipakai hanya bila judul dan
+/// alamatnya masih persis entri yang terlihat itu;
+/// daftar bergeser di antara render dan klik dicari
+/// pasangan persisnya. Pasangan identik yang ganda
+/// membuka alamat yang sama persis, jadi yang pertama
+/// ketemu aman dipakai dan klik tidak pernah membuka
+/// alamat lain diam-diam. Tidak ketemu: None.
+pub fn resolve_history_index(
+    entries: &[(&str, &str)],
+    index: usize,
+    title: &str,
+    url: &str,
+) -> Option<usize> {
+    if entries.get(index) == Some(&(title, url)) {
+        return Some(index);
+    }
+    entries.iter().position(|e| *e == (title, url))
+}
+
+/// Angka hitungan panel dengan pemisah ribuan: titik
+/// buat Indonesia (1.483), koma buat Inggris (1,483).
+pub fn format_grouped_count(n: usize, en: bool) -> String {
+    let sep = if en { ',' } else { '.' };
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(sep);
+        }
+        out.push(c);
+    }
+    out
+}
+
 /// Hasil klasifikasi input view-source: yang diketik manual di
 /// address bar.
 #[derive(Debug, PartialEq, Eq)]
@@ -5356,6 +5536,176 @@ mod tests {
         ];
         assert_eq!(
             resolve_bookmark_index(&ganda, 5, "Sama", "https://sama.example/"),
+            None
+        );
+    }
+
+    #[test]
+    fn saring_riwayat_diakritik_dan_banyak_kata() {
+        // Urutan tersimpan lama ke baru.
+        let entries = [
+            ("Café Pagi", "https://kopi.example/menu"),
+            ("Resep Rendang", "https://dapur.example/rendang"),
+            ("Cafe\u{301} Senja", "https://senja.example/"),
+            ("Berita Kopi", "https://kabar.example/kopi"),
+        ];
+        // cafe, CAFE, dan café cocok dengan judul
+        // berdiakritik gabungan maupun terurai; hasil
+        // kronologis terbaru dulu, bukan relevansi.
+        for query in ["cafe", "CAFE", "café", "Cafe\u{301}"] {
+            let hasil = filter_history(&entries, query);
+            assert_eq!(hasil.indices, vec![2, 0], "{query}");
+            assert_eq!(hasil.total, 2, "{query}");
+        }
+        // Semua kata harus cocok di entri yang sama, kata
+        // boleh di bidang berbeda (judul + host/alamat).
+        assert_eq!(filter_history(&entries, "berita kabar").indices, vec![3]);
+        assert_eq!(filter_history(&entries, "kopi menu").indices, vec![0]);
+        assert!(filter_history(&entries, "resep kabar").indices.is_empty());
+        assert!(filter_history(&entries, "kopi tidakada").indices.is_empty());
+        // Host saja cocok walau judul tidak mengandungnya.
+        assert_eq!(filter_history(&entries, "dapur.example").indices, vec![1]);
+        // Daftar tersimpan tidak berubah karena pencarian.
+        assert_eq!(entries[0].0, "Café Pagi");
+    }
+
+    #[test]
+    fn saring_riwayat_judul_kosong_dan_kueri_spasi() {
+        let entries = [
+            ("", "https://contoh.id/artikel/kopi?x=1"),
+            ("   ", "https://lain.example/"),
+            ("Judul Ada", "https://ada.example/"),
+        ];
+        // Judul kosong dicari lewat host/path alamatnya.
+        assert_eq!(filter_history(&entries, "contoh artikel").indices, vec![0]);
+        assert_eq!(filter_history(&entries, "lain").indices, vec![1]);
+        // Tampil host+path tanpa skema/query/kredensial.
+        assert_eq!(
+            history_display_title("", "https://contoh.id/artikel/kopi?x=1"),
+            "contoh.id/artikel/kopi"
+        );
+        assert_eq!(
+            history_display_title("  ", "https://user:rahasia@contoh.id:8080/a#frag"),
+            "contoh.id:8080/a"
+        );
+        assert_eq!(
+            history_display_title("Judul Ada", "https://ada.example/"),
+            "Judul Ada"
+        );
+        // Kueri kosong/spasi saja tampil semua, terbaru dulu.
+        for query in ["", "   \t "] {
+            let hasil = filter_history(&entries, query);
+            assert_eq!(hasil.indices, vec![2, 1, 0], "{query:?}");
+            assert_eq!(hasil.total, 3, "{query:?}");
+        }
+        // Kata kunci lewat 200 karakter dipotong, bukan
+        // membuat saringan gagal total.
+        let panjang = format!("judul{}", " ".repeat(300));
+        assert_eq!(filter_history(&entries, &panjang).indices, vec![2]);
+    }
+
+    #[test]
+    fn saring_riwayat_batas_200_hitungan_jujur() {
+        // 250 entri cocok semua: tampil 200 terbaru,
+        // total tetap 250 buat hitungan jujur.
+        let owned: Vec<(String, String)> = (0..250)
+            .map(|i| {
+                (
+                    format!("Kopi nomor {i}"),
+                    format!("https://kopi.example/{i}"),
+                )
+            })
+            .collect();
+        let entries: Vec<(&str, &str)> = owned
+            .iter()
+            .map(|(t, u)| (t.as_str(), u.as_str()))
+            .collect();
+        let hasil = filter_history(&entries, "kopi");
+        assert_eq!(hasil.total, 250);
+        assert_eq!(hasil.indices.len(), MAX_HISTORY_SEARCH_RESULTS);
+        assert_eq!(hasil.indices[0], 249);
+        assert_eq!(hasil.indices[199], 50);
+        // Tanpa saringan daftar penuh tampil apa adanya.
+        let penuh = filter_history(&entries, "");
+        assert_eq!(penuh.total, 250);
+        assert_eq!(penuh.indices.len(), 250);
+        // Pemisah ribuan hitungan dua bahasa.
+        assert_eq!(format_grouped_count(1483, false), "1.483");
+        assert_eq!(format_grouped_count(1483, true), "1,483");
+        assert_eq!(format_grouped_count(200, false), "200");
+        assert_eq!(format_grouped_count(1000000, false), "1.000.000");
+    }
+
+    #[test]
+    fn baris_panel_riwayat_dengan_baris_cari() {
+        // Tanpa saringan: cari, lalu hasil.
+        assert_eq!(
+            history_panel_row(0, 2, false),
+            Some(HistoryPanelRow::Search)
+        );
+        assert_eq!(
+            history_panel_row(1, 2, false),
+            Some(HistoryPanelRow::Open(0))
+        );
+        assert_eq!(
+            history_panel_row(2, 2, false),
+            Some(HistoryPanelRow::Open(1))
+        );
+        assert_eq!(history_panel_row(3, 2, false), None);
+        // Saringan aktif: Hapus saringan menggeser hasil.
+        assert_eq!(
+            history_panel_row(1, 2, true),
+            Some(HistoryPanelRow::ClearFilter)
+        );
+        assert_eq!(
+            history_panel_row(2, 2, true),
+            Some(HistoryPanelRow::Open(0))
+        );
+        // Kosong: satu baris kosong sesudah baris cari
+        // (dan Hapus saringan bila saringan aktif).
+        assert_eq!(
+            history_panel_row(1, 0, false),
+            Some(HistoryPanelRow::Empty)
+        );
+        assert_eq!(history_panel_row(2, 0, false), None);
+        assert_eq!(
+            history_panel_row(2, 0, true),
+            Some(HistoryPanelRow::Empty)
+        );
+        assert_eq!(history_panel_row(3, 0, true), None);
+    }
+
+    #[test]
+    fn hasil_saring_menunjuk_riwayat_asli() {
+        let entries = [
+            ("Satu", "https://satu.example/"),
+            ("Dua Kopi", "https://dua.example/"),
+            ("Tiga", "https://tiga.example/"),
+            ("Empat Kopi", "https://empat.example/"),
+        ];
+        // Hasil membawa indeks asli terbaru dulu: hasil
+        // pertama adalah entri ke-4.
+        let hasil = filter_history(&entries, "kopi");
+        assert_eq!(hasil.indices, vec![3, 1]);
+        let (title, url) = entries[hasil.indices[0]];
+        assert_eq!(
+            resolve_history_index(&entries, hasil.indices[0], title, url),
+            Some(3)
+        );
+        // Daftar bergeser sesudah render: pasangan persis
+        // tetap ketemu; ganda identik membuka alamat yang
+        // sama persis jadi aman; hilang tidak menebak.
+        let bergeser = [
+            ("Baru", "https://baru.example/"),
+            ("Empat Kopi", "https://empat.example/"),
+            ("Empat Kopi", "https://empat.example/"),
+        ];
+        assert_eq!(
+            resolve_history_index(&bergeser, 3, "Empat Kopi", "https://empat.example/"),
+            Some(1)
+        );
+        assert_eq!(
+            resolve_history_index(&bergeser, 0, "Hilang", "https://hilang.example/"),
             None
         );
     }
