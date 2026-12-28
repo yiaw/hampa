@@ -3454,6 +3454,71 @@ pub fn download_click_action(state: &str, can_resume: bool) -> DownloadClick {
     }
 }
 
+/// Entri unduhan terminal (selesai/gagal) boleh dihapus
+/// dari daftar panel; berjalan/jeda tidak, supaya hapus
+/// entri tidak pernah jadi pembatalan terselubung dan
+/// operation-nya tidak dilepas. Berkas di disk tidak
+/// pernah ikut terhapus oleh hapus entri.
+pub fn download_terminal(state: &str) -> bool {
+    matches!(state, "selesai" | "gagal")
+}
+
+/// Baris panel Unduhan: tiap entri satu baris utama,
+/// entri terminal dapat satu baris "Hapus dari daftar"
+/// tepat di bawahnya. `pos` posisi tampil (terbaru dulu).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DownloadPanelRow {
+    Main(usize),
+    Delete(usize),
+}
+
+/// Petakan baris panel ke entri tampil dari state-nya
+/// urutan tampil (terbaru dulu). Baris di luar daftar
+/// None: pemanggil tidak melakukan apa-apa.
+pub fn download_panel_row(row: usize, states: &[&str]) -> Option<DownloadPanelRow> {
+    let mut at = 0usize;
+    for (pos, state) in states.iter().enumerate() {
+        if row == at {
+            return Some(DownloadPanelRow::Main(pos));
+        }
+        at += 1;
+        if download_terminal(state) {
+            if row == at {
+                return Some(DownloadPanelRow::Delete(pos));
+            }
+            at += 1;
+        }
+    }
+    None
+}
+
+/// Tunjuk entri unduhan asli buat dihapus dari daftar:
+/// indeks render terakhir dipakai hanya bila kunci
+/// persisnya (nama, path, state, url) masih entri itu
+/// dan terminal; daftar bergeser dicari kunci persisnya
+/// dan hanya diterima bila tunggal dan terminal.
+/// Duplikat persis yang bergeser ditolak, bukan ditebak,
+/// jadi klik kedua tidak pernah menghapus entri lain.
+pub fn download_delete_target(
+    entries: &[(&str, &str, &str, &str)],
+    index: usize,
+    key: (&str, &str, &str, &str),
+) -> Option<usize> {
+    if entries.get(index) == Some(&key) && download_terminal(key.2) {
+        return Some(index);
+    }
+    let mut found = None;
+    for (i, e) in entries.iter().enumerate() {
+        if *e == key && download_terminal(e.2) {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(i);
+        }
+    }
+    found
+}
+
 /// Berkas unduhan benar-benar anak langsung folder unduhan?
 /// Dicek sebelum folder dibuka dari panel: path hasil yang
 /// induknya bukan folder unduhan (subfolder, `..`, folder
@@ -6752,6 +6817,47 @@ mod tests {
         assert!(!download_parent_is("C:\\Users\\A\\Downloads\\..", dir));
         assert!(!download_parent_is("file.zip", dir));
         assert!(!download_parent_is("C:\\Users\\A\\Downloads\\file.zip", ""));
+    }
+
+    #[test]
+    fn unduhan_hapus_entri_terminal_saja() {
+        assert!(download_terminal("selesai"));
+        assert!(download_terminal("gagal"));
+        assert!(!download_terminal("jalan"));
+        assert!(!download_terminal("jeda"));
+        assert!(!download_terminal(""));
+        // baris: jalan(0) selesai(1)+hapus(2) gagal(3)+hapus(4)
+        let states = ["jalan", "selesai", "gagal"];
+        assert_eq!(download_panel_row(0, &states), Some(DownloadPanelRow::Main(0)));
+        assert_eq!(download_panel_row(1, &states), Some(DownloadPanelRow::Main(1)));
+        assert_eq!(download_panel_row(2, &states), Some(DownloadPanelRow::Delete(1)));
+        assert_eq!(download_panel_row(3, &states), Some(DownloadPanelRow::Main(2)));
+        assert_eq!(download_panel_row(4, &states), Some(DownloadPanelRow::Delete(2)));
+        assert_eq!(download_panel_row(5, &states), None);
+        assert_eq!(download_panel_row(0, &[]), None);
+        // identitas persis: duplikat nama/path beda url
+        let entries = [
+            ("a.zip", "C:/D/a.zip", "selesai", "https://x/1"),
+            ("a.zip", "C:/D/a.zip", "selesai", "https://x/2"),
+            ("b.zip", "C:/D/b.zip", "jalan", "https://x/3"),
+        ];
+        assert_eq!(download_delete_target(&entries, 1, entries[1]), Some(1));
+        // bergeser: kunci tunggal ketemu di posisi baru
+        assert_eq!(
+            download_delete_target(&entries, 0, ("b.zip", "C:/D/b.zip", "gagal", "https://x/3")),
+            None
+        );
+        // berjalan tidak pernah target hapus
+        assert_eq!(download_delete_target(&entries, 2, entries[2]), None);
+        // duplikat persis bergeser ditolak, tidak ditebak
+        let dup = [entries[0], entries[0]];
+        assert_eq!(download_delete_target(&dup, 5, entries[0]), None);
+        assert_eq!(download_delete_target(&dup, 0, entries[0]), Some(0));
+        // target hilang: tidak melakukan apa-apa
+        assert_eq!(
+            download_delete_target(&entries, 0, ("c.zip", "C:/D/c.zip", "selesai", "https://x/9")),
+            None
+        );
     }
 
     fn reader_payload(blocks: &[(&str, &str)]) -> String {
