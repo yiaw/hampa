@@ -578,12 +578,12 @@ pub fn sort_bookmark_indices(
 /// bookmark", baris 1 selalu "Urutkan bookmark", lalu
 /// selama pilihan urutan dibuka lima baris pilihan dan
 /// satu baris keterangan, baris berikutnya "Hapus
-/// saringan" hanya selama saringan aktif, lalu dua
-/// baris per hasil (buka, Edit) atau satu baris kosong
-/// bila tidak ada hasil. Posisi di Open/Edit adalah
-/// posisi hasil tersaring+terurut; pemanggil
-/// memetakannya ke indeks bookmark asli lewat peta
-/// render yang sama.
+/// saringan" hanya selama saringan aktif, lalu tiga
+/// baris per hasil (buka, Edit, Hapus bookmark) atau
+/// satu baris kosong bila tidak ada hasil. Posisi di
+/// Open/Edit/Delete adalah posisi hasil
+/// tersaring+terurut; pemanggil memetakannya ke indeks
+/// bookmark asli lewat peta render yang sama.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BookmarkPanelRow {
     Search,
@@ -594,6 +594,7 @@ pub enum BookmarkPanelRow {
     Empty,
     Open(usize),
     Edit(usize),
+    Delete(usize),
 }
 
 /// Petakan nomor baris panel Bookmark ke artinya.
@@ -632,15 +633,27 @@ pub fn bookmark_panel_row(
     if matched == 0 {
         return (rest == 0).then_some(BookmarkPanelRow::Empty);
     }
-    let pos = rest / 2;
+    let pos = rest / 3;
     if pos >= matched {
         return None;
     }
-    Some(if rest % 2 == 0 {
-        BookmarkPanelRow::Open(pos)
-    } else {
-        BookmarkPanelRow::Edit(pos)
+    Some(match rest % 3 {
+        0 => BookmarkPanelRow::Open(pos),
+        1 => BookmarkPanelRow::Edit(pos),
+        _ => BookmarkPanelRow::Delete(pos),
     })
+}
+
+/// Konfirmasi hapus satu bookmark hanya berlaku
+/// beberapa detik sesudah klik pertama: lewat batas
+/// ini keadaan yakin batal sendiri, klik berikutnya
+/// adalah klik pertama lagi, bukan penghapusan.
+pub const BOOKMARK_DELETE_CONFIRM_SECS: u64 = 5;
+
+/// Apakah konfirmasi hapus bookmark yang dipersenjatai
+/// `elapsed_secs` detik lalu masih berlaku.
+pub fn bookmark_delete_confirm_active(elapsed_secs: u64) -> bool {
+    elapsed_secs < BOOKMARK_DELETE_CONFIRM_SECS
 }
 
 /// Tunjuk bookmark asli dari baris hasil tersaring:
@@ -648,8 +661,13 @@ pub fn bookmark_panel_row(
 /// alamatnya masih persis bookmark yang terlihat itu;
 /// daftar bergeser di antara render dan klik dicari
 /// pasangan persisnya dan hanya diterima bila tunggal,
-/// jadi klik tidak pernah membuka/mengedit bookmark
-/// lain diam-diam. Tidak ketemu atau ganda: None.
+/// jadi klik tidak pernah membuka/mengedit/menghapus
+/// bookmark lain diam-diam. Duplikat alamat sama judul
+/// beda tetap terbedakan pasangan judul+alamatnya;
+/// pasangan persis yang ganda dan sudah bergeser
+/// ditolak, bukan ditebak. Tidak ketemu atau ganda:
+/// None, pemanggil tidak melakukan apa-apa dan daftar
+/// disegarkan render berikutnya.
 pub fn resolve_bookmark_index(
     bookmarks: &[(&str, &str)],
     index: usize,
@@ -5243,7 +5261,7 @@ mod tests {
     #[test]
     fn baris_panel_bookmark_dengan_baris_cari() {
         // Tanpa saringan, pilihan urutan tertutup: cari,
-        // urutkan, lalu buka/Edit per bookmark.
+        // urutkan, lalu buka/Edit/Hapus per bookmark.
         assert_eq!(
             bookmark_panel_row(0, 2, false, false),
             Some(BookmarkPanelRow::Search)
@@ -5261,10 +5279,18 @@ mod tests {
             Some(BookmarkPanelRow::Edit(0))
         );
         assert_eq!(
-            bookmark_panel_row(5, 2, false, false),
-            Some(BookmarkPanelRow::Edit(1))
+            bookmark_panel_row(4, 2, false, false),
+            Some(BookmarkPanelRow::Delete(0))
         );
-        assert_eq!(bookmark_panel_row(6, 2, false, false), None);
+        assert_eq!(
+            bookmark_panel_row(5, 2, false, false),
+            Some(BookmarkPanelRow::Open(1))
+        );
+        assert_eq!(
+            bookmark_panel_row(7, 2, false, false),
+            Some(BookmarkPanelRow::Delete(1))
+        );
+        assert_eq!(bookmark_panel_row(8, 2, false, false), None);
         // Saringan aktif: baris Hapus saringan menggeser
         // semua baris hasil satu ke bawah.
         assert_eq!(
@@ -5279,7 +5305,11 @@ mod tests {
             bookmark_panel_row(4, 1, true, false),
             Some(BookmarkPanelRow::Edit(0))
         );
-        assert_eq!(bookmark_panel_row(5, 1, true, false), None);
+        assert_eq!(
+            bookmark_panel_row(5, 1, true, false),
+            Some(BookmarkPanelRow::Delete(0))
+        );
+        assert_eq!(bookmark_panel_row(6, 1, true, false), None);
         // Hasil kosong satu baris info, klik berikutnya diam.
         assert_eq!(
             bookmark_panel_row(3, 0, true, false),
@@ -5319,7 +5349,11 @@ mod tests {
             bookmark_panel_row(10, 1, true, true),
             Some(BookmarkPanelRow::Edit(0))
         );
-        assert_eq!(bookmark_panel_row(11, 1, true, true), None);
+        assert_eq!(
+            bookmark_panel_row(11, 1, true, true),
+            Some(BookmarkPanelRow::Delete(0))
+        );
+        assert_eq!(bookmark_panel_row(12, 1, true, true), None);
         // Tanpa saringan dan hasil kosong pun pilihan
         // tetap di tempat yang sama.
         assert_eq!(
@@ -5551,6 +5585,68 @@ mod tests {
             resolve_bookmark_index(&ganda, 5, "Sama", "https://sama.example/"),
             None
         );
+    }
+
+    #[test]
+    fn hapus_bookmark_identitas_saring_urut_duplikat_berubah() {
+        // Duplikat alamat sama judul beda, plus hasil
+        // saringan yang diurutkan nama Z-A: baris hapus
+        // hasil pertama menunjuk bookmark asli hasil
+        // itu, bukan posisi tampilnya.
+        let bookmarks = [
+            ("Kopi Pagi", "https://sama.example/"),
+            ("Kopi Senja", "https://sama.example/"),
+            ("Teh Melati", "https://teh.example/"),
+            ("Kopi Malam", "https://malam.example/"),
+        ];
+        let tampil = sort_bookmark_indices(
+            &bookmarks,
+            filter_bookmarks(&bookmarks, "kopi"),
+            BookmarkSort::NameDesc,
+        );
+        assert_eq!(tampil, vec![1, 0, 3]);
+        let (title, url) = bookmarks[tampil[0]];
+        assert_eq!(
+            resolve_bookmark_index(&bookmarks, tampil[0], title, url),
+            Some(1),
+            "yang dihapus Kopi Senja, Kopi Pagi alamat sama utuh"
+        );
+        // Entri berubah sesudah render (judul atau alamat
+        // diganti): identitas lama tidak menunjuk entri
+        // baru itu, hapus tidak melakukan apa-apa.
+        let berubah = [
+            ("Kopi Pagi", "https://sama.example/"),
+            ("Judul Baru", "https://sama.example/"),
+            ("Teh Melati", "https://teh.example/"),
+            ("Kopi Malam", "https://malam.example/"),
+        ];
+        assert_eq!(
+            resolve_bookmark_index(&berubah, 1, "Kopi Senja", "https://sama.example/"),
+            None
+        );
+        let berubah_url = [
+            ("Kopi Pagi", "https://sama.example/"),
+            ("Kopi Senja", "https://lain.example/"),
+        ];
+        assert_eq!(
+            resolve_bookmark_index(
+                &berubah_url,
+                1,
+                "Kopi Senja",
+                "https://sama.example/"
+            ),
+            None,
+            "alamat berubah: identitas lama hilang, tidak menebak"
+        );
+        // Konfirmasi dua klik kedaluwarsa beberapa detik.
+        assert!(bookmark_delete_confirm_active(0));
+        assert!(bookmark_delete_confirm_active(
+            BOOKMARK_DELETE_CONFIRM_SECS - 1
+        ));
+        assert!(!bookmark_delete_confirm_active(
+            BOOKMARK_DELETE_CONFIRM_SECS
+        ));
+        assert!(!bookmark_delete_confirm_active(60));
     }
 
     #[test]

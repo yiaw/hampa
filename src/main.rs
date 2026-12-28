@@ -1394,6 +1394,16 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
         /// saringan, tutup/ganti panel, dan ganti profil
         /// membatalkannya. Memori saja.
         history_delete_confirm: Option<(usize, String, String, u64)>,
+        /// Konfirmasi hapus satu bookmark yang sedang
+        /// dipersenjatai: (indeks asli, judul, alamat,
+        /// waktu klik pertama) bookmark yang terlihat.
+        /// Klik kedua di baris hapus yang sama dalam
+        /// beberapa detik menghapus tepat bookmark itu;
+        /// klik baris lain, ubah saringan/urutan, Esc,
+        /// tutup/ganti panel, ganti profil, aksi lain,
+        /// dan lewat batas waktu membatalkannya. Memori
+        /// saja.
+        bookmark_delete_confirm: Option<(usize, String, String, Instant)>,
         /// Pilihan urutan panel Bookmark sedang dibuka.
         /// Memori saja; pilihan urutannya sendiri
         /// tersimpan per profil di settings profil aktif
@@ -2649,8 +2659,11 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             self.bookmark_search_keys.clear();
             // Pilihan urutan ikut tertutup; pilihan
             // urutannya sendiri tetap tersimpan per
-            // profil dan tidak ikut terhapus.
+            // profil dan tidak ikut terhapus. Keluar
+            // saringan/panel membatalkan konfirmasi hapus
+            // satu bookmark yang dipersenjatai.
             self.bookmark_sort_open = false;
+            self.bookmark_delete_confirm = None;
             native::end_bookmark_search();
         }
 
@@ -3663,6 +3676,9 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                     .chars()
                     .take(MAX_BOOKMARK_SEARCH_QUERY_CHARS)
                     .collect();
+                // Mengubah saringan membatalkan konfirmasi
+                // hapus satu bookmark yang dipersenjatai.
+                self.bookmark_delete_confirm = None;
                 self.clear_suggestions();
                 return;
             }
@@ -3895,34 +3911,73 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             }
         }
 
+        /// Konfirmasi hapus bookmark yang lewat batas
+        /// beberapa detik batal sendiri; dipanggil tiap
+        /// sync dan sebelum klik baris panel dinilai,
+        /// jadi klik sesudah kedaluwarsa adalah klik
+        /// pertama lagi, bukan penghapusan.
+        fn expire_bookmark_delete_confirm(&mut self) {
+            if let Some((_, _, _, armed_at)) = &self.bookmark_delete_confirm {
+                if !bookmark_delete_confirm_active(armed_at.elapsed().as_secs()) {
+                    self.bookmark_delete_confirm = None;
+                }
+            }
+        }
+
         /// Klik baris panel Bookmark: baris 0 "Cari
         /// bookmark" mengubah kolom alamat jadi kolom
         /// cari (ketikan menyaring langsung, Enter
         /// selesai, Esc keluar saringan), baris
         /// "Urutkan bookmark" membuka/menutup lima
         /// pilihan urutan tampilan, baris "Hapus
-        /// saringan" selama saringan aktif, lalu dua
+        /// saringan" selama saringan aktif, lalu tiga
         /// baris per hasil (judul buat membuka, Edit
         /// buat mengedit judul dan alamat di kolom
-        /// alamat yang sama, tanpa shortcut baru dan nol
-        /// renderer/proses baru). Memilih urutan hanya
-        /// menyimpan settings profil aktif: bookmarks.json
-        /// tidak ditulis ulang, ekspor tetap urutan
-        /// tersimpan, dan saringan yang aktif tetap aktif
-        /// dengan hasil yang sama. Baris hasil dipetakan
-        /// ke indeks bookmark asli render terakhir dan
-        /// pasangan judul/alamatnya dicek, jadi membuka
-        /// atau mengedit hasil tersaring+terurut selalu
-        /// mengenai bookmark yang terlihat itu. Alamat divalidasi
-        /// ulang saat dibuka: entri hasil edit tangan
-        /// berskema berbahaya atau beruserinfo tidak
-        /// pernah dinavigasikan. Selama editor jalan klik
-        /// baris diabaikan, Esc/Batal yang membatalkan.
+        /// alamat yang sama, "Hapus bookmark" buat
+        /// menghapus satu bookmark itu, tanpa shortcut
+        /// baru dan nol renderer/proses/fetch baru).
+        /// Memilih urutan hanya menyimpan settings profil
+        /// aktif: bookmarks.json tidak ditulis ulang,
+        /// ekspor tetap urutan tersimpan, dan saringan
+        /// yang aktif tetap aktif dengan hasil yang sama.
+        /// Baris hasil dipetakan ke indeks bookmark asli
+        /// render terakhir dan pasangan judul/alamatnya
+        /// dicek, jadi membuka, mengedit, atau menghapus
+        /// hasil tersaring+terurut selalu mengenai
+        /// bookmark yang terlihat itu, bukan posisi
+        /// tampilnya. Alamat divalidasi ulang saat
+        /// dibuka: entri hasil edit tangan berskema
+        /// berbahaya atau beruserinfo tidak pernah
+        /// dinavigasikan. Selama editor jalan klik baris
+        /// diabaikan, Esc/Batal yang membatalkan.
         /// Saringan tetap berlaku selama edit; sesudah
         /// simpan hasil dinilai ulang panel_rows, jadi
         /// bookmark yang tidak cocok lagi hilang dari
         /// hasil dan hitungan diperbarui, panel tetap
         /// terbuka dan kata kunci tetap.
+        /// Hapus satu bookmark dua klik di baris hapusnya
+        /// sendiri, pola hapus satu entri riwayat: klik
+        /// pertama hanya mempersenjatai konfirmasi di
+        /// baris yang sama ("Hapus bookmark ini?" plus
+        /// keterangan riwayat/cookie/cache tidak ikut),
+        /// klik kedua dalam beberapa detik menghapus
+        /// tepat bookmark itu saja dari profil aktif dan
+        /// menyimpannya ke disk, panel, kueri, dan
+        /// urutan tetap, hitungan dinilai ulang render
+        /// berikutnya, dan hasil saringan yang jadi
+        /// kosong tampil jujur dengan fokus kembali ke
+        /// kolom cari. Klik hapus tidak pernah membuka
+        /// halaman. Duplikat alamat sama judul beda
+        /// hanya satu yang hilang, daftar bergeser tidak
+        /// menghapus bookmark lain, target yang sudah
+        /// hilang/berubah tidak melakukan apa-apa selain
+        /// daftar disegarkan (gagal simpan jujur gagal).
+        /// Klik baris lain, ubah saringan/urutan, Esc,
+        /// tutup panel, ganti profil, aksi lain, dan
+        /// lewat beberapa detik membatalkan konfirmasi.
+        /// Saran bookmark yang terhapus hilang seketika
+        /// karena saran membaca daftar yang sama; saran
+        /// riwayat alamat yang sama boleh tetap.
         fn click_bookmark_row(
             &mut self,
             window: &tao::window::Window,
@@ -3933,6 +3988,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             if self.bookmark_edit.is_some() {
                 return;
             }
+            self.expire_bookmark_delete_confirm();
             let filter_active = !self.bookmark_search_query.trim().is_empty();
             let Some(kind) = bookmark_panel_row(
                 row,
@@ -3940,10 +3996,14 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 filter_active,
                 self.bookmark_sort_open,
             ) else {
+                // Klik di luar daftar adalah klik baris
+                // lain: konfirmasi batal.
+                self.bookmark_delete_confirm = None;
                 return;
             };
             match kind {
                 BookmarkPanelRow::Search => {
+                    self.bookmark_delete_confirm = None;
                     self.clear_suggestions();
                     self.bookmark_sort_open = false;
                     self.bookmark_search_active = true;
@@ -3951,10 +4011,12 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                     native::begin_bookmark_search(&query);
                 }
                 BookmarkPanelRow::SortToggle => {
+                    self.bookmark_delete_confirm = None;
                     self.clear_suggestions();
                     self.bookmark_sort_open = !self.bookmark_sort_open;
                 }
                 BookmarkPanelRow::SortOption(sort) => {
+                    self.bookmark_delete_confirm = None;
                     self.clear_suggestions();
                     // Urutan tampilan saja: hanya settings
                     // profil aktif yang ditulis, daftar
@@ -3963,14 +4025,86 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                     self.store.save_settings();
                     self.bookmark_sort_open = false;
                 }
-                BookmarkPanelRow::SortNote => {}
+                BookmarkPanelRow::SortNote => {
+                    self.bookmark_delete_confirm = None;
+                }
                 BookmarkPanelRow::ClearFilter => {
                     // Kembali panel penuh tanpa navigasi dan
-                    // tanpa mengubah bookmark apa pun.
+                    // tanpa mengubah bookmark apa pun;
+                    // konfirmasi hapus ikut batal.
                     self.clear_bookmark_search();
                 }
-                BookmarkPanelRow::Empty => {}
+                BookmarkPanelRow::Empty => {
+                    self.bookmark_delete_confirm = None;
+                }
+                BookmarkPanelRow::Delete(pos) => {
+                    let en = self.store.settings.lang == "en";
+                    let (Some(&index), Some((title, url))) = (
+                        self.bookmark_search_indices.get(pos),
+                        self.bookmark_search_keys.get(pos),
+                    ) else {
+                        // Baris sudah hilang duluan: tidak
+                        // melakukan apa-apa, daftar
+                        // disegarkan render berikutnya.
+                        self.bookmark_delete_confirm = None;
+                        return;
+                    };
+                    let (title, url) = (title.clone(), url.clone());
+                    let armed = matches!(
+                        &self.bookmark_delete_confirm,
+                        Some((i, t, u, _)) if *i == index && *t == title && *u == url
+                    );
+                    if armed {
+                        // Klik kedua di baris yang sama:
+                        // hapus tepat bookmark itu saja.
+                        // Panel tetap terbuka, kueri dan
+                        // urutan tetap, hitungan dan hasil
+                        // kosong dinilai ulang render
+                        // berikutnya.
+                        self.bookmark_delete_confirm = None;
+                        self.clear_suggestions();
+                        let ok = self.store.remove_bookmark(index, &title, &url);
+                        native::show_toast(
+                            self.hwnd,
+                            match (ok, en) {
+                                (true, true) => "Bookmark deleted",
+                                (true, false) => "Bookmark dihapus",
+                                (false, true) => "Failed to delete bookmark.",
+                                (false, false) => "Gagal menghapus bookmark.",
+                            },
+                        );
+                        if ok && filter_active {
+                            // Hapus hasil saringan terakhir:
+                            // hasil kosong jujur, kueri dan
+                            // urutan tetap, panel tidak
+                            // navigasi, fokus kolom cari.
+                            let refs: Vec<(&str, &str)> = self
+                                .store
+                                .bookmarks
+                                .iter()
+                                .map(|b| (b.title.as_str(), b.url.as_str()))
+                                .collect();
+                            if filter_bookmarks(&refs, &self.bookmark_search_query)
+                                .is_empty()
+                            {
+                                self.bookmark_search_active = true;
+                                let query = self.bookmark_search_query.clone();
+                                native::begin_bookmark_search(&query);
+                            }
+                        }
+                    } else {
+                        // Klik pertama hanya mempersenjatai
+                        // konfirmasi di baris ini; baris
+                        // lain yang tadinya dipersenjatai
+                        // batal. Belum ada yang dihapus dan
+                        // halaman tidak dibuka.
+                        self.bookmark_delete_confirm =
+                            Some((index, title, url, Instant::now()));
+                        self.clear_suggestions();
+                    }
+                }
                 BookmarkPanelRow::Open(pos) | BookmarkPanelRow::Edit(pos) => {
+                    self.bookmark_delete_confirm = None;
                     let (Some(&index), Some((title, url))) = (
                         self.bookmark_search_indices.get(pos),
                         self.bookmark_search_keys.get(pos),
@@ -4441,9 +4575,13 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                     // bookmark" di atas daftar, lima pilihan
                     // urutan + keterangan selama pilihan
                     // dibuka, baris "Hapus saringan" selama
-                    // saringan aktif, lalu dua baris per
-                    // hasil (buka, lalu Edit), pola daftar
-                    // bacaan. Saringan dan urutan tampilan
+                    // saringan aktif, lalu tiga baris per
+                    // hasil (buka, Edit, lalu "Hapus
+                    // bookmark"; baris hapus yang
+                    // dipersenjatai jadi "Hapus bookmark
+                    // ini?" plus keterangan riwayat/cookie/
+                    // cache tidak ikut). Saringan dan
+                    // urutan tampilan
                     // hanya bookmark profil aktif di memori:
                     // urutan tersimpan tidak berubah, hasil
                     // saringan yang sama hanya ditampilkan
@@ -4599,6 +4737,36 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                         let b = &self.store.bookmarks[*i];
                         rows.push((plain(&b.title), plain(&b.url)));
                         rows.push(("Edit".into(), plain(&b.title)));
+                        let armed = matches!(
+                            &self.bookmark_delete_confirm,
+                            Some((index, title, url, _))
+                                if *index == *i && *title == b.title && *url == b.url
+                        );
+                        rows.push(if armed {
+                            (
+                                if en {
+                                    "Delete this bookmark?".into()
+                                } else {
+                                    "Hapus bookmark ini?".into()
+                                },
+                                if en {
+                                    "Only this bookmark will be deleted. History, cookies, and cache will not be deleted."
+                                        .into()
+                                } else {
+                                    "Hanya bookmark ini yang dihapus. Riwayat, cookie, dan cache tidak ikut terhapus."
+                                        .into()
+                                },
+                            )
+                        } else {
+                            (
+                                if en {
+                                    "Delete bookmark".into()
+                                } else {
+                                    "Hapus bookmark".into()
+                                },
+                                plain(&b.title),
+                            )
+                        });
                     }
                     (title, rows)
                 }
@@ -5522,8 +5690,10 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 7 => s.adblock = !s.adblock,
                 8 => {
                     // Ganti profil membatalkan konfirmasi
-                    // hapus satu entri riwayat.
+                    // hapus satu entri riwayat dan satu
+                    // bookmark.
                     self.history_delete_confirm = None;
+                    self.bookmark_delete_confirm = None;
                     let i = PROFILES.iter().position(|p| *p == s.profile).unwrap_or(0);
                     s.profile = PROFILES[(i + 1) % PROFILES.len()].into();
                     let _ = std::fs::create_dir_all(app_dir());
@@ -5606,6 +5776,9 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
         }
 
         fn sync(&mut self) {
+            // Konfirmasi hapus bookmark lewat beberapa
+            // detik batal sendiri sebelum panel digambar.
+            self.expire_bookmark_delete_confirm();
             self.check_pdf_job();
             // Keadaan unduhan dibaca segar dari operation-nya
             // sebelum panel/pill digambar (tick 1 detik).
@@ -5980,6 +6153,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             history_search_indices: Vec::new(),
             history_search_keys: Vec::new(),
             history_delete_confirm: None,
+            bookmark_delete_confirm: None,
             bookmark_sort_open: false,
             favicon_cache: FaviconCache::default(),
             profile: profile_name(),
@@ -6677,6 +6851,22 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
     }
 
     fn handle_action(app: &mut App, window: &tao::window::Window, action: Action, w: f64, h: f64) {
+        // Konfirmasi hapus satu bookmark yang
+        // dipersenjatai: Esc hanya membatalkannya (panel
+        // dan saringan tetap), klik baris panel dinilai
+        // click_bookmark_row, aksi lain apa pun
+        // membatalkannya dulu baru jalan.
+        app.expire_bookmark_delete_confirm();
+        if app.bookmark_delete_confirm.is_some() {
+            match &action {
+                Action::Shortcut(a) if a == "stop" => {
+                    app.bookmark_delete_confirm = None;
+                    return;
+                }
+                Action::PanelRow(_) => {}
+                _ => app.bookmark_delete_confirm = None,
+            }
+        }
         // Selama editor bookmark jalan: Enter/Esc editor
         // diteruskan, klik baris panel Bookmark diabaikan,
         // Esc dari jendela utama hanya membatalkan edit
@@ -6695,8 +6885,8 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             }
         }
         // Selama kolom cari bookmark memegang kolom
-        // alamat: ketikan, klik baris panel (cari/hapus/
-        // buka/Edit hasil), Enter selesai, dan Esc keluar
+        // alamat: ketikan, klik baris panel (cari/hapus
+        // saringan/buka/Edit/hapus bookmark hasil), Enter selesai, dan Esc keluar
         // saringan diteruskan; Esc jendela utama juga
         // hanya keluar saringan; aksi lain apa pun
         // membersihkan saringan dulu baru jalan, jadi
@@ -6836,6 +7026,17 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
     }
 
     fn shortcut_action(app: &mut App, window: &tao::window::Window, action: &str, w: f64, h: f64) {
+        // Esc saat konfirmasi hapus bookmark
+        // dipersenjatai hanya membatalkannya; panel dan
+        // saringan tetap, muatan tidak dihentikan.
+        app.expire_bookmark_delete_confirm();
+        if action == "stop"
+            && app.panel == Panel::Bookmarks
+            && app.bookmark_delete_confirm.is_some()
+        {
+            app.bookmark_delete_confirm = None;
+            return;
+        }
         // Editor bookmark memegang kolom alamat: shortcut
         // dari halaman/menu tidak merebutnya. Esc hanya
         // membatalkan edit.

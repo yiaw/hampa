@@ -1,8 +1,8 @@
 //! Penyimpanan JSON lokal: settings, bookmark, riwayat, sesi.
 use crate::logic::{
     bookmark_dedupe_key, clean_untrusted_text, export_bookmarks_html, host_of,
-    parse_bookmark_import, parse_settings, reading_list_url_ok, resolve_history_index,
-    validate_bookmark_edit,
+    parse_bookmark_import, parse_settings, reading_list_url_ok, resolve_bookmark_index,
+    resolve_history_index, validate_bookmark_edit,
     BookmarkEditError, Settings, MAX_READING_ENTRIES, MAX_READING_TITLE_CHARS,
 };
 use serde::{Deserialize, Serialize};
@@ -542,6 +542,39 @@ impl Store {
         Ok(())
     }
 
+    /// Hapus tepat satu bookmark profil aktif ini:
+    /// indeks render dipakai hanya bila judul dan
+    /// alamatnya masih persis bookmark yang terlihat;
+    /// daftar bergeser dicari pasangan persisnya dan
+    /// hanya diterima bila tunggal, jadi duplikat
+    /// alamat sama judul beda hanya kehilangan yang
+    /// dipilih dan target yang sudah hilang/berubah
+    /// berarti false tanpa mengubah apa pun. Sukses
+    /// hanya diklaim sesudah berkas bookmark profil ini
+    /// tertulis: gagal menulis memulihkan bookmark di
+    /// memori dan mengembalikan false. Riwayat, cookie,
+    /// cache, dan profil lain tidak disentuh (store ini
+    /// memang satu profil); ekspor dan saran alamat
+    /// membaca daftar yang sama, jadi bookmark terhapus
+    /// langsung hilang dari keduanya, saran riwayat
+    /// alamat yang sama boleh tetap.
+    pub fn remove_bookmark(&mut self, index: usize, title: &str, url: &str) -> bool {
+        let refs: Vec<(&str, &str)> = self
+            .bookmarks
+            .iter()
+            .map(|b| (b.title.as_str(), b.url.as_str()))
+            .collect();
+        let Some(pos) = resolve_bookmark_index(&refs, index, title, url) else {
+            return false;
+        };
+        let removed = self.bookmarks.remove(pos);
+        if !self.dir.as_os_str().is_empty() && !self.save_bookmarks() {
+            self.bookmarks.insert(pos, removed);
+            return false;
+        }
+        true
+    }
+
     /// Ekspor semua bookmark ke HTML Netscape siap impor browser lain.
     pub fn export_bookmarks(&self) -> String {
         let pairs: Vec<(String, String)> = self
@@ -788,6 +821,80 @@ mod tests {
         let muat_a = Store::load(dir_a.clone());
         assert_eq!(muat_a.history.len(), 1);
         assert_eq!(muat_a.history[0].title, "Sama");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn hapus_satu_bookmark_duplikat_saring_urut_dan_berkas() {
+        use crate::logic::{filter_bookmarks, sort_bookmark_indices, BookmarkSort};
+        let base =
+            std::env::temp_dir().join(format!("hampa-del-bookmark-{}", std::process::id()));
+        let dir_a = base.join("a");
+        let dir_b = base.join("b");
+        let mut a = Store { dir: dir_a.clone(), ..Default::default() };
+        let mut b = Store { dir: dir_b.clone(), ..Default::default() };
+        // Duplikat alamat sama judul beda plus bookmark
+        // lain dan riwayat alamat yang sama.
+        for (title, url) in [
+            ("Kopi Pagi", "https://sama.example/"),
+            ("Kopi Senja", "https://sama.example/"),
+            ("Teh Melati", "https://teh.example/"),
+        ] {
+            a.bookmarks.push(Bookmark { title: title.into(), url: url.into() });
+        }
+        a.add_history("Kopi Senja", "https://sama.example/", 50);
+        a.save_bookmarks();
+        a.save_history();
+        b.bookmarks.push(Bookmark {
+            title: "Kopi Senja".into(),
+            url: "https://sama.example/".into(),
+        });
+        b.save_bookmarks();
+
+        // Lewat saringan + urutan nama Z-A hasil pertama
+        // adalah Kopi Senja (indeks asli 1): hapus lewat
+        // posisi tampil itu hanya menghilangkan dia,
+        // Kopi Pagi alamat sama dan riwayat utuh.
+        let refs: Vec<(&str, &str)> =
+            a.bookmarks.iter().map(|x| (x.title.as_str(), x.url.as_str())).collect();
+        let tampil = sort_bookmark_indices(
+            &refs,
+            filter_bookmarks(&refs, "kopi"),
+            BookmarkSort::NameDesc,
+        );
+        assert_eq!(tampil, vec![1, 0]);
+        let (title, url) = refs[tampil[0]];
+        let (title, url) = (title.to_string(), url.to_string());
+        assert!(a.remove_bookmark(tampil[0], &title, &url));
+        assert_eq!(a.bookmarks.len(), 2);
+        assert_eq!(a.bookmarks[0].title, "Kopi Pagi");
+        assert_eq!(a.history.len(), 1);
+        // Restart: yang terhapus tidak kembali, profil
+        // lain utuh, ekspor bersih dari judul terhapus.
+        let muat_a = Store::load(dir_a.clone());
+        assert_eq!(muat_a.bookmarks.len(), 2);
+        assert!(muat_a.bookmarks.iter().all(|x| x.title != "Kopi Senja"));
+        assert_eq!(muat_a.history.len(), 1);
+        assert!(!muat_a.export_bookmarks().contains("Kopi Senja"));
+        assert!(muat_a.export_bookmarks().contains("Kopi Pagi"));
+        let muat_b = Store::load(dir_b.clone());
+        assert_eq!(muat_b.bookmarks.len(), 1);
+        assert_eq!(muat_b.bookmarks[0].title, "Kopi Senja");
+
+        // Indeks bergeser: pasangan persis tunggal tetap
+        // yang dihapus, bukan bookmark di indeks lama.
+        assert!(a.remove_bookmark(9, "Teh Melati", "https://teh.example/"));
+        assert_eq!(a.bookmarks.len(), 1);
+
+        // Entri berubah/hilang (judul beda, alamat beda,
+        // sudah terhapus): false, memori dan berkas utuh.
+        assert!(!a.remove_bookmark(0, "Judul Berubah", "https://sama.example/"));
+        assert!(!a.remove_bookmark(0, "Kopi Pagi", "https://beda.example/"));
+        assert!(!a.remove_bookmark(0, "Kopi Senja", "https://sama.example/"));
+        assert_eq!(a.bookmarks.len(), 1);
+        let muat_a = Store::load(dir_a.clone());
+        assert_eq!(muat_a.bookmarks.len(), 1);
+        assert_eq!(muat_a.bookmarks[0].title, "Kopi Pagi");
         let _ = std::fs::remove_dir_all(&base);
     }
 
