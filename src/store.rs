@@ -1,7 +1,8 @@
 //! Penyimpanan JSON lokal: settings, bookmark, riwayat, sesi.
 use crate::logic::{
-    clean_untrusted_text, export_bookmarks_html, host_of, parse_bookmark_import, parse_settings,
-    reading_list_url_ok, Settings, MAX_READING_ENTRIES, MAX_READING_TITLE_CHARS,
+    bookmark_dedupe_key, clean_untrusted_text, export_bookmarks_html, host_of,
+    parse_bookmark_import, parse_settings, reading_list_url_ok, validate_bookmark_edit,
+    BookmarkEditError, Settings, MAX_READING_ENTRIES, MAX_READING_TITLE_CHARS,
 };
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -254,15 +255,19 @@ fn read_json<T: for<'de> Deserialize<'de> + Default>(path: &Path) -> T {
         .unwrap_or_default()
 }
 
-fn write_json<T: Serialize>(path: &Path, value: &T) {
+/// Tulis JSON atomik; true hanya kalau berkas tujuan
+/// benar-benar terganti, supaya pemanggil yang mengklaim
+/// "tersimpan" ke pengguna tidak berbohong saat disk gagal.
+fn write_json<T: Serialize>(path: &Path, value: &T) -> bool {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    if let Ok(s) = serde_json::to_string_pretty(value) {
-        let tmp = path.with_extension("json.tmp");
-        if std::fs::write(&tmp, s).is_ok() {
-            let _ = std::fs::rename(&tmp, path);
+    match serde_json::to_string_pretty(value) {
+        Ok(s) => {
+            let tmp = path.with_extension("json.tmp");
+            std::fs::write(&tmp, s).is_ok() && std::fs::rename(&tmp, path).is_ok()
         }
+        Err(_) => false,
     }
 }
 
@@ -350,8 +355,8 @@ impl Store {
     pub fn save_settings(&self) {
         write_json(&self.dir.join("settings.json"), &self.settings);
     }
-    pub fn save_bookmarks(&self) {
-        write_json(&self.dir.join("bookmarks.json"), &self.bookmarks);
+    pub fn save_bookmarks(&self) -> bool {
+        write_json(&self.dir.join("bookmarks.json"), &self.bookmarks)
     }
     pub fn save_history(&self) {
         write_json(&self.dir.join("history.json"), &self.history);
@@ -458,12 +463,11 @@ impl Store {
     /// Pemanggil menyaring tab privat/sekali pakai/beranda;
     /// tab tidur cukup URL+judulnya, tidak dibangunkan.
     pub fn bookmark_tabs(&mut self, tabs: &[(String, String)]) -> (usize, usize) {
-        let key = |u: &str| u.trim().to_ascii_lowercase().trim_end_matches('/').to_string();
         let (mut added, mut skipped) = (0, 0);
         for (title, url) in tabs {
             if self.bookmarks.len() >= 1000
                 || !(url.starts_with("https://") || url.starts_with("http://"))
-                || self.bookmarks.iter().any(|b| key(&b.url) == key(url))
+                || self.bookmarks.iter().any(|b| bookmark_dedupe_key(&b.url) == bookmark_dedupe_key(url))
             {
                 skipped += 1;
                 continue;
@@ -492,10 +496,9 @@ impl Store {
     /// Yang sudah ada (URL sama, beda garis miring ekor pun)
     /// dilewati. Mengembalikan jumlah yang benar-benar masuk.
     pub fn import_bookmarks(&mut self, html: &str) -> usize {
-        let key = |u: &str| u.trim().to_ascii_lowercase().trim_end_matches('/').to_string();
         let mut added = 0;
         for (title, url) in parse_bookmark_import(html) {
-            if self.bookmarks.iter().any(|b| key(&b.url) == key(&url)) {
+            if self.bookmarks.iter().any(|b| bookmark_dedupe_key(&b.url) == bookmark_dedupe_key(&url)) {
                 continue;
             }
             self.bookmarks.push(Bookmark { title, url });
@@ -505,6 +508,37 @@ impl Store {
             self.save_bookmarks();
         }
         added
+    }
+
+    /// Edit judul+alamat bookmark di `index` profil aktif
+    /// ini saja: posisi/urutan tidak berubah, profil lain
+    /// tidak disentuh (store ini memang satu profil).
+    /// Validasi penuh di logic::validate_bookmark_edit;
+    /// penolakan apa pun berarti tidak ada yang berubah
+    /// dan tidak ada yang ditulis. Sukses hanya diklaim
+    /// sesudah berkas tertulis: gagal menulis memulihkan
+    /// isi lama di memori dan mengembalikan SaveFailed.
+    /// Ekspor dan saran alamat membaca daftar yang sama,
+    /// jadi nilai baru langsung terpakai tanpa restart.
+    pub fn edit_bookmark(
+        &mut self,
+        index: usize,
+        title: &str,
+        url: &str,
+    ) -> Result<(), BookmarkEditError> {
+        let existing: Vec<(&str, &str)> = self
+            .bookmarks
+            .iter()
+            .map(|b| (b.title.as_str(), b.url.as_str()))
+            .collect();
+        let (title, url) = validate_bookmark_edit(&existing, index, title, url)?;
+        let old = self.bookmarks[index].clone();
+        self.bookmarks[index] = Bookmark { title, url };
+        if !self.dir.as_os_str().is_empty() && !self.save_bookmarks() {
+            self.bookmarks[index] = old;
+            return Err(BookmarkEditError::SaveFailed);
+        }
+        Ok(())
     }
 
     /// Ekspor semua bookmark ke HTML Netscape siap impor browser lain.
@@ -785,6 +819,46 @@ mod tests {
         assert_eq!(added, 1);
         assert_eq!(s.bookmarks.len(), 2);
         assert_eq!(s.bookmarks[1].title, "Baru");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn edit_bookmark_urutan_tetap_dan_tolak_tidak_mengubah() {
+        let dir = std::env::temp_dir().join(format!("hampa-edit-{}", std::process::id()));
+        let mut s = Store { dir: dir.clone(), ..Default::default() };
+        s.toggle_bookmark("Satu", "https://satu.example/");
+        s.toggle_bookmark("Dua", "https://dua.example/");
+        s.toggle_bookmark("Tiga", "https://tiga.example/");
+        // Sukses: posisi tengah tetap, tetangga utuh, dan
+        // ekspor langsung memakai nilai baru.
+        s.edit_bookmark(1, "Dua Baru", "https://dua-baru.example/x?q=1")
+            .unwrap();
+        let urutan: Vec<&str> = s.bookmarks.iter().map(|b| b.title.as_str()).collect();
+        assert_eq!(urutan, ["Satu", "Dua Baru", "Tiga"]);
+        assert_eq!(s.bookmarks[1].url, "https://dua-baru.example/x?q=1");
+        assert!(s.export_bookmarks().contains("Dua Baru"));
+        assert!(s.export_bookmarks().contains("https://dua-baru.example/x?q=1"));
+        // Tertulis ke berkas profil ini: muat ulang sama.
+        let muat = Store::load(dir.clone());
+        assert_eq!(muat.bookmarks, s.bookmarks);
+        // Semua penolakan: daftar persis seperti sebelum.
+        let sebelum = s.bookmarks.clone();
+        for (judul, url) in [
+            ("", "https://baru.example/"),
+            ("   ", "https://baru.example/"),
+            ("Dua Baru", "javascript:alert(1)"),
+            ("Dua Baru", "https://user:pass@baru.example/"),
+            ("Dua Baru", "https://satu.example"), // tabrakan, beda garis miring ekor
+            ("Dua Baru", "teks pencarian"),
+        ] {
+            assert!(s.edit_bookmark(1, judul, url).is_err(), "{judul} {url}");
+            assert_eq!(s.bookmarks, sebelum);
+        }
+        assert_eq!(
+            s.edit_bookmark(9, "X", "https://x.example/"),
+            Err(BookmarkEditError::NotFound)
+        );
+        assert_eq!(s.bookmarks, sebelum);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -1242,6 +1242,24 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
         }
     }
 
+    /// Tahap editor bookmark di kolom alamat yang sama:
+    /// judul dulu, lalu alamat. Enter tahap judul lanjut
+    /// ke alamat, Enter tahap alamat Simpan, Esc Batal di
+    /// tahap mana pun. Tidak ada yang disimpan sebelum
+    /// Simpan, dan batal tidak mengubah apa pun.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum BookmarkEditStage {
+        Title,
+        Url,
+    }
+
+    struct BookmarkEditState {
+        index: usize,
+        stage: BookmarkEditStage,
+        /// Judul bersih hasil tahap pertama, menunggu alamat.
+        title: String,
+    }
+
     struct App {
         store: Store,
         tabs: Vec<Tab>,
@@ -1336,6 +1354,11 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
         /// dan urutan tokennya.
         pdf_job: Option<PdfJob>,
         pdf_seq: u64,
+        /// Editor bookmark yang sedang jalan (panel Bookmark
+        /// + kolom alamat), memori saja. Selama aktif klik
+        /// baris panel diabaikan dan aksi lain membatalkannya
+        /// dulu, jadi indeksnya tidak pernah basi diam-diam.
+        bookmark_edit: Option<BookmarkEditState>,
         /// Cache favicon memori profil aktif, tab normal saja.
         favicon_cache: FaviconCache,
         profile: String,
@@ -2610,6 +2633,12 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             if self.panel == Panel::SiteInfo && panel != Panel::SiteInfo {
                 self.clear_site_info();
             }
+            if panel != Panel::Bookmarks && self.bookmark_edit.is_some() {
+                // Meninggalkan panel Bookmark membatalkan edit
+                // yang belum disimpan; bookmark utuh.
+                self.bookmark_edit = None;
+                native::clear_bookmark_edit_mode();
+            }
             self.panel = panel;
         }
 
@@ -3700,6 +3729,198 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             }
         }
 
+        /// Label penolakan edit bookmark, dua bahasa. Semua
+        /// penolakan berarti bookmark lama utuh.
+        fn bookmark_edit_error_label(&self, err: BookmarkEditError) -> String {
+            let en = self.store.settings.lang == "en";
+            match (err, en) {
+                (BookmarkEditError::TitleEmpty, true) => {
+                    "Title must not be empty. Bookmark unchanged.".into()
+                }
+                (BookmarkEditError::TitleEmpty, false) => {
+                    "Judul tidak boleh kosong. Bookmark tidak diubah.".into()
+                }
+                (BookmarkEditError::TitleTooLong, true) => format!(
+                    "Title is too long (max {MAX_BOOKMARK_TITLE_CHARS} characters). Bookmark unchanged."
+                ),
+                (BookmarkEditError::TitleTooLong, false) => format!(
+                    "Judul terlalu panjang (maks {MAX_BOOKMARK_TITLE_CHARS} karakter). Bookmark tidak diubah."
+                ),
+                (BookmarkEditError::UrlInvalid, true) => {
+                    "Invalid address. Bookmark unchanged.".into()
+                }
+                (BookmarkEditError::UrlInvalid, false) => {
+                    "Alamat tidak sah. Bookmark tidak diubah.".into()
+                }
+                (BookmarkEditError::UrlDuplicate, true) => {
+                    "A bookmark with this address already exists. Nothing was changed.".into()
+                }
+                (BookmarkEditError::UrlDuplicate, false) => {
+                    "Bookmark dengan alamat ini sudah ada. Tidak ada yang diubah.".into()
+                }
+                (BookmarkEditError::NotFound, true) => {
+                    "Bookmark not found. Nothing was changed.".into()
+                }
+                (BookmarkEditError::NotFound, false) => {
+                    "Bookmark tidak ditemukan. Tidak ada yang diubah.".into()
+                }
+                (BookmarkEditError::SaveFailed, true) => {
+                    "Could not save. Bookmark unchanged.".into()
+                }
+                (BookmarkEditError::SaveFailed, false) => {
+                    "Gagal menyimpan. Bookmark tidak diubah.".into()
+                }
+            }
+        }
+
+        /// Klik baris panel Bookmark: dua baris per bookmark
+        /// (judul buat membuka, Edit buat mengedit judul dan
+        /// alamat di kolom alamat yang sama, tanpa shortcut
+        /// baru dan nol renderer/proses baru). Alamat
+        /// divalidasi ulang saat dibuka: entri hasil edit
+        /// tangan berskema berbahaya atau beruserinfo tidak
+        /// pernah dinavigasikan. Selama editor jalan klik
+        /// baris diabaikan, Esc/Batal yang membatalkan.
+        fn click_bookmark_row(
+            &mut self,
+            window: &tao::window::Window,
+            row: usize,
+            w: f64,
+            h: f64,
+        ) {
+            if self.bookmark_edit.is_some() {
+                return;
+            }
+            let (index, action) = (row / 2, row % 2);
+            let Some(bookmark) = self.store.bookmarks.get(index).cloned() else {
+                return;
+            };
+            if action == 1 {
+                self.clear_suggestions();
+                self.bookmark_edit = Some(BookmarkEditState {
+                    index,
+                    stage: BookmarkEditStage::Title,
+                    title: String::new(),
+                });
+                native::set_bookmark_edit_mode(&bookmark.title);
+                return;
+            }
+            if reading_list_url_ok(&bookmark.url) {
+                // Skema huruf besar (edit tangan) tetap dibuka
+                // sebagai alamat, bukan pencarian.
+                let url = match bookmark.url.split_once("://") {
+                    Some((scheme, rest)) => {
+                        format!("{}://{rest}", scheme.to_ascii_lowercase())
+                    }
+                    None => bookmark.url.clone(),
+                };
+                self.navigate_active(window, &url, w, h);
+            } else {
+                native::show_toast(
+                    self.hwnd,
+                    if self.store.settings.lang == "en" {
+                        "This link cannot be opened"
+                    } else {
+                        "Tautan ini tidak bisa dibuka"
+                    },
+                );
+            }
+        }
+
+        /// Enter di editor bookmark. Tahap judul: judul sah
+        /// lanjut ke tahap alamat (alamat lama terisi),
+        /// judul tidak sah tetap di editor dengan labelnya
+        /// dan ketikan tidak hilang. Tahap alamat adalah
+        /// Simpan eksplisit: validasi penuh + tulis berkas
+        /// profil aktif saja; berhasil berarti toast
+        /// Tersimpan dan panel tetap terbuka, ditolak
+        /// berarti label penolakan dan editor tetap terbuka
+        /// di alamat yang diketik (kecuali bookmark hilang
+        /// atau gagal menulis, editor ditutup).
+        fn bookmark_edit_step(&mut self, text: &str) {
+            let Some(state) = self.bookmark_edit.as_ref() else {
+                native::clear_bookmark_edit_mode();
+                return;
+            };
+            let (index, stage) = (state.index, state.stage);
+            match stage {
+                BookmarkEditStage::Title => match validate_bookmark_title(text) {
+                    Ok(title) => {
+                        let Some(url) =
+                            self.store.bookmarks.get(index).map(|b| b.url.clone())
+                        else {
+                            self.bookmark_edit = None;
+                            native::clear_bookmark_edit_mode();
+                            let label =
+                                self.bookmark_edit_error_label(BookmarkEditError::NotFound);
+                            native::show_toast(self.hwnd, &label);
+                            return;
+                        };
+                        if let Some(state) = self.bookmark_edit.as_mut() {
+                            state.stage = BookmarkEditStage::Url;
+                            state.title = title;
+                        }
+                        native::set_bookmark_edit_mode(&url);
+                    }
+                    Err(err) => {
+                        let label = self.bookmark_edit_error_label(err);
+                        native::show_toast(self.hwnd, &label);
+                        native::set_bookmark_edit_mode(text);
+                    }
+                },
+                BookmarkEditStage::Url => {
+                    let title = state.title.clone();
+                    match self.store.edit_bookmark(index, &title, text) {
+                        Ok(()) => {
+                            self.bookmark_edit = None;
+                            native::clear_bookmark_edit_mode();
+                            native::show_toast(
+                                self.hwnd,
+                                if self.store.settings.lang == "en" {
+                                    "Saved"
+                                } else {
+                                    "Tersimpan"
+                                },
+                            );
+                        }
+                        Err(err) => {
+                            let label = self.bookmark_edit_error_label(err);
+                            native::show_toast(self.hwnd, &label);
+                            if matches!(
+                                err,
+                                BookmarkEditError::NotFound
+                                    | BookmarkEditError::SaveFailed
+                            ) {
+                                self.bookmark_edit = None;
+                                native::clear_bookmark_edit_mode();
+                            } else {
+                                native::set_bookmark_edit_mode(text);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        /// Batal edit bookmark: state dibuang, kolom alamat
+        /// kembali ke URL tab aktif, panel tetap terbuka,
+        /// bookmark tidak diubah apa pun.
+        fn cancel_bookmark_edit(&mut self, toast: bool) {
+            if self.bookmark_edit.take().is_some() {
+                native::clear_bookmark_edit_mode();
+                if toast {
+                    native::show_toast(
+                        self.hwnd,
+                        if self.store.settings.lang == "en" {
+                            "Cancelled. Bookmark unchanged."
+                        } else {
+                            "Batal. Bookmark tidak diubah."
+                        },
+                    );
+                }
+            }
+        }
+
         /// Baca keadaan operation unduhan hidup ke entri panel:
         /// persen/byte, jalan/jeda, dan terminal. Dipanggil
         /// tiap sync (tick 1 detik + sesudah event), nol proses
@@ -3846,14 +4067,50 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
         fn panel_rows(&mut self) -> (String, Vec<(String, String)>) {
             let en = self.store.settings.lang == "en";
             match self.panel {
-                Panel::Bookmarks => (
-                    if en { "Bookmarks" } else { "Bookmark" }.into(),
-                    self.store
-                        .bookmarks
-                        .iter()
-                        .map(|b| (b.title.clone(), b.url.clone()))
-                        .collect(),
-                ),
+                Panel::Bookmarks => {
+                    // Dua baris per bookmark (buka, lalu Edit),
+                    // pola daftar bacaan. Judul panel jadi
+                    // petunjuk editor selama edit jalan:
+                    // tahap, Enter, dan Esc/Batal selalu
+                    // terlihat, bukan cuma toast sesaat.
+                    let plain = |t: &str| t.replace('&', "&&");
+                    let title = match (self.bookmark_edit.as_ref().map(|e| e.stage), en) {
+                        (Some(BookmarkEditStage::Title), true) => {
+                            "Editing bookmark title \u{b7} Enter for address \u{b7} Esc Cancel".into()
+                        }
+                        (Some(BookmarkEditStage::Title), false) => {
+                            "Mengedit judul bookmark \u{b7} Enter lanjut alamat \u{b7} Esc Batal".into()
+                        }
+                        (Some(BookmarkEditStage::Url), true) => {
+                            "Editing bookmark address \u{b7} Enter Save \u{b7} Esc Cancel".into()
+                        }
+                        (Some(BookmarkEditStage::Url), false) => {
+                            "Mengedit alamat bookmark \u{b7} Enter Simpan \u{b7} Esc Batal".into()
+                        }
+                        (None, true) => "Bookmarks".into(),
+                        (None, false) => "Bookmark".into(),
+                    };
+                    let mut rows: Vec<(String, String)> = Vec::new();
+                    if self.store.bookmarks.is_empty() {
+                        rows.push((
+                            if en {
+                                "No bookmarks yet".into()
+                            } else {
+                                "Belum ada bookmark".into()
+                            },
+                            if en {
+                                "Press Ctrl+D on a page to bookmark it".into()
+                            } else {
+                                "Tekan Ctrl+D di halaman buat mem-bookmark".into()
+                            },
+                        ));
+                    }
+                    for b in &self.store.bookmarks {
+                        rows.push((plain(&b.title), plain(&b.url)));
+                        rows.push(("Edit".into(), plain(&b.title)));
+                    }
+                    (title, rows)
+                }
                 Panel::History => (
                     if en { "History" } else { "Riwayat" }.into(),
                     self.store
@@ -5056,6 +5313,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             perm_list_keys: Vec::new(),
             pdf_job: None,
             pdf_seq: 0,
+            bookmark_edit: None,
             favicon_cache: FaviconCache::default(),
             profile: profile_name(),
             restoring: true,
@@ -5750,6 +6008,23 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
     }
 
     fn handle_action(app: &mut App, window: &tao::window::Window, action: Action, w: f64, h: f64) {
+        // Selama editor bookmark jalan: Enter/Esc editor
+        // diteruskan, klik baris panel Bookmark diabaikan,
+        // Esc dari jendela utama hanya membatalkan edit
+        // (bukan stop muatan), dan aksi lain apa pun
+        // membatalkan edit dulu baru jalan, jadi indeks
+        // editor tidak pernah menunjuk bookmark yang salah.
+        if app.bookmark_edit.is_some() {
+            match &action {
+                Action::BookmarkEditStep(_) | Action::BookmarkEditCancel => {}
+                Action::PanelRow(_) if app.panel == Panel::Bookmarks => return,
+                Action::Shortcut(a) if a == "stop" => {
+                    app.cancel_bookmark_edit(true);
+                    return;
+                }
+                _ => app.cancel_bookmark_edit(true),
+            }
+        }
         match action {
             Action::Activate(i) => app.activate(window, i, w, h),
             Action::Close(i) => app.close_tab(window, i, w, h),
@@ -5780,11 +6055,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 }
             }
             Action::PanelRow(i) => match app.panel {
-                Panel::Bookmarks => {
-                    if let Some(b) = app.store.bookmarks.get(i).cloned() {
-                        app.navigate_active(window, &b.url, w, h);
-                    }
-                }
+                Panel::Bookmarks => app.click_bookmark_row(window, i, w, h),
                 Panel::History => {
                     let url = app
                         .store
@@ -5831,11 +6102,22 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             Action::RenameGroup(old, new_raw) => {
                 app.rename_group_active(&old, &new_raw, w, h)
             }
+            Action::BookmarkEditStep(text) => app.bookmark_edit_step(&text),
+            Action::BookmarkEditCancel => app.cancel_bookmark_edit(true),
             Action::AddressEdited(text) => app.address_edited(&text),
         }
     }
 
     fn shortcut_action(app: &mut App, window: &tao::window::Window, action: &str, w: f64, h: f64) {
+        // Editor bookmark memegang kolom alamat: shortcut
+        // dari halaman/menu tidak merebutnya. Esc hanya
+        // membatalkan edit.
+        if app.bookmark_edit.is_some() {
+            if action == "stop" {
+                app.cancel_bookmark_edit(true);
+            }
+            return;
+        }
         if let Some(q) = action.strip_prefix("findq:") {
             if let Some(view) = app.tabs.get(app.active).and_then(|t| t.view.as_ref()) {
                 let js = format!(

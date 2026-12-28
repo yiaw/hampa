@@ -216,6 +216,108 @@ pub fn reading_list_url_ok(url: &str) -> bool {
     site_origin(url).is_some()
 }
 
+/// Batas edit bookmark: judul dan alamat. Sama dengan batas
+/// daftar bacaan supaya satu aturan gampang diingat.
+pub const MAX_BOOKMARK_TITLE_CHARS: usize = 300;
+pub const MAX_BOOKMARK_URL_CHARS: usize = 2048;
+
+/// Kenapa edit bookmark ditolak. Semua penolakan berarti
+/// bookmark lama utuh, urutan tidak berubah, dan tidak ada
+/// yang ditulis ke disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BookmarkEditError {
+    /// Indeks tidak ada lagi (daftar berubah di tengah edit).
+    NotFound,
+    /// Judul kosong/spasi saja (atau isinya karakter kontrol
+    /// semua): ditolak, tidak diganti host diam-diam.
+    TitleEmpty,
+    /// Judul melewati MAX_BOOKMARK_TITLE_CHARS: ditolak
+    /// dengan label batas, tidak dipotong diam-diam.
+    TitleTooLong,
+    /// Alamat bukan http/https sah: skema lain, teks
+    /// pencarian, userinfo/kredensial, host tidak sah,
+    /// atau melewati MAX_BOOKMARK_URL_CHARS.
+    UrlInvalid,
+    /// Alamat sama dengan bookmark lain menurut kunci
+    /// dedupe yang sama seperti impor/bookmark semua tab.
+    UrlDuplicate,
+    /// Validasi lolos tapi menulis berkas gagal: isi lama
+    /// dipulihkan, tidak diklaim tersimpan.
+    SaveFailed,
+}
+
+/// Kunci dedupe bookmark: huruf kecil, garis miring ekor
+/// dibuang. Satu-satunya definisi, dipakai impor, bookmark
+/// semua tab, dan edit, jadi "alamat sama" tidak pernah
+/// beda arti antarjalur.
+pub fn bookmark_dedupe_key(url: &str) -> String {
+    url.trim()
+        .to_ascii_lowercase()
+        .trim_end_matches('/')
+        .to_string()
+}
+
+/// Judul bookmark hasil edit yang boleh disimpan: spasi
+/// tepi dibuang, karakter kontrol/override arah teks
+/// diratakan jadi spasi (clean_untrusted_text), emoji dan
+/// teks lain utuh. Kosong ditolak, lewat batas ditolak.
+pub fn validate_bookmark_title(raw: &str) -> Result<String, BookmarkEditError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(BookmarkEditError::TitleEmpty);
+    }
+    if trimmed.chars().count() > MAX_BOOKMARK_TITLE_CHARS {
+        return Err(BookmarkEditError::TitleTooLong);
+    }
+    let clean = clean_untrusted_text(trimmed, MAX_BOOKMARK_TITLE_CHARS);
+    if clean.is_empty() {
+        Err(BookmarkEditError::TitleEmpty)
+    } else {
+        Ok(clean)
+    }
+}
+
+/// Validasi edit satu bookmark di `index` dari daftar
+/// (judul, url) profil aktif. Mengembalikan (judul, alamat)
+/// bersih siap simpan di posisi yang sama: skema alamat
+/// dinormalkan huruf kecil, sisanya persis seperti diketik
+/// (query, port, dan host intranet http diterima). Alamat
+/// yang sama dengan bookmark itu sendiri boleh (edit judul
+/// saja); tabrakan dengan bookmark lain ditolak, termasuk
+/// yang cuma beda garis miring ekor. Tanpa jaringan dan
+/// tanpa mengambil judul/favicon apa pun.
+pub fn validate_bookmark_edit(
+    existing: &[(&str, &str)],
+    index: usize,
+    title: &str,
+    url: &str,
+) -> Result<(String, String), BookmarkEditError> {
+    if index >= existing.len() {
+        return Err(BookmarkEditError::NotFound);
+    }
+    let title = validate_bookmark_title(title)?;
+    let url = url.trim();
+    if url.chars().count() > MAX_BOOKMARK_URL_CHARS || !reading_list_url_ok(url) {
+        return Err(BookmarkEditError::UrlInvalid);
+    }
+    let key = bookmark_dedupe_key(url);
+    if existing
+        .iter()
+        .enumerate()
+        .any(|(i, (_, other))| i != index && bookmark_dedupe_key(other) == key)
+    {
+        return Err(BookmarkEditError::UrlDuplicate);
+    }
+    // Skema huruf kecil supaya jalur buka yang hanya
+    // mengenal http:// dan https:// huruf kecil tetap
+    // membuka alamat ini sebagai alamat, bukan pencarian.
+    let url = match url.split_once("://") {
+        Some((scheme, rest)) => format!("{}://{rest}", scheme.to_ascii_lowercase()),
+        None => url.to_string(),
+    };
+    Ok((title, url))
+}
+
 /// Hasil klasifikasi input view-source: yang diketik manual di
 /// address bar.
 #[derive(Debug, PartialEq, Eq)]
@@ -569,8 +671,11 @@ pub fn address_suggestions(
         .take(MAX_SUGGESTION_BOOKMARK_SCAN)
         .enumerate()
     {
-        let lower = url.to_ascii_lowercase();
-        if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+        // Alamat bookmark divalidasi ulang penuh (bukan
+        // cuma awalan skema): entri hasil edit tangan
+        // beruserinfo, berspasi, atau host tidak sah tidak
+        // pernah disarankan, sama seperti saat dibuka.
+        if !reading_list_url_ok(url) {
             continue;
         }
         if let Some(rank) = suggestion_rank(&q, title, url) {
@@ -4389,6 +4494,123 @@ mod tests {
         let html = export_bookmarks_html(&[], 1);
         assert!(html.contains("<DL><p>"));
         assert!(parse_bookmark_import(&html).is_empty());
+    }
+
+    #[test]
+    fn edit_bookmark_sukses_judul_dan_alamat() {
+        let existing = [
+            ("Lama", "https://lama.example/"),
+            ("Lain", "https://lain.example/"),
+        ];
+        // Judul emoji + alamat intranet http berport + query
+        // biasa diterima; spasi tepi dibuang, skema jadi
+        // huruf kecil, sisanya persis.
+        let got = validate_bookmark_edit(
+            &existing,
+            0,
+            "  Baru \u{1f600}  ",
+            " HTTP://intranet:8080/cari?q=kopi&hal=2 ",
+        )
+        .unwrap();
+        assert_eq!(
+            got,
+            (
+                "Baru \u{1f600}".to_string(),
+                "http://intranet:8080/cari?q=kopi&hal=2".to_string()
+            )
+        );
+        // Edit judul saja pada alamat yang sama tetap boleh,
+        // termasuk beda garis miring ekor dari dirinya.
+        let got = validate_bookmark_edit(&existing, 0, "Judul saja", "https://lama.example")
+            .unwrap();
+        assert_eq!(got.0, "Judul saja");
+        // Indeks basi ditolak, bukan panik.
+        assert_eq!(
+            validate_bookmark_edit(&existing, 9, "X", "https://x.example/"),
+            Err(BookmarkEditError::NotFound)
+        );
+    }
+
+    #[test]
+    fn edit_bookmark_tabrakan_termasuk_garis_miring_ekor() {
+        let existing = [
+            ("Satu", "https://satu.example/"),
+            ("Dua", "https://dua.example/halaman"),
+        ];
+        // Persis sama dengan bookmark lain: tabrakan.
+        assert_eq!(
+            validate_bookmark_edit(&existing, 0, "Satu", "https://dua.example/halaman"),
+            Err(BookmarkEditError::UrlDuplicate)
+        );
+        // Cuma beda garis miring ekor (dan huruf besar):
+        // tetap tabrakan menurut dedupe impor.
+        assert_eq!(
+            validate_bookmark_edit(&existing, 0, "Satu", "HTTPS://DUA.example/halaman/"),
+            Err(BookmarkEditError::UrlDuplicate)
+        );
+    }
+
+    #[test]
+    fn edit_bookmark_skema_terlarang_dan_userinfo_ditolak() {
+        let existing = [("Satu", "https://satu.example/")];
+        for url in [
+            "javascript:alert(1)",
+            "data:text/html,halo",
+            "file:///C:/rahasia.txt",
+            "blob:https://satu.example/abc",
+            "about:blank",
+            "view-source:https://satu.example/",
+            "hampa://beranda",
+            "chrome://settings",
+            // Teks pencarian / tanpa skema bukan alamat.
+            "kucing lucu",
+            "satu.example/halaman",
+            // Userinfo/kredensial tidak pernah disimpan.
+            "https://user:pass@satu.example/",
+            "https://user@satu.example/",
+            // Spasi, backslash, host tidak sah, port rusak.
+            "https://satu.example/a b",
+            "https://satu.example\\@jahat.example/",
+            "https://999.1.1.1/",
+            "https://satu.example:99999/",
+            "",
+            "   ",
+        ] {
+            assert_eq!(
+                validate_bookmark_edit(&existing, 0, "Satu", url),
+                Err(BookmarkEditError::UrlInvalid),
+                "{url}"
+            );
+        }
+        // Lewat 2.048 karakter ditolak walau bentuknya sah.
+        let panjang = format!("https://satu.example/{}", "a".repeat(2048));
+        assert_eq!(
+            validate_bookmark_edit(&existing, 0, "Satu", &panjang),
+            Err(BookmarkEditError::UrlInvalid)
+        );
+    }
+
+    #[test]
+    fn edit_bookmark_judul_kosong_panjang_kontrol() {
+        let existing = [("Satu", "https://satu.example/")];
+        for judul in ["", "   ", "\u{1}\u{2}"] {
+            assert_eq!(
+                validate_bookmark_edit(&existing, 0, judul, "https://satu.example/"),
+                Err(BookmarkEditError::TitleEmpty),
+                "{judul:?}"
+            );
+        }
+        // 300 pas diterima, 301 ditolak tanpa dipotong.
+        assert!(validate_bookmark_title(&"x".repeat(300)).is_ok());
+        assert_eq!(
+            validate_bookmark_title(&"x".repeat(301)),
+            Err(BookmarkEditError::TitleTooLong)
+        );
+        // Karakter kontrol diratakan aman, emoji utuh.
+        assert_eq!(
+            validate_bookmark_title("Baris\nbaru\t\u{1f600}").unwrap(),
+            "Baris baru \u{1f600}"
+        );
     }
 
     #[test]

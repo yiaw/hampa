@@ -82,6 +82,13 @@ pub enum Action {
     Shortcut(String),
     /// Ganti nama grup: (nama lama, nama baru mentah).
     RenameGroup(String, String),
+    /// Enter di editor bookmark (judul lalu alamat, kolom
+    /// alamat yang sama): teks tahap ini. Main yang
+    /// memutuskan lanjut tahap, simpan, atau tetap di
+    /// editor dengan label penolakan.
+    BookmarkEditStep(String),
+    /// Esc di editor bookmark: batal, tidak ada yang diubah.
+    BookmarkEditCancel,
     /// Teks kolom alamat berubah oleh pengguna (ketik, hapus,
     /// tempel, potong): main menghitung saran alamat lokal.
     /// Perubahan programatis tidak pernah mengirim ini.
@@ -207,6 +214,11 @@ struct Shared {
     /// Some(nama grup lama) selama kolom alamat dipakai
     /// mengedit nama grup; Enter menerapkan, Esc batal.
     rename_mode: Option<String>,
+    /// True selama kolom alamat dipakai mengedit bookmark
+    /// (judul lalu alamat). Tahap dan indeksnya milik main;
+    /// native hanya menahan saran, menimpa teks, dan
+    /// meneruskan Enter/Esc sebagai aksi edit.
+    bookmark_edit: bool,
     panel_scroll: i32,
     hover: (i32, i32),
     /// Umpan balik singkat di chrome native (mis. "Alamat
@@ -1569,7 +1581,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     cell.borrow().as_ref().map(|sh| {
                         (
                             sh.suppress_edit_change,
-                            sh.find_mode || sh.rename_mode.is_some(),
+                            sh.find_mode || sh.rename_mode.is_some() || sh.bookmark_edit,
                             sh.list,
                             sh.snap.panel == Panel::Tabs,
                         )
@@ -1761,7 +1773,7 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
                 let down = wparam as u32 == 0x28;
                 let got = SHARED.with(|cell| {
                     cell.borrow_mut().as_mut().and_then(|sh| {
-                        if sh.find_mode || sh.rename_mode.is_some()
+                        if sh.find_mode || sh.rename_mode.is_some() || sh.bookmark_edit
                             || sh.snap.suggestions.is_empty()
                         {
                             return None;
@@ -1811,6 +1823,7 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
                         sh.snap.panel == Panel::Tabs
                             && !sh.find_mode
                             && sh.rename_mode.is_none()
+                            && !sh.bookmark_edit
                     }).unwrap_or(false)
                 });
                 if tab_search {
@@ -1824,7 +1837,7 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
                 // ketikan seperti biasa.
                 let chosen = SHARED.with(|cell| {
                     cell.borrow().as_ref().and_then(|sh| {
-                        if sh.find_mode || sh.rename_mode.is_some() {
+                        if sh.find_mode || sh.rename_mode.is_some() || sh.bookmark_edit {
                             return None;
                         }
                         sh.suggest_sel
@@ -1840,8 +1853,18 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
                     }
                 }
                 hide_suggestions(true);
-                // Enter: navigasi / cari
+                // Enter: navigasi / cari / langkah edit bookmark
                 let text = edit_text(hwnd);
+                let edit_bookmark = SHARED.with(|cell| {
+                    cell.borrow().as_ref().map(|sh| sh.bookmark_edit).unwrap_or(false)
+                });
+                if edit_bookmark {
+                    // Bendera tidak dimatikan di sini: main
+                    // memuat tahap berikutnya atau menutup
+                    // editor sesudah simpan/batal diputuskan.
+                    push_action(Action::BookmarkEditStep(text));
+                    return 0;
+                }
                 let (find, rename) = SHARED.with(|cell| {
                     cell.borrow_mut().as_mut().map(|sh| {
                         let f = sh.find_mode;
@@ -1869,7 +1892,7 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
                 // bukan menghentikan muatan halaman.
                 let saran = SHARED.with(|cell| {
                     cell.borrow().as_ref().and_then(|sh| {
-                        if sh.find_mode || sh.rename_mode.is_some() {
+                        if sh.find_mode || sh.rename_mode.is_some() || sh.bookmark_edit {
                             return None;
                         }
                         Some((sh.list, sh.suggest_query.clone()))
@@ -1883,6 +1906,16 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
                         SendMessageW(hwnd, 0x00B1, end as WPARAM, end as LPARAM);
                         return 0;
                     }
+                }
+                // Esc saat edit bookmark: batal eksplisit,
+                // main menutup editor dan memulihkan kolom
+                // alamat; bookmark tidak diubah apa pun.
+                let edit_bookmark = SHARED.with(|cell| {
+                    cell.borrow().as_ref().map(|sh| sh.bookmark_edit).unwrap_or(false)
+                });
+                if edit_bookmark {
+                    push_action(Action::BookmarkEditCancel);
+                    return 0;
                 }
                 // Esc saat edit nama grup: batal, nama lama
                 // tetap, kolom alamat kembali ke URL.
@@ -2101,6 +2134,7 @@ pub fn install(hwnd_isize: isize, scale: f64, wake: Box<dyn Fn()>) {
                 find_mode: false,
                 reader_scroll_max: std::cell::Cell::new(0),
                 rename_mode: None,
+                bookmark_edit: false,
                 panel_scroll: 0,
                 hover: (-1, -1),
                 toast: None,
@@ -2130,7 +2164,7 @@ pub fn sync(hwnd_isize: isize, snap: Snap) {
             let mut borrow = cell.borrow_mut();
             borrow.as_mut().map(|sh| {
                 let dark_changed = sh.snap.dark != snap.dark;
-                let editing_rename = sh.rename_mode.is_some();
+                let editing_rename = sh.rename_mode.is_some() || sh.bookmark_edit;
                 // Ganti panel: gulir kembali ke atas, baris
                 // pertama panel baru tidak tersembunyi sisa
                 // gulir panel lama. Keluar dari panel cari
@@ -2143,7 +2177,8 @@ pub fn sync(hwnd_isize: isize, snap: Snap) {
                 let restore_addr = sh.snap.panel == Panel::Tabs
                     && snap.panel != Panel::Tabs
                     && !sh.find_mode
-                    && sh.rename_mode.is_none();
+                    && sh.rename_mode.is_none()
+                    && !sh.bookmark_edit;
                 if panel_changed {
                     sh.panel_scroll = 0;
                 }
@@ -2152,6 +2187,9 @@ pub fn sync(hwnd_isize: isize, snap: Snap) {
                 // ditutup tanpa mengetik ulang.
                 let editor_mode =
                     editing_rename || sh.find_mode || snap.panel != Panel::None;
+                // editing_rename di atas sudah mencakup editor
+                // bookmark: teksnya tidak ditimpa URL tab dan
+                // saran tidak pernah tampil selama edit.
                 let suggestions_changed = sh.snap.suggestions != snap.suggestions;
                 if suggestions_changed {
                     // Hasil ketikan baru: pilihan lama batal,
@@ -2245,6 +2283,7 @@ pub fn begin_tab_search() {
         borrow.as_mut().map(|sh| {
             sh.find_mode = false;
             sh.rename_mode = None;
+            sh.bookmark_edit = false;
             sh.suggest_query.clear();
             sh.suggest_sel = None;
             sh.suggest_armed = false;
@@ -2266,6 +2305,7 @@ pub fn set_find_mode() {
         let mut borrow = cell.borrow_mut();
         borrow.as_mut().map(|sh| {
             sh.find_mode = true;
+            sh.bookmark_edit = false;
             sh.edit
         })
     });
@@ -2289,6 +2329,7 @@ pub fn set_rename_mode(old: &str) {
         borrow.as_mut().map(|sh| {
             sh.rename_mode = Some(old.to_string());
             sh.find_mode = false;
+            sh.bookmark_edit = false;
             sh.edit
         })
     });
@@ -2299,6 +2340,54 @@ pub fn set_rename_mode(old: &str) {
             set_edit_text(edit, old);
             SetFocus(edit);
             SendMessageW(edit, 0x00B1, 0, -1);
+        }
+    }
+}
+
+/// Muat satu tahap editor bookmark ke kolom alamat yang
+/// sama (judul dulu, lalu alamat): teks terisi dan
+/// terseleksi, Enter meneruskan BookmarkEditStep, Esc
+/// BookmarkEditCancel. Dipakai juga sesudah penolakan
+/// supaya teks ketikan tidak hilang. Nol proses/renderer
+/// baru, tanpa jaringan.
+pub fn set_bookmark_edit_mode(text: &str) {
+    let edit = SHARED.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        borrow.as_mut().map(|sh| {
+            sh.bookmark_edit = true;
+            sh.find_mode = false;
+            sh.rename_mode = None;
+            sh.suggest_query.clear();
+            sh.suggest_sel = None;
+            sh.suggest_armed = false;
+            sh.edit
+        })
+    });
+    if let Some(edit) = edit {
+        unsafe {
+            hide_suggestions(true);
+            set_edit_text(edit, text);
+            SetFocus(edit);
+            SendMessageW(edit, 0x00B1, 0, -1);
+        }
+    }
+}
+
+/// Tutup editor bookmark: kolom alamat kembali ke URL tab
+/// aktif. Panel bookmark tidak ditutup dari sini; sesudah
+/// simpan panel tetap terbuka, sesudah batal juga.
+pub fn clear_bookmark_edit_mode() {
+    let got = SHARED.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        borrow.as_mut().map(|sh| {
+            sh.bookmark_edit = false;
+            (sh.edit, sh.snap.url.clone())
+        })
+    });
+    if let Some((edit, url)) = got {
+        unsafe {
+            hide_suggestions(true);
+            set_edit_text(edit, &url);
         }
     }
 }
