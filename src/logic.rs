@@ -157,6 +157,63 @@ pub fn paste_go_target(text: &str, engine: &str) -> PasteGo {
     }
 }
 
+/// Hasil klasifikasi URL `target=_blank`/`window.open` dari
+/// halaman (handler new-window webview tab sumber).
+#[derive(Debug, PartialEq, Eq)]
+pub enum NewWindowTarget {
+    /// Buka tab baru sejenis tab sumbernya dengan URL ini.
+    Open(String),
+    /// Skema di luar daftar izin: tidak ada tab sama sekali,
+    /// tidak jadi pencarian, tidak meninggalkan tab kosong,
+    /// entri riwayat, atau cookie (Bragi).
+    Blocked,
+}
+
+/// Klasifikasi URL jendela baru dari halaman: daftar izin,
+/// bukan daftar blokir. Hanya http/https utuh dan
+/// about:blank yang boleh membuka tab; kosong berarti
+/// `window.open()` tanpa alamat, sama dengan about:blank.
+/// javascript:, data:, file:, blob:, view-source:, skema
+/// internal, dan skema lain apa pun ditolak sebelum tab
+/// dibuat. Ini beda dari address bar (normalize_input_with
+/// mengubah skema lain jadi pencarian): URL dari halaman
+/// tidak pernah boleh jadi pencarian, karena query-nya bisa
+/// memuat token dari tab privat/sekali pakai dan masuk
+/// riwayat profil. Handler tidak bisa membedakan klik
+/// tautan dari window.open otomatis, jadi tidak ada
+/// pengecualian data:/file: di jalur ini.
+pub fn new_window_target(url: &str) -> NewWindowTarget {
+    let s = url.trim();
+    if s.is_empty() {
+        return NewWindowTarget::Open("about:blank".into());
+    }
+    if is_http_url(s) {
+        // Skema dinormalkan huruf kecil, sisanya persis.
+        let (scheme, rest) = s.split_once("://").expect("http url");
+        return NewWindowTarget::Open(format!(
+            "{}://{rest}",
+            scheme.to_ascii_lowercase()
+        ));
+    }
+    if let Some(rest) = strip_prefix_ci(s, "about:blank") {
+        if rest.is_empty() || rest.starts_with('#') {
+            return NewWindowTarget::Open(format!("about:blank{rest}"));
+        }
+    }
+    NewWindowTarget::Blocked
+}
+
+/// Label toast penolakan jendela baru: singkat dan tanpa
+/// URL, karena URL dari tab privat bisa memuat token
+/// (Bragi).
+pub fn new_window_blocked_label(en: bool) -> &'static str {
+    if en {
+        "Link blocked: unsupported scheme"
+    } else {
+        "Tautan diblokir: skema tidak didukung"
+    }
+}
+
 /// Potong awalan ASCII tanpa peduli huruf besar/kecil; sisa
 /// dikembalikan persis apa adanya.
 fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
@@ -2457,6 +2514,44 @@ pub fn duplicate_insert_index(active: usize, tab_count: usize, pinned: &[bool]) 
     } else {
         (active + 1).min(tab_count)
     }
+}
+
+/// Posisi sisip + grup tab hasil `target=_blank`/
+/// `window.open` (Baldur/Khonsu): tepat sesudah jangkar
+/// (tab sumber, atau anak terakhir dari sumber yang sama
+/// supaya beberapa bukaan berurutan mempertahankan urutan
+/// kliknya), tab baru langsung aktif di pemanggil. Jenis
+/// mengikuti jenis tertangkap tab sumber dan tidak pernah
+/// diubah grup/pin: grup hanya diteruskan ke anak normal
+/// dari sumber bergrup (grup memang hanya buat tab normal
+/// bukan beranda tidak tersemat, lihat can_group_tab;
+/// privat/sekali pakai tidak pernah bergrup supaya tidak
+/// meninggalkan jejak di sesi tersimpan). Pin tidak
+/// diwarisi: anak sumber tersemat mendarat sebagai tab
+/// tak-tersemat pertama sesudah zona pin, tanpa grup.
+/// Jangkar hilang (tab sumber sudah ditutup sebelum event
+/// diproses): anak tetap sejenis jenis tertangkapnya dan
+/// mendarat di ujung strip, tanpa grup (Freya).
+pub fn new_window_insert(
+    anchor: Option<usize>,
+    kind: &str,
+    url: &str,
+    pinned: &[bool],
+    groups: &[Option<String>],
+) -> (usize, Option<String>) {
+    let count = pinned.len().min(groups.len());
+    let Some(anchor) = anchor.filter(|a| *a < count) else {
+        return (count, None);
+    };
+    if pinned[anchor] {
+        return (duplicate_insert_index(anchor, count, pinned), None);
+    }
+    let group = if can_group_tab(kind, url, false) {
+        groups[anchor].clone()
+    } else {
+        None
+    };
+    ((anchor + 1).min(count), group)
 }
 
 /// Posisi sisip + grup tab "Tempel dan jalan": tepat sesudah
@@ -5911,6 +6006,116 @@ mod tests {
         assert_eq!(duplicate_insert_index(2, 3, &pinned), 3);
         // semua ter-pin: duplikat masuk di ujung
         assert_eq!(duplicate_insert_index(0, 2, &[true, true]), 2);
+    }
+
+    #[test]
+    fn jendela_baru_daftar_izin_saja() {
+        let open = |u: &str| match new_window_target(u) {
+            NewWindowTarget::Open(url) => url,
+            other => panic!("{u:?} -> {other:?}"),
+        };
+        assert_eq!(open("https://contoh.id/a?b=1"), "https://contoh.id/a?b=1");
+        assert_eq!(open("http://contoh.id/"), "http://contoh.id/");
+        // skema huruf besar dinormalkan, sisanya persis
+        assert_eq!(open("HTTPS://Contoh.ID/A"), "https://Contoh.ID/A");
+        assert_eq!(open("about:blank"), "about:blank");
+        assert_eq!(open("ABOUT:BLANK#x"), "about:blank#x");
+        // window.open() tanpa alamat = about:blank
+        assert_eq!(open(""), "about:blank");
+        assert_eq!(open("  "), "about:blank");
+        // di luar daftar izin: ditolak, tidak jadi pencarian
+        // (beda dari address bar) dan tidak membuka tab
+        for u in [
+            "javascript:alert(1)",
+            "JaVaScRiPt:alert(1)",
+            " javascript:alert(1)",
+            "data:text/html,<h1>x</h1>",
+            "data:image/png;base64,AAAA",
+            "file:///C:/rahasia.txt",
+            "blob:https://contoh.id/123",
+            "vbscript:msgbox",
+            "view-source:https://contoh.id/",
+            "hampa://beranda",
+            "about:config",
+            "about:blanket",
+            "mailto:a@contoh.id",
+            "tel:+628123",
+            "chrome://settings",
+            "contoh.id/tanpa-skema",
+            "https://",
+            "https://contoh.id/ ada spasi",
+        ] {
+            assert_eq!(new_window_target(u), NewWindowTarget::Blocked, "{u}");
+        }
+        // label penolakan tidak memuat URL
+        assert!(!new_window_blocked_label(false).contains("://"));
+        assert!(!new_window_blocked_label(true).contains("://"));
+    }
+
+    #[test]
+    fn jendela_baru_posisi_dan_grup() {
+        let g = |s: Option<&str>| s.map(str::to_string);
+        let url = "https://contoh.id/";
+        // sesudah tab sumber, bukan di ujung strip
+        assert_eq!(
+            new_window_insert(Some(0), "normal", url, &[false; 3], &[None, None, None]),
+            (1, None)
+        );
+        assert_eq!(
+            new_window_insert(Some(2), "private", url, &[false; 3], &[None, None, None]),
+            (3, None)
+        );
+        // sumber bergrup: anak normal masuk grup sama tepat
+        // sesudah sumbernya
+        let groups = [None, g(Some("Grup 1")), g(Some("Grup 1")), None];
+        assert_eq!(
+            new_window_insert(Some(1), "normal", url, &[false; 4], &groups),
+            (2, g(Some("Grup 1")))
+        );
+        // anak privat/sekali pakai tidak pernah bergrup,
+        // walau jangkarnya bergrup
+        assert_eq!(
+            new_window_insert(Some(1), "private", url, &[false; 4], &groups),
+            (2, None)
+        );
+        assert_eq!(
+            new_window_insert(Some(1), "sekali-pakai", url, &[false; 4], &groups),
+            (2, None)
+        );
+        // sumber tersemat: pin tidak diwarisi, mendarat
+        // sesudah zona pin tanpa grup
+        assert_eq!(
+            new_window_insert(
+                Some(0),
+                "normal",
+                url,
+                &[true, true, false],
+                &[None, None, None]
+            ),
+            (2, None)
+        );
+        // sumber sudah ditutup: ujung strip, tanpa grup;
+        // jenisnya urusan pemanggil (jenis tertangkap)
+        assert_eq!(
+            new_window_insert(None, "private", url, &[false; 2], &[None, None]),
+            (2, None)
+        );
+        assert_eq!(
+            new_window_insert(Some(9), "normal", url, &[false; 2], &[None, None]),
+            (2, None)
+        );
+        // beberapa bukaan berurutan dari sumber yang sama:
+        // jangkar anak terakhir menjaga urutan klik
+        let mut strip = vec!["sumber", "lain"];
+        let mut anchor = Some(0);
+        for anak in ["anak1", "anak2", "anak3"] {
+            let pinned = vec![false; strip.len()];
+            let groups = vec![None; strip.len()];
+            let (at, _) = new_window_insert(anchor, "normal", url, &pinned, &groups);
+            strip.insert(at, anak);
+            anchor = Some(at);
+        }
+        assert_eq!(strip, ["sumber", "anak1", "anak2", "anak3", "lain"]);
     }
 
     #[test]

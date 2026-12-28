@@ -258,7 +258,15 @@ mod app {
         /// Hasil GetFavicon: (tab, token, origin saat meminta,
         /// piksel 16x16; None = rusak/ditolak, penanda netral).
         Favicon(u64, u64, String, Option<FaviconPixels>),
-        NewWindow(String),
+        /// Jendela baru dari halaman (target=_blank/
+        /// window.open): (url, jenis tab sumber, id tab
+        /// sumber). Jenis ditangkap handler webview tab
+        /// sumbernya saat event dibuat (Freya), bukan
+        /// dibaca ulang saat event diproses, jadi anak
+        /// tab privat/sekali pakai tetap sejenis walau
+        /// tab sumbernya sudah ditutup di antaranya dan
+        /// tidak bocor ke riwayat/cookie profil normal.
+        NewWindow(String, Kind, u64),
         /// (nama, path hasil, url, jenis tab, id tab):
         /// jenis dan id ikut supaya unduhan privat/Sekali
         /// Pakai bisa dihapus dari panel saat selesai dan
@@ -1453,6 +1461,11 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
         /// Nama grup tab yang dilipat: anggota selain yang
         /// pertama tersembunyi dari tab bar, tetap hidup/tidur.
         collapsed_groups: Vec<String>,
+        /// Anak jendela-baru terakhir: (id tab sumber,
+        /// id tab anak). Bukaan berurutan dari sumber
+        /// yang sama berjangkar ke anak terakhir supaya
+        /// urutan kliknya terjaga (Khonsu). Memori saja.
+        last_new_window_child: Option<(u64, u64)>,
         /// Saran alamat terakhir (judul, url, ter-bookmark)
         /// buat tab `suggestions_tab`; kosong di tab privat/
         /// sekali pakai, sesudah navigasi, dan ganti tab.
@@ -1781,7 +1794,11 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                     }
                 })
                 .with_new_window_req_handler(move |url, _features| {
-                    let _ = proxy5.send_event(UserEvent::NewWindow(url));
+                    // kind dan id tab pemilik webview ini
+                    // tertangkap di closure: jenis anak
+                    // ditetapkan di sini, sebelum navigasi
+                    // apa pun dimulai (Eir).
+                    let _ = proxy5.send_event(UserEvent::NewWindow(url, kind, id));
                     wry::NewWindowResponse::Deny
                 })
                 .with_download_started_handler(move |url, path| {
@@ -2045,6 +2062,94 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             self.layout(w, h);
             if self.tabs[at].url == HOME_URL {
                 native::focus_addr(false);
+            }
+            self.save_session();
+        }
+
+        /// Tab hasil target=_blank/window.open: sejenis
+        /// jenis tertangkap tab sumbernya (privat tetap
+        /// privat incognito, sekali pakai dapat folder
+        /// barunya sendiri lewat make_view, normal tetap
+        /// normal), tepat sesudah tab sumber atau anak
+        /// terakhir dari sumber yang sama, langsung aktif
+        /// (Baldur/Khonsu). Grup hanya diteruskan ke anak
+        /// normal dari sumber bergrup dan lipatannya
+        /// dibuka supaya anak terlihat; pin tidak
+        /// diwarisi. Tab sumber sudah ditutup: anak tetap
+        /// sejenis dan mendarat di ujung strip (Freya).
+        /// Riwayat/sesi mengikuti jenis anak lewat jalur
+        /// Loaded/save_session yang memang hanya mencatat
+        /// tab normal, jadi anak privat/sekali pakai
+        /// tidak masuk riwayat, sesi pulihan, atau tab
+        /// tertutup terakhir (Eir). Satu-satunya proses
+        /// baru tab yang memang dibuka halaman atas klik
+        /// user; tanpa shortcut baru.
+        fn open_new_window_tab(
+            &mut self,
+            window: &tao::window::Window,
+            kind: Kind,
+            source_id: u64,
+            url: &str,
+            w: f64,
+            h: f64,
+        ) {
+            self.clear_suggestions();
+            // Jangkar: anak terakhir dari sumber yang sama
+            // bila masih hidup, kalau tidak tab sumbernya
+            // sendiri; keduanya hilang berarti ujung strip.
+            let anchor = self
+                .last_new_window_child
+                .filter(|(src, _)| *src == source_id)
+                .and_then(|(_, child)| self.tabs.iter().position(|t| t.id == child))
+                .or_else(|| self.tabs.iter().position(|t| t.id == source_id));
+            let pinned: Vec<bool> = self.tabs.iter().map(|t| t.pinned).collect();
+            let groups: Vec<Option<String>> =
+                self.tabs.iter().map(|t| t.group.clone()).collect();
+            let (at, group) = new_window_insert(anchor, kind.as_str(), url, &pinned, &groups);
+            let zoom = self.zoom_for_tab(kind, url, 1.0, true);
+            let id = self.next_id;
+            self.next_id += 1;
+            let (view, ctx, data_dir) = self.make_view(window, id, kind, url, w, h);
+            if let Some(view) = &view {
+                let _ = view.zoom(zoom);
+            }
+            let title = host_of(url).unwrap_or_else(|| url.to_string());
+            self.tabs.insert(
+                at,
+                Tab {
+                    id,
+                    kind,
+                    title,
+                    url: url.to_string(),
+                    view,
+                    ctx,
+                    data_dir,
+                    created: now_unix(),
+                    last_active: Instant::now(),
+                    zoom,
+                    skip_history_once: false,
+                    pinned: false,
+                    group,
+                    muted: false,
+                    busy: false,
+                    scroll_y: 0.0,
+                    restore_scroll: false,
+                    favicon: None,
+                    favicon_origin: None,
+                    favicon_watermark: 0,
+                },
+            );
+            self.last_new_window_child = Some((source_id, id));
+            self.active = at;
+            // Anak aktif di grup terlipat membuka lipatannya,
+            // hasilnya selalu terlihat (Khonsu).
+            if let Some(g) = self.tabs[at].group.clone() {
+                self.collapsed_groups.retain(|c| c != &g);
+            }
+            self.close_panel();
+            self.layout(w, h);
+            if let Some(view) = &self.tabs[at].view {
+                let _ = view.focus();
             }
             self.save_session();
         }
@@ -8464,6 +8569,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             closed: Vec::new(),
             closed_groups: Vec::new(),
             collapsed_groups: Vec::new(),
+            last_new_window_child: None,
             suggestions: Vec::new(),
             suggestions_tab: None,
             tab_search_query: String::new(),
@@ -9044,9 +9150,22 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                     app.favicon_cache.put(key, pixels);
                 }
             }
-            UserEvent::NewWindow(url) => {
-                let url = normalize_input_with(&url, &app.store.settings.search_engine);
-                app.new_tab(window, Kind::Normal, &url, w, h, true);
+            UserEvent::NewWindow(url, kind, source_id) => {
+                // Daftar izin dulu sebelum tab dibuat:
+                // skema berbahaya tidak membuka tab, tidak
+                // jadi pencarian (query-nya bisa memuat
+                // token tab privat), dan toast-nya tanpa
+                // URL (Bragi). Jenis anak jenis tertangkap
+                // tab sumbernya, bukan Normal (Freya).
+                match new_window_target(&url) {
+                    NewWindowTarget::Open(url) => {
+                        app.open_new_window_tab(window, kind, source_id, &url, w, h);
+                    }
+                    NewWindowTarget::Blocked => {
+                        let en = app.store.settings.lang == "en";
+                        native::show_toast(app.hwnd, new_window_blocked_label(en));
+                    }
+                }
             }
             UserEvent::DownloadStarted(name, path, url, kind, tab_id) => {
                 // Unduhan hasil coba lagi mengganti entri
