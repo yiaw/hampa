@@ -112,18 +112,35 @@ mod app {
     /// gagal/dibatalkan. Byte dan can_resume dibaca dari operation
     /// WebView2-nya tiap sync selama jalan/jeda; selesai
     /// yang berkasnya hilang ditandai missing (label berkas
-    /// tidak ditemukan, folder tidak dibuka).
+    /// tidak ditemukan, folder tidak dibuka). Entri
+    /// privat/Sekali Pakai selesai langsung meninggalkan
+    /// daftar; gagal/dibatalkan tinggal selama sesi
+    /// privatnya hidup supaya bisa dicoba lagi, URL-nya
+    /// hanya di memori dan entri hilang saat sesi itu
+    /// ditutup, tanpa pemulihan sesudah restart.
     #[derive(Clone)]
     struct Download {
         name: String,
         path: String,
         url: String,
         kind: Kind,
+        /// Tab asal unduhan: coba lagi Sekali Pakai hanya
+        /// lewat tab persis ini (konteksnya sendiri),
+        /// privat lewat tab privat mana pun yang hidup
+        /// (konteks incognito bersama).
+        tab_id: u64,
         state: String,
         received: i64,
         total: i64,
         can_resume: bool,
         missing: bool,
+        /// Berapa kali entri ini sudah dicoba lagi dan
+        /// unduhan barunya benar-benar mulai.
+        retries: u32,
+        /// Coba lagi diklik dan unduhan barunya belum
+        /// mulai: kunci klik dobel per entri, kedaluwarsa
+        /// beberapa detik jadi label gagal memulai.
+        retry_pending: Option<Instant>,
         /// Tracker kecepatan/ETA panel (memori sesi saja,
         /// disampel hanya saat panel Unduhan terbuka).
         speed: DownloadSpeed,
@@ -242,10 +259,12 @@ mod app {
         /// piksel 16x16; None = rusak/ditolak, penanda netral).
         Favicon(u64, u64, String, Option<FaviconPixels>),
         NewWindow(String),
-        /// (nama, path hasil, url, jenis tab): jenis ikut
-        /// supaya unduhan privat/Sekali Pakai bisa dihapus
-        /// dari panel saat selesai/gagal/dibatalkan.
-        DownloadStarted(String, String, String, Kind),
+        /// (nama, path hasil, url, jenis tab, id tab):
+        /// jenis dan id ikut supaya unduhan privat/Sekali
+        /// Pakai bisa dihapus dari panel saat selesai dan
+        /// coba lagi gagal/dibatalkan jalan di sesi yang
+        /// sama, bukan sesi lain.
+        DownloadStarted(String, String, String, Kind, u64),
         DownloadDone(String, Option<String>, bool, Kind),
         /// Hasil GetCookies CookieManager host: (token, id
         /// tab, URL saat meminta, Some((total, baris tampil
@@ -1421,6 +1440,14 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
         ram: u64,
         downloads: Vec<Download>,
         download_ops: DownloadOps,
+        /// Path hasil yang sudah dipesan unduhan yang baru
+        /// mulai, dipegang bersama handler unduhan tiap
+        /// tab: dua unduhan bersamaan tidak pernah memilih
+        /// nama yang sama dan tidak menimpa berkas selesai
+        /// atau parsial yang sudah ada. Dilepas saat
+        /// unduhannya selesai/gagal/jeda (berkasnya di
+        /// disk sesudah itu), dibatasi jumlahnya.
+        download_reserved: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
         closed: Vec<ClosedTab>,
         closed_groups: Vec<ClosedGroup>,
         /// Nama grup tab yang dilipat: anggota selain yang
@@ -1678,6 +1705,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 Vec::new()
             };
             let dl_dir = downloads_dir();
+            let reserved_dl = self.download_reserved.clone();
 
             let (mut ctx_owned, data_dir) = match kind {
                 Kind::Normal | Kind::Private => (None, None),
@@ -1739,22 +1767,55 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                     wry::NewWindowResponse::Deny
                 })
                 .with_download_started_handler(move |url, path| {
-                    let name = url
-                        .rsplit('/')
-                        .next()
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or("unduhan")
-                        .split(['?', '#'])
-                        .next()
-                        .unwrap_or("unduhan")
-                        .to_string();
+                    // Nama dasar dari nama usulan respons
+                    // (path hasil bawaan host) bila ada,
+                    // kalau tidak dari segmen terakhir URL.
+                    // Nama akhir tidak pernah menimpa berkas
+                    // selesai, parsial lama, atau unduhan
+                    // aktif lain: yang sudah dipakai di disk
+                    // atau dipesan unduhan yang baru mulai
+                    // diberi akhiran (1), (2), dan seterusnya.
+                    let suggested = path
+                        .file_name()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .filter(|s| !s.is_empty());
+                    let base = suggested.unwrap_or_else(|| {
+                        url.rsplit('/')
+                            .next()
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("unduhan")
+                            .split(['?', '#'])
+                            .next()
+                            .unwrap_or("unduhan")
+                            .to_string()
+                    });
+                    let name = {
+                        let reserved = reserved_dl.borrow();
+                        download_unique_name(&base, |candidate| {
+                            let dest = dl_dir.join(candidate);
+                            dest.exists()
+                                || reserved.iter().any(|p| {
+                                    p.eq_ignore_ascii_case(
+                                        &dest.to_string_lossy(),
+                                    )
+                                })
+                        })
+                    };
                     let dest = dl_dir.join(&name);
+                    {
+                        let mut reserved = reserved_dl.borrow_mut();
+                        reserved.push(dest.to_string_lossy().into_owned());
+                        while reserved.len() > 64 {
+                            reserved.remove(0);
+                        }
+                    }
                     *path = dest.clone();
                     let _ = proxy6.send_event(UserEvent::DownloadStarted(
                         name,
                         dest.to_string_lossy().into_owned(),
                         url,
                         kind,
+                        id,
                     ));
                     true
                 });
@@ -5303,16 +5364,62 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
         /// atau renderer baru. Terminal (selesai, atau
         /// interrupted yang tidak bisa dilanjutkan = gagal)
         /// melepas operation-nya; entri privat/Sekali Pakai
-        /// ikut dihapus dari panel. Interrupted yang bisa
-        /// dilanjutkan adalah jeda, bukan gagal: handler
-        /// selesai wry ikut terpanggil saat jeda, jadi keadaan
-        /// operation ini yang menentukan, bukan event itu.
+        /// selesai ikut dihapus dari panel, gagal/dibatalkan
+        /// tinggal hanya selama sesi privatnya hidup supaya
+        /// bisa dicoba lagi lalu hilang bersama sesinya.
+        /// Interrupted yang bisa dilanjutkan adalah jeda,
+        /// bukan gagal: handler selesai wry ikut terpanggil
+        /// saat jeda, jadi keadaan operation ini yang
+        /// menentukan, bukan event itu. Coba lagi yang
+        /// unduhan barunya tidak mulai dalam 20 detik
+        /// kedaluwarsa jadi label gagal memulai, entri
+        /// tetap gagal/dibatalkan apa adanya.
         fn refresh_downloads(&mut self) {
             use webview2_com::Microsoft::Web::WebView2::Win32::{
                 COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED,
                 COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS,
                 COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED,
             };
+            let en = self.store.settings.lang == "en";
+            let mut retry_expired = false;
+            for d in self.downloads.iter_mut() {
+                if let Some(since) = d.retry_pending {
+                    if since.elapsed() > Duration::from_secs(20) {
+                        d.retry_pending = None;
+                        retry_expired = true;
+                    }
+                }
+            }
+            if retry_expired {
+                native::show_toast(
+                    self.hwnd,
+                    if en {
+                        "Couldn't restart the download. Check the address or connection. The old partial file was not deleted."
+                    } else {
+                        "Gagal memulai lagi. Periksa alamat atau koneksi. Berkas parsial lama tidak dihapus."
+                    },
+                );
+            }
+            // Entri privat/Sekali Pakai terminal yang
+            // sesinya sudah ditutup hilang dari panel
+            // bersama URL-nya; selesai selalu hilang.
+            let private_alive = self.tabs.iter().any(|t| t.kind == Kind::Private);
+            let tab_ids: Vec<u64> = self.tabs.iter().map(|t| t.id).collect();
+            self.downloads.retain(|d| {
+                if d.kind == Kind::Normal || !download_terminal(&d.state) {
+                    return true;
+                }
+                match d.kind {
+                    Kind::Private => {
+                        download_retryable(&d.state) && private_alive
+                    }
+                    Kind::SekaliPakai => {
+                        download_retryable(&d.state)
+                            && tab_ids.contains(&d.tab_id)
+                    }
+                    Kind::Normal => true,
+                }
+            });
             let ops: Vec<_> = self.download_ops.borrow().clone();
             if ops.is_empty() {
                 return;
@@ -5365,10 +5472,11 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                         hapus.push(i);
                     }
                 } else if state_now == "gagal" {
+                    // Gagal privat/Sekali Pakai tinggal
+                    // selama sesinya hidup buat coba lagi;
+                    // pembersihan sesi di atas yang
+                    // menghapusnya saat sesi ditutup.
                     lepas.push(key);
-                    if d.kind != Kind::Normal {
-                        hapus.push(i);
-                    }
                 }
                 if panel_open {
                     // Jeda/terminal mereset tracker di dalam
@@ -5381,6 +5489,12 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 self.download_ops
                     .borrow_mut()
                     .retain(|(k, _)| !lepas.contains(k));
+                // Berkas terminal sudah di disk (selesai
+                // atau parsial), reservasi namanya bebas;
+                // cek disk yang menjaga nama itu sesudahnya.
+                self.download_reserved
+                    .borrow_mut()
+                    .retain(|p| !lepas.iter().any(|k| k.eq_ignore_ascii_case(p)));
             }
             for i in hapus.into_iter().rev() {
                 self.downloads.remove(i);
@@ -5431,13 +5545,22 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
         /// lain. Operation yang sudah dilepas lewat batas
         /// 32 jujur tidak bisa dibatalkan dari panel dan
         /// state-nya tidak diubah seolah batal. Entri
-        /// privat/Sekali Pakai yang dibatalkan langsung
-        /// meninggalkan daftar seperti terminal lain,
-        /// tidak tertinggal di panel. Baris "Hapus dari
-        /// daftar" di bawah entri terminal (selesai/gagal/
-        /// dibatalkan) menghapus satu entri itu dari
-        /// daftar saja dua klik yang sama, berkas di disk
-        /// tetap ada dan operation tidak disentuh.
+        /// privat/Sekali Pakai yang dibatalkan tinggal
+        /// selama sesinya hidup buat coba lagi, selesai
+        /// langsung meninggalkan daftar. Baris "Coba lagi"
+        /// di bawah entri gagal/dibatalkan (sebelum baris
+        /// hapus) memulai unduhan baru dari URL tersimpan
+        /// entri itu lewat tab sejenis sesi yang sudah ada,
+        /// satu klik, kunci klik dobel per entri, hanya
+        /// http/https, alamat sama yang sedang berjalan
+        /// tidak diunduh ganda; entri lama diganti di
+        /// tempat saat unduhan barunya mulai, nama berkas
+        /// tidak pernah menimpa berkas selesai/parsial,
+        /// dan parsial lama tidak dihapus otomatis. Baris
+        /// "Hapus dari daftar" di bawah entri terminal
+        /// (selesai/gagal/dibatalkan) menghapus satu entri
+        /// itu dari daftar saja dua klik yang sama, berkas
+        /// di disk tetap ada dan operation tidak disentuh.
         /// Berjalan/jeda tidak punya baris hapus, jadi
         /// hapus entri tidak pernah jadi pembatalan
         /// terselubung. Baris "Bersihkan yang selesai,
@@ -5669,10 +5792,11 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                     self.download_ops
                         .borrow_mut()
                         .retain(|(k, _)| k != &op_key);
-                    if self.downloads[at].kind != Kind::Normal {
-                        // Privat/Sekali Pakai terminal
-                        // langsung meninggalkan daftar
-                        // seperti selesai/gagal.
+                    if self.downloads[at].kind != Kind::Normal && selesai {
+                        // Privat/Sekali Pakai selesai langsung
+                        // meninggalkan daftar; dibatalkan
+                        // tinggal selama sesinya hidup buat
+                        // coba lagi seperti gagal.
                         self.downloads.remove(at);
                     } else {
                         self.downloads[at].state = if selesai {
@@ -5697,6 +5821,176 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                             "Unduhan dibatalkan. Berkas parsial mungkin tertinggal."
                         },
                     );
+                    return;
+                }
+                DownloadPanelRow::Retry(pos) => {
+                    let en = self.store.settings.lang == "en";
+                    self.download_delete_confirm = None;
+                    self.download_cancel_confirm = None;
+                    self.download_clear_confirm = None;
+                    let Some(idx) = self.downloads.len().checked_sub(1 + pos) else {
+                        return;
+                    };
+                    let d = &self.downloads[idx];
+                    let key = (
+                        d.name.clone(),
+                        d.path.clone(),
+                        d.state.clone(),
+                        d.url.clone(),
+                    );
+                    // Keadaan dibaca segar dulu; target
+                    // dicocokkan kunci persisnya seperti
+                    // batalkan/hapus, daftar bergeser tidak
+                    // pernah mencoba lagi entri lain.
+                    self.refresh_downloads();
+                    let entries: Vec<(&str, &str, &str, &str)> = self
+                        .downloads
+                        .iter()
+                        .map(|d| {
+                            (
+                                d.name.as_str(),
+                                d.path.as_str(),
+                                d.state.as_str(),
+                                d.url.as_str(),
+                            )
+                        })
+                        .collect();
+                    let Some(at) = download_retry_target(
+                        &entries,
+                        idx,
+                        (&key.0, &key.1, &key.2, &key.3),
+                    ) else {
+                        native::show_toast(
+                            self.hwnd,
+                            if en {
+                                "Download entry changed or not found. Nothing was started."
+                            } else {
+                                "Entri unduhan berubah atau tidak ditemukan. Tidak ada yang dimulai."
+                            },
+                        );
+                        return;
+                    };
+                    // Klik dobel selama unduhan baru belum
+                    // mulai diabaikan: satu klik satu
+                    // unduhan baru, tanpa retry otomatis.
+                    if self.downloads[at].retry_pending.is_some() {
+                        return;
+                    }
+                    let (url, kind, tab_id) = (
+                        self.downloads[at].url.clone(),
+                        self.downloads[at].kind,
+                        self.downloads[at].tab_id,
+                    );
+                    if !download_retry_url_ok(&url) {
+                        native::show_toast(
+                            self.hwnd,
+                            if en {
+                                "This address can't be retried."
+                            } else {
+                                "Alamat tidak bisa dicoba lagi."
+                            },
+                        );
+                        return;
+                    }
+                    // Alamat sama yang sedang berjalan/jeda
+                    // tidak diunduh ganda dari entri lain.
+                    if self.downloads.iter().enumerate().any(|(i, d)| {
+                        i != at
+                            && d.url == url
+                            && download_cancelable(&d.state)
+                    }) {
+                        native::show_toast(
+                            self.hwnd,
+                            if en {
+                                "A download from the same address is already running."
+                            } else {
+                                "Unduhan dari alamat yang sama sedang berjalan."
+                            },
+                        );
+                        return;
+                    }
+                    // Unduhan baru dimulai dari tab yang
+                    // sudah ada dan sejenis sesi: Sekali
+                    // Pakai tab persis asalnya, privat tab
+                    // privat yang hidup, normal tab normal
+                    // yang hidup. Tab tidur tidak
+                    // dibangunkan dan tab baru tidak dibuat,
+                    // jadi nol renderer/proses baru selain
+                    // unduhan itu sendiri; sesi lain tidak
+                    // pernah dipakai supaya URL dan cookie
+                    // tidak bocor antar sesi.
+                    let tab_at = match kind {
+                        Kind::SekaliPakai => self
+                            .tabs
+                            .iter()
+                            .position(|t| t.id == tab_id && t.view.is_some()),
+                        Kind::Private | Kind::Normal => {
+                            let active_ok = self
+                                .tabs
+                                .get(self.active)
+                                .is_some_and(|t| {
+                                    t.kind == kind && t.view.is_some()
+                                });
+                            if active_ok {
+                                Some(self.active)
+                            } else {
+                                self.tabs
+                                    .iter()
+                                    .position(|t| {
+                                        t.id == tab_id && t.view.is_some()
+                                    })
+                                    .or_else(|| {
+                                        self.tabs.iter().position(|t| {
+                                            t.kind == kind && t.view.is_some()
+                                        })
+                                    })
+                            }
+                        }
+                    };
+                    let Some(tab_at) = tab_at else {
+                        native::show_toast(
+                            self.hwnd,
+                            if en {
+                                "Couldn't start the download. Check your connection and try again."
+                            } else {
+                                "Gagal memulai unduhan. Periksa koneksi lalu coba lagi."
+                            },
+                        );
+                        return;
+                    };
+                    // Host tidak punya API mulai unduhan
+                    // langsung, jadi tautan unduhan diklik
+                    // di halaman tab itu sendiri: respons
+                    // lampiran dan tautan unduhan seasal
+                    // mulai mengunduh tanpa navigasi.
+                    let url_json = serde_json::to_string(&url)
+                        .unwrap_or_else(|_| "\"\"".into());
+                    let script = format!(
+                        "(()=>{{const a=document.createElement('a');a.href={url_json};a.download='';a.rel='noopener';(document.body||document.documentElement).appendChild(a);a.click();a.remove();}})()"
+                    );
+                    let started = self
+                        .tabs
+                        .get(tab_at)
+                        .and_then(|t| t.view.as_ref())
+                        .map(|view| view.evaluate_script(&script).is_ok())
+                        .unwrap_or(false);
+                    if !started {
+                        native::show_toast(
+                            self.hwnd,
+                            if en {
+                                "Couldn't start the download. Check your connection and try again."
+                            } else {
+                                "Gagal memulai unduhan. Periksa koneksi lalu coba lagi."
+                            },
+                        );
+                        return;
+                    }
+                    // Entri lama diganti di tempat saat
+                    // unduhan barunya benar-benar mulai
+                    // (DownloadStarted), posisi baris dan
+                    // gulir panel tidak berubah; sampai
+                    // itu barisnya "Menyiapkan coba lagi".
+                    self.downloads[at].retry_pending = Some(Instant::now());
                     return;
                 }
                 DownloadPanelRow::Delete(pos) => {
@@ -6263,9 +6557,9 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                     let now_ms = self.started_at.elapsed().as_millis() as u64;
                     (
                     if en {
-                        "Downloads (click a row: pause, resume, open folder; cancel below an active entry)"
+                        "Downloads (click a row: pause, resume, open folder; cancel below an active entry, retry below a failed or cancelled one)"
                     } else {
-                        "Unduhan (klik baris: jeda, lanjutkan, buka folder; batalkan di bawah entri aktif)"
+                        "Unduhan (klik baris: jeda, lanjutkan, buka folder; batalkan di bawah entri aktif, coba lagi di bawah yang gagal atau dibatalkan)"
                     }
                     .into(),
                     if self.downloads.is_empty() {
@@ -6466,6 +6760,61 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                                 });
                             } else if download_terminal(&d.state) {
                                 let idx = self.downloads.len() - 1 - pos;
+                                // Coba lagi aksi utama dulu,
+                                // hapus destruktif terakhir.
+                                if download_retryable(&d.state) {
+                                    let percobaan = if d.retries > 0 {
+                                        if en {
+                                            format!(" · attempt {}", d.retries + 1)
+                                        } else {
+                                            format!(" · percobaan ke-{}", d.retries + 1)
+                                        }
+                                    } else {
+                                        String::new()
+                                    };
+                                    rows.push(if d.retry_pending.is_some() {
+                                        (
+                                            if en {
+                                                "Preparing retry".into()
+                                            } else {
+                                                "Menyiapkan coba lagi".into()
+                                            },
+                                            format!("{}{percobaan}", d.name),
+                                        )
+                                    } else if !download_retry_url_ok(&d.url) {
+                                        (
+                                            if en {
+                                                "Retry".into()
+                                            } else {
+                                                "Coba lagi".into()
+                                            },
+                                            if en {
+                                                format!("{} · this address can't be retried{percobaan}", d.name)
+                                            } else {
+                                                format!("{} · alamat tidak bisa dicoba lagi{percobaan}", d.name)
+                                            },
+                                        )
+                                    } else {
+                                        (
+                                            if en {
+                                                "Retry".into()
+                                            } else {
+                                                "Coba lagi".into()
+                                            },
+                                            if d.kind != Kind::Normal {
+                                                if en {
+                                                    format!("{} · private, this session only; the entry is gone when the session closes, the downloaded file stays in the Downloads folder{percobaan}", d.name)
+                                                } else {
+                                                    format!("{} · privat, hanya sesi ini; entri hilang saat sesi ditutup, berkas hasil tetap di folder Unduhan{percobaan}", d.name)
+                                                }
+                                            } else if en {
+                                                format!("{} · a new download from the saved address; the old partial file is not deleted{percobaan}", d.name)
+                                            } else {
+                                                format!("{} · unduhan baru dari alamat tersimpan; berkas parsial lama tidak dihapus{percobaan}", d.name)
+                                            },
+                                        )
+                                    });
+                                }
                                 let armed = matches!(
                                     &self.download_delete_confirm,
                                     Some((i, n, p, st, u, _))
@@ -7748,6 +8097,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             ram: 0,
             downloads: Vec::new(),
             download_ops: Default::default(),
+            download_reserved: Default::default(),
             closed: Vec::new(),
             closed_groups: Vec::new(),
             collapsed_groups: Vec::new(),
@@ -8333,23 +8683,73 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 let url = normalize_input_with(&url, &app.store.settings.search_engine);
                 app.new_tab(window, Kind::Normal, &url, w, h, true);
             }
-            UserEvent::DownloadStarted(name, path, url, kind) => {
-                // Privat/Sekali Pakai tampil sementara selama
-                // jalan/jeda supaya bisa dijeda; entri dihapus
-                // saat terminal (refresh_downloads/fallback di
-                // bawah), tidak tertinggal di panel.
-                app.downloads.push(Download {
-                    name,
-                    path,
-                    url,
-                    kind,
-                    state: "jalan".into(),
-                    received: 0,
-                    total: 0,
-                    can_resume: false,
-                    missing: false,
-                    speed: DownloadSpeed::default(),
-                });
+            UserEvent::DownloadStarted(name, path, url, kind, tab_id) => {
+                // Unduhan hasil coba lagi mengganti entri
+                // gagal/dibatalkan lamanya di tempat: posisi
+                // baris sama, status/kecepatan/ETA direset,
+                // jumlah percobaan naik. Yang tidak cocok
+                // dengan entri menunggu mana pun entri baru
+                // seperti biasa. Privat/Sekali Pakai tampil
+                // selama jalan/jeda supaya bisa dijeda;
+                // selesai dihapus dari panel, gagal/
+                // dibatalkan tinggal selama sesinya hidup
+                // buat coba lagi (refresh_downloads).
+                let pending: Vec<(bool, &str, &str)> = app
+                    .downloads
+                    .iter()
+                    .filter(|d| d.retry_pending.is_some())
+                    .map(|d| (d.kind == kind, d.url.as_str(), d.name.as_str()))
+                    .collect();
+                let claim = download_retry_claim(&pending, &url, &name)
+                    .and_then(|at| {
+                        app.downloads
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, d)| d.retry_pending.is_some())
+                            .nth(at)
+                            .map(|(i, _)| i)
+                    });
+                match claim {
+                    Some(at) => {
+                        let en = app.store.settings.lang == "en";
+                        let d = &mut app.downloads[at];
+                        d.name = name;
+                        d.path = path;
+                        d.url = url;
+                        d.tab_id = tab_id;
+                        d.state = "jalan".into();
+                        d.received = 0;
+                        d.total = 0;
+                        d.can_resume = false;
+                        d.missing = false;
+                        d.retries += 1;
+                        d.retry_pending = None;
+                        d.speed = DownloadSpeed::default();
+                        native::show_toast(
+                            app.hwnd,
+                            if en {
+                                "Retry started. The old partial file was not automatically deleted."
+                            } else {
+                                "Coba lagi dimulai. Berkas parsial lama tidak dihapus otomatis."
+                            },
+                        );
+                    }
+                    None => app.downloads.push(Download {
+                        name,
+                        path,
+                        url,
+                        kind,
+                        tab_id,
+                        state: "jalan".into(),
+                        received: 0,
+                        total: 0,
+                        can_resume: false,
+                        missing: false,
+                        retries: 0,
+                        retry_pending: None,
+                        speed: DownloadSpeed::default(),
+                    }),
+                }
             }
             UserEvent::DownloadDone(url, path, ok, kind) => {
                 // Operation menentukan: event selesai wry ikut
@@ -8368,8 +8768,16 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                             None => d.url == url,
                         }
                 });
+                if let Some(p) = &path {
+                    app.download_reserved
+                        .borrow_mut()
+                        .retain(|r| !r.eq_ignore_ascii_case(p));
+                }
                 if let Some(idx) = idx {
-                    if app.downloads[idx].kind != Kind::Normal {
+                    if app.downloads[idx].kind != Kind::Normal && ok {
+                        // Selesai privat/Sekali Pakai langsung
+                        // meninggalkan daftar; gagal tinggal
+                        // selama sesinya hidup buat coba lagi.
                         app.downloads.remove(idx);
                     } else {
                         app.downloads[idx].state =

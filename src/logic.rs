@@ -3930,18 +3930,41 @@ pub fn download_cancelable(state: &str) -> bool {
     matches!(state, "jalan" | "jeda")
 }
 
+/// Entri unduhan yang boleh dicoba lagi dari panel lewat
+/// baris "Coba lagi" di bawahnya: gagal dan dibatalkan
+/// sama-sama, karena keduanya mungkin perlu dimulai
+/// ulang secara sengaja. Selesai tidak (berkasnya sudah
+/// ada), berjalan/jeda tidak (unduhannya masih hidup),
+/// state asing tidak. Coba lagi adalah unduhan baru dari
+/// URL tersimpan, bukan melanjutkan byte parsial lama.
+pub fn download_retryable(state: &str) -> bool {
+    matches!(state, "gagal" | "dibatalkan")
+}
+
+/// URL tersimpan yang boleh dicoba lagi: hanya http dan
+/// https. Skema lain (file, data, blob, javascript,
+/// skema khusus aplikasi) tidak pernah dimulai ulang
+/// dari panel, entri tetap gagal/dibatalkan apa adanya.
+pub fn download_retry_url_ok(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://")
+}
+
 /// Baris panel Unduhan: baris "Bersihkan yang selesai,
 /// gagal, dan dibatalkan" di paling atas hanya bila ada
 /// entri terminal, lalu tiap entri satu baris utama,
 /// entri aktif satu baris "Batalkan unduhan" tepat di
-/// bawahnya, dan entri terminal satu baris "Hapus dari
-/// daftar" tepat di bawahnya. `pos` posisi tampil
-/// (terbaru dulu).
+/// bawahnya, entri gagal/dibatalkan satu baris "Coba
+/// lagi" lalu satu baris "Hapus dari daftar" tepat di
+/// bawahnya (aksi utama dulu, destruktif terakhir), dan
+/// entri selesai satu baris "Hapus dari daftar" saja.
+/// `pos` posisi tampil (terbaru dulu).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DownloadPanelRow {
     Clear,
     Main(usize),
     Cancel(usize),
+    Retry(usize),
     Delete(usize),
 }
 
@@ -3969,6 +3992,12 @@ pub fn download_panel_row(row: usize, states: &[&str]) -> Option<DownloadPanelRo
             }
             at += 1;
         } else if download_terminal(state) {
+            if download_retryable(state) {
+                if row == at {
+                    return Some(DownloadPanelRow::Retry(pos));
+                }
+                at += 1;
+            }
             if row == at {
                 return Some(DownloadPanelRow::Delete(pos));
             }
@@ -4030,6 +4059,120 @@ pub fn download_cancel_target(
     key: (&str, &str, &str, &str),
 ) -> Option<usize> {
     download_exact_target(entries, index, key, download_cancelable)
+}
+
+/// Target coba lagi dari panel: hanya entri gagal/
+/// dibatalkan berkunci persis. Entri yang sudah berubah
+/// state, bergeser sebagai duplikat persis, atau hilang
+/// tidak pernah dicoba lagi dan tidak dialihkan ke
+/// entri lain; pemanggil jujur bilang tidak ada yang
+/// dimulai.
+pub fn download_retry_target(
+    entries: &[(&str, &str, &str, &str)],
+    index: usize,
+    key: (&str, &str, &str, &str),
+) -> Option<usize> {
+    download_exact_target(entries, index, key, download_retryable)
+}
+
+/// Pisah nama berkas jadi (batang, ekstensi termasuk
+/// titik): `.tar.gz`, `.tar.bz2`, dan `.tar.xz` satu
+/// ekstensi, selain itu ekstensi titik terakhir. Nama
+/// tanpa titik atau titik di awal (`.gitignore`) utuh
+/// jadi batang tanpa ekstensi.
+fn download_name_parts(name: &str) -> (&str, &str) {
+    let lower = name.to_ascii_lowercase();
+    for ext in [".tar.gz", ".tar.bz2", ".tar.xz"] {
+        if lower.ends_with(ext) && name.len() > ext.len() {
+            return name.split_at(name.len() - ext.len());
+        }
+    }
+    match name.rfind('.') {
+        Some(at) if at > 0 => name.split_at(at),
+        _ => (name, ""),
+    }
+}
+
+/// Nama berkas unduhan yang tidak menimpa apa pun:
+/// nama dasar bebas dipakai apa adanya, nama yang
+/// sudah dipakai (berkas selesai, parsial lama, atau
+/// unduhan aktif lain menurut `taken`) diberi ` (1)`,
+/// ` (2)`, dan seterusnya sebelum ekstensi. Nama
+/// kosong, `.`, atau `..` jadi `unduhan`. Berkas lama
+/// tidak pernah ditimpa, dipakai ulang, atau dihapus
+/// oleh penamaan ini.
+pub fn download_unique_name(name: &str, taken: impl Fn(&str) -> bool) -> String {
+    let base = if name.is_empty() || name == "." || name == ".." {
+        "unduhan"
+    } else {
+        name
+    };
+    if !taken(base) {
+        return base.to_string();
+    }
+    let (stem, ext) = download_name_parts(base);
+    let mut n = 1u32;
+    loop {
+        let candidate = format!("{stem} ({n}){ext}");
+        if !taken(&candidate) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+/// Batang nama tanpa akhiran ` (n)` hasil
+/// download_unique_name, buat mencocokkan unduhan yang
+/// baru mulai dengan entri coba lagi yang menunggu.
+fn download_name_stem(name: &str) -> String {
+    let (stem, ext) = download_name_parts(name);
+    let stem = match stem.rsplit_once(" (") {
+        Some((head, tail))
+            if tail.ends_with(')')
+                && tail[..tail.len() - 1]
+                    .chars()
+                    .all(|c| c.is_ascii_digit())
+                && tail.len() > 1 =>
+        {
+            head
+        }
+        _ => stem,
+    };
+    format!("{stem}{ext}").to_lowercase()
+}
+
+/// Unduhan yang baru mulai ini milik entri coba lagi
+/// yang mana: `pending` per entri (jenis tab sama,
+/// URL tersimpan, nama berkas lama) urut masuk, hasil
+/// indeks ke `pending`. URL persis sama menang yang
+/// tertua; URL beda (redirect ke alamat bertanda
+/// tangan baru) hanya diklaim bila tepat satu entri
+/// sejenis yang menunggu dan batang namanya sama,
+/// supaya unduhan lain yang kebetulan mulai tidak
+/// pernah menggantikan entri yang salah.
+pub fn download_retry_claim(
+    pending: &[(bool, &str, &str)],
+    url: &str,
+    name: &str,
+) -> Option<usize> {
+    if let Some(at) = pending
+        .iter()
+        .position(|(same_kind, pending_url, _)| *same_kind && *pending_url == url)
+    {
+        return Some(at);
+    }
+    let mut candidates = pending
+        .iter()
+        .enumerate()
+        .filter(|(_, (same_kind, _, _))| *same_kind);
+    match (candidates.next(), candidates.next()) {
+        (Some((at, (_, _, pending_name))), None)
+            if download_name_stem(pending_name) == download_name_stem(name) =>
+        {
+            Some(at)
+        }
+        _ => None,
+    }
 }
 
 /// Snapshot bersihkan semua: kunci persis (nama, path,
@@ -8072,8 +8215,8 @@ mod tests {
         assert!(!download_cancelable("dibatalkan"));
         assert!(!download_cancelable(""));
         // baris: bersihkan(0) jalan(1)+batalkan(2)
-        // selesai(3)+hapus(4) gagal(5)+hapus(6)
-        // dibatalkan(7)+hapus(8)
+        // selesai(3)+hapus(4) gagal(5)+coba lagi(6)+hapus(7)
+        // dibatalkan(8)+coba lagi(9)+hapus(10)
         let states = ["jalan", "selesai", "gagal", "dibatalkan"];
         assert_eq!(download_panel_row(0, &states), Some(DownloadPanelRow::Clear));
         assert_eq!(download_panel_row(1, &states), Some(DownloadPanelRow::Main(0)));
@@ -8081,10 +8224,12 @@ mod tests {
         assert_eq!(download_panel_row(3, &states), Some(DownloadPanelRow::Main(1)));
         assert_eq!(download_panel_row(4, &states), Some(DownloadPanelRow::Delete(1)));
         assert_eq!(download_panel_row(5, &states), Some(DownloadPanelRow::Main(2)));
-        assert_eq!(download_panel_row(6, &states), Some(DownloadPanelRow::Delete(2)));
-        assert_eq!(download_panel_row(7, &states), Some(DownloadPanelRow::Main(3)));
-        assert_eq!(download_panel_row(8, &states), Some(DownloadPanelRow::Delete(3)));
-        assert_eq!(download_panel_row(9, &states), None);
+        assert_eq!(download_panel_row(6, &states), Some(DownloadPanelRow::Retry(2)));
+        assert_eq!(download_panel_row(7, &states), Some(DownloadPanelRow::Delete(2)));
+        assert_eq!(download_panel_row(8, &states), Some(DownloadPanelRow::Main(3)));
+        assert_eq!(download_panel_row(9, &states), Some(DownloadPanelRow::Retry(3)));
+        assert_eq!(download_panel_row(10, &states), Some(DownloadPanelRow::Delete(3)));
+        assert_eq!(download_panel_row(11, &states), None);
         assert_eq!(download_panel_row(0, &[]), None);
         // semua berjalan/jeda: tidak ada baris bersihkan,
         // tiap entri baris utama + baris batalkan
@@ -8094,13 +8239,14 @@ mod tests {
         assert_eq!(download_panel_row(2, &aktif), Some(DownloadPanelRow::Main(1)));
         assert_eq!(download_panel_row(3, &aktif), Some(DownloadPanelRow::Cancel(1)));
         assert_eq!(download_panel_row(4, &aktif), None);
-        // hanya dibatalkan: bersihkan + utama + hapus,
-        // tanpa baris batalkan
+        // hanya dibatalkan: bersihkan + utama + coba lagi
+        // + hapus, tanpa baris batalkan
         let batal = ["dibatalkan"];
         assert_eq!(download_panel_row(0, &batal), Some(DownloadPanelRow::Clear));
         assert_eq!(download_panel_row(1, &batal), Some(DownloadPanelRow::Main(0)));
-        assert_eq!(download_panel_row(2, &batal), Some(DownloadPanelRow::Delete(0)));
-        assert_eq!(download_panel_row(3, &batal), None);
+        assert_eq!(download_panel_row(2, &batal), Some(DownloadPanelRow::Retry(0)));
+        assert_eq!(download_panel_row(3, &batal), Some(DownloadPanelRow::Delete(0)));
+        assert_eq!(download_panel_row(4, &batal), None);
         // identitas persis: duplikat nama/path beda url
         let entries = [
             ("a.zip", "C:/D/a.zip", "selesai", "https://x/1"),
@@ -8185,6 +8331,72 @@ mod tests {
             download_cancel_target(&entries, 0, ("e.zip", "C:/D/e.zip", "jalan", "https://x/9")),
             None
         );
+    }
+
+    #[test]
+    fn unduhan_coba_lagi_target_dan_nama_unik() {
+        assert!(download_retryable("gagal"));
+        assert!(download_retryable("dibatalkan"));
+        assert!(!download_retryable("selesai"));
+        assert!(!download_retryable("jalan"));
+        assert!(!download_retryable("jeda"));
+        assert!(!download_retryable(""));
+        // hanya http/https yang boleh dimulai ulang
+        assert!(download_retry_url_ok("https://x/a.zip"));
+        assert!(download_retry_url_ok("HTTP://x/a.zip"));
+        assert!(!download_retry_url_ok("file:///C:/a.zip"));
+        assert!(!download_retry_url_ok("data:text/plain,hi"));
+        assert!(!download_retry_url_ok("blob:https://x/1"));
+        assert!(!download_retry_url_ok("javascript:void(0)"));
+        assert!(!download_retry_url_ok(""));
+        // target kunci persis gagal/dibatalkan saja
+        let entries = [
+            ("a.zip", "C:/D/a.zip", "gagal", "https://x/1"),
+            ("b.zip", "C:/D/b.zip", "dibatalkan", "https://x/2"),
+            ("c.zip", "C:/D/c.zip", "selesai", "https://x/3"),
+            ("d.zip", "C:/D/d.zip", "jalan", "https://x/4"),
+        ];
+        assert_eq!(download_retry_target(&entries, 0, entries[0]), Some(0));
+        assert_eq!(download_retry_target(&entries, 1, entries[1]), Some(1));
+        assert_eq!(download_retry_target(&entries, 3, entries[0]), Some(0));
+        assert_eq!(download_retry_target(&entries, 2, entries[2]), None);
+        assert_eq!(download_retry_target(&entries, 3, entries[3]), None);
+        let dup = [entries[0], entries[0]];
+        assert_eq!(download_retry_target(&dup, 5, entries[0]), None);
+        assert_eq!(download_retry_target(&dup, 1, entries[0]), Some(1));
+        // nama tidak pernah menimpa yang sudah ada
+        let taken = ["a.zip", "a (1).zip", "arsip.tar.gz", ".gitignore"];
+        let is_taken = |n: &str| taken.contains(&n);
+        assert_eq!(download_unique_name("b.zip", is_taken), "b.zip");
+        assert_eq!(download_unique_name("a.zip", is_taken), "a (2).zip");
+        assert_eq!(
+            download_unique_name("arsip.tar.gz", is_taken),
+            "arsip (1).tar.gz"
+        );
+        assert_eq!(
+            download_unique_name(".gitignore", is_taken),
+            ".gitignore (1)"
+        );
+        assert_eq!(download_unique_name("", is_taken), "unduhan");
+        assert_eq!(download_unique_name("..", is_taken), "unduhan");
+        assert_eq!(download_unique_name("tanpa-ekstensi", |_| false), "tanpa-ekstensi");
+        // klaim unduhan baru buat entri coba lagi menunggu:
+        // URL persis menang tertua, jenis beda tidak pernah
+        let pending = [
+            (true, "https://x/1", "a.zip"),
+            (false, "https://x/1", "a.zip"),
+            (true, "https://x/2", "b (1).zip"),
+        ];
+        assert_eq!(download_retry_claim(&pending, "https://x/1", "a (2).zip"), Some(0));
+        assert_eq!(download_retry_claim(&pending, "https://x/2", "b.zip"), Some(2));
+        // URL redirect beda + dua menunggu sejenis: tidak ditebak
+        assert_eq!(download_retry_claim(&pending, "https://y/9", "a.zip"), None);
+        // tepat satu menunggu sejenis + batang nama sama
+        // (akhiran (n) diabaikan): diklaim
+        let satu = [(true, "https://x/lama", "b (1).zip"), (false, "https://x/2", "c.zip")];
+        assert_eq!(download_retry_claim(&satu, "https://y/baru", "b (2).zip"), Some(0));
+        assert_eq!(download_retry_claim(&satu, "https://y/baru", "lain.zip"), None);
+        assert_eq!(download_retry_claim(&[], "https://x/1", "a.zip"), None);
     }
 
     #[test]
