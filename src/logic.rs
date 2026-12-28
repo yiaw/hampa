@@ -318,6 +318,187 @@ pub fn validate_bookmark_edit(
     Ok((title, url))
 }
 
+/// Batas kata kunci saring bookmark: 200 karakter pertama
+/// yang dipakai, sisanya diabaikan pemanggil sebelum
+/// disimpan ke memori panel.
+pub const MAX_BOOKMARK_SEARCH_QUERY_CHARS: usize = 200;
+
+/// Lipat teks buat perbandingan saring bookmark: huruf
+/// kecil Unicode, diakritik Latin dibuang (cafe cocok
+/// dengan café, baik bentuk gabungan maupun terurai),
+/// pemilih variasi emoji dibuang supaya ❤ cocok dengan
+/// ❤️, emoji dan aksara lain utuh. Tanpa crate tambahan
+/// supaya exe tetap kecil; cakupan Latin-1 dan Latin
+/// Extended-A yang umum, bukan normalisasi Unicode penuh.
+fn fold_bookmark_search_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        // Tanda gabungan (diakritik terurai) dan pemilih
+        // variasi emoji tidak ikut dibandingkan.
+        if matches!(c, '\u{300}'..='\u{36f}' | '\u{fe0e}' | '\u{fe0f}') {
+            continue;
+        }
+        for lower in c.to_lowercase() {
+            // Huruf kecil bisa terurai (İ jadi i + titik
+            // gabungan); tandanya ikut dibuang.
+            if matches!(lower, '\u{300}'..='\u{36f}' | '\u{fe0e}' | '\u{fe0f}') {
+                continue;
+            }
+            match lower {
+                'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ā' | 'ă' | 'ą' | 'ǎ' => {
+                    out.push('a')
+                }
+                'æ' => out.push_str("ae"),
+                'ç' | 'ć' | 'ĉ' | 'ċ' | 'č' => out.push('c'),
+                'ď' | 'đ' | 'ð' => out.push('d'),
+                'è' | 'é' | 'ê' | 'ë' | 'ē' | 'ĕ' | 'ė' | 'ę' | 'ě' => out.push('e'),
+                'ĝ' | 'ğ' | 'ġ' | 'ģ' => out.push('g'),
+                'ĥ' | 'ħ' => out.push('h'),
+                'ì' | 'í' | 'î' | 'ï' | 'ĩ' | 'ī' | 'ĭ' | 'į' | 'ı' => out.push('i'),
+                'ĳ' => out.push_str("ij"),
+                'ĵ' => out.push('j'),
+                'ķ' => out.push('k'),
+                'ĺ' | 'ļ' | 'ľ' | 'ŀ' | 'ł' => out.push('l'),
+                'ñ' | 'ń' | 'ņ' | 'ň' => out.push('n'),
+                'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' | 'ō' | 'ŏ' | 'ő' | 'ǒ' => out.push('o'),
+                'œ' => out.push_str("oe"),
+                'ŕ' | 'ŗ' | 'ř' => out.push('r'),
+                'ś' | 'ŝ' | 'ş' | 'š' | 'ș' => out.push('s'),
+                'ß' => out.push_str("ss"),
+                'ţ' | 'ť' | 'ŧ' | 'ț' => out.push('t'),
+                'þ' => out.push_str("th"),
+                'ù' | 'ú' | 'û' | 'ü' | 'ũ' | 'ū' | 'ŭ' | 'ů' | 'ű' | 'ų' | 'ǔ' => {
+                    out.push('u')
+                }
+                'ý' | 'ÿ' | 'ŷ' => out.push('y'),
+                'ź' | 'ż' | 'ž' => out.push('z'),
+                other => out.push(other),
+            }
+        }
+    }
+    out
+}
+
+/// Saring bookmark profil aktif menurut kata kunci, di
+/// memori saja: tiap kata (pisah spasi) harus muncul di
+/// judul, host, atau alamat bookmark yang sama, kata
+/// boleh cocok di bidang berbeda. Tidak peka kapital dan
+/// diakritik, judul emoji bisa dicari kata maupun
+/// emojinya. Kata kunci kosong/spasi saja mengembalikan
+/// semua. Yang dikembalikan indeks bookmark asli dalam
+/// urutan tersimpan, jadi baris hasil selalu menunjuk
+/// bookmark yang terlihat itu, bukan nomor urut hasil.
+/// Urutan tersimpan tidak pernah diubah dan tidak ada
+/// pengurutan ulang. Kata kunci dipotong 200 karakter
+/// pertama sebelum ditokenkan.
+pub fn filter_bookmarks(bookmarks: &[(&str, &str)], query: &str) -> Vec<usize> {
+    let capped: String = query
+        .chars()
+        .take(MAX_BOOKMARK_SEARCH_QUERY_CHARS)
+        .collect();
+    let tokens: Vec<String> = capped
+        .split_whitespace()
+        .map(fold_bookmark_search_text)
+        .filter(|t| !t.is_empty())
+        .collect();
+    if tokens.is_empty() {
+        return (0..bookmarks.len()).collect();
+    }
+    let mut out: Vec<usize> = Vec::new();
+    for (i, (title, url)) in bookmarks.iter().enumerate() {
+        let title_fold = fold_bookmark_search_text(title);
+        let host_fold = host_of(url)
+            .map(|h| fold_bookmark_search_text(&h))
+            .unwrap_or_default();
+        let url_fold = fold_bookmark_search_text(url);
+        if tokens.iter().all(|t| {
+            title_fold.contains(t.as_str())
+                || host_fold.contains(t.as_str())
+                || url_fold.contains(t.as_str())
+        }) {
+            out.push(i);
+        }
+    }
+    out
+}
+
+/// Arti satu baris panel Bookmark sesudah baris cari
+/// ditambahkan di atas daftar: baris 0 selalu "Cari
+/// bookmark", baris berikutnya "Hapus saringan" hanya
+/// selama saringan aktif, lalu dua baris per hasil
+/// (buka, Edit) atau satu baris kosong bila tidak ada
+/// hasil. Posisi di Open/Edit adalah posisi hasil
+/// tersaring; pemanggil memetakannya ke indeks bookmark
+/// asli lewat hasil filter_bookmarks render yang sama.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BookmarkPanelRow {
+    Search,
+    ClearFilter,
+    Empty,
+    Open(usize),
+    Edit(usize),
+}
+
+/// Petakan nomor baris panel Bookmark ke artinya.
+/// `matched` jumlah hasil tersaring, `filter_active`
+/// kata kunci bukan kosong/spasi saja. Baris di luar
+/// daftar None, kliknya tidak melakukan apa-apa.
+pub fn bookmark_panel_row(
+    row: usize,
+    matched: usize,
+    filter_active: bool,
+) -> Option<BookmarkPanelRow> {
+    if row == 0 {
+        return Some(BookmarkPanelRow::Search);
+    }
+    let mut rest = row - 1;
+    if filter_active {
+        if rest == 0 {
+            return Some(BookmarkPanelRow::ClearFilter);
+        }
+        rest -= 1;
+    }
+    if matched == 0 {
+        return (rest == 0).then_some(BookmarkPanelRow::Empty);
+    }
+    let pos = rest / 2;
+    if pos >= matched {
+        return None;
+    }
+    Some(if rest % 2 == 0 {
+        BookmarkPanelRow::Open(pos)
+    } else {
+        BookmarkPanelRow::Edit(pos)
+    })
+}
+
+/// Tunjuk bookmark asli dari baris hasil tersaring:
+/// indeks render terakhir dipakai hanya bila judul dan
+/// alamatnya masih persis bookmark yang terlihat itu;
+/// daftar bergeser di antara render dan klik dicari
+/// pasangan persisnya dan hanya diterima bila tunggal,
+/// jadi klik tidak pernah membuka/mengedit bookmark
+/// lain diam-diam. Tidak ketemu atau ganda: None.
+pub fn resolve_bookmark_index(
+    bookmarks: &[(&str, &str)],
+    index: usize,
+    title: &str,
+    url: &str,
+) -> Option<usize> {
+    if bookmarks.get(index) == Some(&(title, url)) {
+        return Some(index);
+    }
+    let mut found = bookmarks
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| **b == (title, url))
+        .map(|(i, _)| i);
+    match (found.next(), found.next()) {
+        (Some(i), None) => Some(i),
+        _ => None,
+    }
+}
+
 /// Hasil klasifikasi input view-source: yang diketik manual di
 /// address bar.
 #[derive(Debug, PartialEq, Eq)]
@@ -4610,6 +4791,169 @@ mod tests {
         assert_eq!(
             validate_bookmark_title("Baris\nbaru\t\u{1f600}").unwrap(),
             "Baris baru \u{1f600}"
+        );
+    }
+
+    #[test]
+    fn saring_bookmark_kapital_dan_diakritik() {
+        let bookmarks = [
+            ("Café Pagi", "https://kopi.example/menu"),
+            ("Cafe\u{301} Terurai", "https://terurai.example/"),
+            ("Resep Rendang", "https://dapur.example/rendang"),
+        ];
+        // cafe, CAFE, dan café semuanya cocok dengan judul
+        // berdiakritik gabungan maupun terurai.
+        for query in ["cafe", "CAFE", "café", "Café", "cafe\u{301}"] {
+            assert_eq!(filter_bookmarks(&bookmarks, query), vec![0, 1], "{query}");
+        }
+        // Diakritik di kata kunci tidak menghalangi judul
+        // tanpa diakritik.
+        assert_eq!(filter_bookmarks(&bookmarks, "rèndang"), vec![2]);
+    }
+
+    #[test]
+    fn saring_bookmark_banyak_kata_semua_harus_cocok() {
+        let bookmarks = [
+            ("Resep Kopi", "https://dapur.example/kopi"),
+            ("Resep Teh", "https://dapur.example/teh"),
+            ("Berita Kopi", "https://kabar.example/kopi"),
+        ];
+        // Satu kata di judul, kata lain di host/alamat
+        // bookmark yang sama: cocok. Kata yang hanya ada
+        // di bookmark lain tidak ikut menggenapkan.
+        assert_eq!(filter_bookmarks(&bookmarks, "resep dapur"), vec![0, 1]);
+        assert_eq!(filter_bookmarks(&bookmarks, "kopi kabar.example"), vec![2]);
+        assert!(filter_bookmarks(&bookmarks, "resep kabar").is_empty());
+        assert!(filter_bookmarks(&bookmarks, "kopi tidakada").is_empty());
+    }
+
+    #[test]
+    fn saring_bookmark_host_judul_dan_alamat() {
+        let bookmarks = [
+            ("Judul Biasa", "https://toko-kopi.example/katalog?q=susu"),
+            ("Toko Kopi", "https://lain.example/"),
+        ];
+        // Host saja cocok walau judul tidak mengandungnya.
+        assert_eq!(filter_bookmarks(&bookmarks, "toko-kopi"), vec![0]);
+        // Judul saja cocok walau host tidak mengandungnya.
+        assert_eq!(filter_bookmarks(&bookmarks, "biasa"), vec![0]);
+        // Potongan alamat (path/query) ikut dicari.
+        assert_eq!(filter_bookmarks(&bookmarks, "katalog susu"), vec![0]);
+        // Urutan tersimpan dipertahankan, tidak diurut ulang.
+        assert_eq!(filter_bookmarks(&bookmarks, "kopi"), vec![0, 1]);
+    }
+
+    #[test]
+    fn saring_bookmark_emoji_dan_kosong() {
+        let bookmarks = [
+            ("Kucing \u{1f431} Lucu", "https://hewan.example/kucing"),
+            ("Sayang \u{2764}\u{fe0f}", "https://hati.example/"),
+            ("Polos", "https://polos.example/"),
+        ];
+        // Judul emoji dicari kata maupun emojinya; hati
+        // tanpa pemilih variasi tetap cocok.
+        assert_eq!(filter_bookmarks(&bookmarks, "kucing"), vec![0]);
+        assert_eq!(filter_bookmarks(&bookmarks, "\u{1f431}"), vec![0]);
+        assert_eq!(filter_bookmarks(&bookmarks, "\u{2764}"), vec![1]);
+        assert_eq!(filter_bookmarks(&bookmarks, "\u{2764}\u{fe0f} sayang"), vec![1]);
+        // Kosong/spasi saja tampil semua, urutan tersimpan.
+        assert_eq!(filter_bookmarks(&bookmarks, ""), vec![0, 1, 2]);
+        assert_eq!(filter_bookmarks(&bookmarks, "   \t "), vec![0, 1, 2]);
+        // Tidak cocok sama sekali: hasil kosong.
+        assert!(filter_bookmarks(&bookmarks, "zebra").is_empty());
+        // Kata kunci lewat 200 karakter dipotong, bukan
+        // membuat saringan gagal total.
+        let panjang = format!("kucing{}", " ".repeat(300));
+        assert_eq!(filter_bookmarks(&bookmarks, &panjang), vec![0]);
+    }
+
+    #[test]
+    fn baris_panel_bookmark_dengan_baris_cari() {
+        // Tanpa saringan: cari, lalu buka/Edit per bookmark.
+        assert_eq!(
+            bookmark_panel_row(0, 2, false),
+            Some(BookmarkPanelRow::Search)
+        );
+        assert_eq!(
+            bookmark_panel_row(1, 2, false),
+            Some(BookmarkPanelRow::Open(0))
+        );
+        assert_eq!(
+            bookmark_panel_row(2, 2, false),
+            Some(BookmarkPanelRow::Edit(0))
+        );
+        assert_eq!(
+            bookmark_panel_row(4, 2, false),
+            Some(BookmarkPanelRow::Edit(1))
+        );
+        assert_eq!(bookmark_panel_row(5, 2, false), None);
+        // Saringan aktif: baris Hapus saringan menggeser
+        // semua baris hasil satu ke bawah.
+        assert_eq!(
+            bookmark_panel_row(1, 1, true),
+            Some(BookmarkPanelRow::ClearFilter)
+        );
+        assert_eq!(
+            bookmark_panel_row(2, 1, true),
+            Some(BookmarkPanelRow::Open(0))
+        );
+        assert_eq!(
+            bookmark_panel_row(3, 1, true),
+            Some(BookmarkPanelRow::Edit(0))
+        );
+        assert_eq!(bookmark_panel_row(4, 1, true), None);
+        // Hasil kosong satu baris info, klik berikutnya diam.
+        assert_eq!(
+            bookmark_panel_row(2, 0, true),
+            Some(BookmarkPanelRow::Empty)
+        );
+        assert_eq!(bookmark_panel_row(3, 0, true), None);
+        assert_eq!(
+            bookmark_panel_row(1, 0, false),
+            Some(BookmarkPanelRow::Empty)
+        );
+    }
+
+    #[test]
+    fn hasil_saring_menunjuk_bookmark_asli() {
+        let bookmarks = [
+            ("Satu", "https://satu.example/"),
+            ("Dua Kopi", "https://dua.example/"),
+            ("Tiga", "https://tiga.example/"),
+            ("Empat Kopi", "https://empat.example/"),
+        ];
+        // Hasil tersaring membawa indeks asli, bukan nomor
+        // urut hasil: hasil pertama adalah bookmark ke-2.
+        let matched = filter_bookmarks(&bookmarks, "kopi");
+        assert_eq!(matched, vec![1, 3]);
+        let (title, url) = bookmarks[matched[0]];
+        assert_eq!(
+            resolve_bookmark_index(&bookmarks, matched[0], title, url),
+            Some(1)
+        );
+        // Daftar bergeser sesudah render: pasangan persis
+        // yang tunggal tetap ketemu di posisi barunya.
+        let bergeser = [
+            ("Baru", "https://baru.example/"),
+            ("Satu", "https://satu.example/"),
+            ("Dua Kopi", "https://dua.example/"),
+        ];
+        assert_eq!(
+            resolve_bookmark_index(&bergeser, 1, "Dua Kopi", "https://dua.example/"),
+            Some(2)
+        );
+        // Hilang atau ganda persis: tidak menebak.
+        assert_eq!(
+            resolve_bookmark_index(&bergeser, 0, "Hilang", "https://hilang.example/"),
+            None
+        );
+        let ganda = [
+            ("Sama", "https://sama.example/"),
+            ("Sama", "https://sama.example/"),
+        ];
+        assert_eq!(
+            resolve_bookmark_index(&ganda, 5, "Sama", "https://sama.example/"),
+            None
         );
     }
 

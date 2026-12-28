@@ -1359,6 +1359,20 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
         /// baris panel diabaikan dan aksi lain membatalkannya
         /// dulu, jadi indeksnya tidak pernah basi diam-diam.
         bookmark_edit: Option<BookmarkEditState>,
+        /// Saring bookmark panel Bookmark: kata kunci,
+        /// apakah kolom alamat sedang jadi kolom cari,
+        /// dan peta posisi hasil render terakhir ke
+        /// indeks bookmark asli + pasangan judul/alamat
+        /// yang terlihat buat cek baris basi. Memori
+        /// saja: tidak pernah masuk disk/log/riwayat/
+        /// sesi, dibersihkan saat panel ditutup/diganti
+        /// dan saat profil diganti. Saringan tetap
+        /// berlaku sesudah Enter dan selama edit hasil
+        /// tersaring, lalu dinilai ulang sesudah edit.
+        bookmark_search_query: String,
+        bookmark_search_active: bool,
+        bookmark_search_indices: Vec<usize>,
+        bookmark_search_keys: Vec<(String, String)>,
         /// Cache favicon memori profil aktif, tab normal saja.
         favicon_cache: FaviconCache,
         profile: String,
@@ -2602,6 +2616,14 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             self.tab_search_ids.clear();
         }
 
+        fn clear_bookmark_search(&mut self) {
+            self.bookmark_search_query.clear();
+            self.bookmark_search_active = false;
+            self.bookmark_search_indices.clear();
+            self.bookmark_search_keys.clear();
+            native::end_bookmark_search();
+        }
+
         fn clear_reader(&mut self) {
             self.reader_doc = None;
             self.reader_tab = None;
@@ -2626,6 +2648,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             }
             if self.panel == Panel::Tabs && panel != Panel::Tabs {
                 self.clear_tab_search();
+                self.clear_bookmark_search();
             }
             if self.panel == Panel::Reader && panel != Panel::Reader {
                 self.clear_reader();
@@ -2638,6 +2661,14 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 // yang belum disimpan; bookmark utuh.
                 self.bookmark_edit = None;
                 native::clear_bookmark_edit_mode();
+            }
+            if self.panel != panel
+                && (self.panel == Panel::Bookmarks || panel == Panel::Bookmarks)
+            {
+                // Masuk panel Bookmark mulai tanpa saringan,
+                // keluar panel saringan dibersihkan dari
+                // memori; tidak pernah dibawa antar panel.
+                self.clear_bookmark_search();
             }
             self.panel = panel;
         }
@@ -2655,6 +2686,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             self.clear_reader();
             self.clear_site_info();
             self.clear_tab_search();
+            self.clear_bookmark_search();
             self.clear_suggestions();
             let Some(tab) = self.tabs.get(self.active) else {
                 self.reader_unavailable = true;
@@ -2736,6 +2768,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             self.dismiss_permission_asks();
             self.clear_site_info();
             self.clear_tab_search();
+            self.clear_bookmark_search();
             self.clear_suggestions();
             self.clear_reader();
             let Some(tab) = self.tabs.get(self.active) else {
@@ -2866,6 +2899,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
         fn open_site_permissions(&mut self) {
             self.dismiss_permission_asks();
             self.clear_tab_search();
+            self.clear_bookmark_search();
             self.clear_suggestions();
             self.clear_reader();
             self.clear_site_info();
@@ -3027,6 +3061,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
         fn open_reading_list(&mut self) {
             self.dismiss_permission_asks();
             self.clear_tab_search();
+            self.clear_bookmark_search();
             self.clear_suggestions();
             self.clear_reader();
             self.clear_site_info();
@@ -3102,6 +3137,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
         fn toggle_pip(&mut self, w: f64, h: f64) {
             self.close_panel();
             self.clear_tab_search();
+            self.clear_bookmark_search();
             self.clear_suggestions();
             // Panel tertutup dan halaman tampil lagi sebelum
             // script jalan, biar video yang dipilih memang
@@ -3490,6 +3526,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             self.dismiss_permission_asks();
             self.clear_suggestions();
             self.clear_tab_search();
+            self.clear_bookmark_search();
             self.clear_reader();
             self.clear_site_info();
             self.panel = Panel::Tabs;
@@ -3557,6 +3594,18 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 self.tab_search_query = text
                     .chars()
                     .take(MAX_TAB_SEARCH_QUERY_CHARS)
+                    .collect();
+                self.clear_suggestions();
+                return;
+            }
+            // Kolom cari bookmark: ketikan menyaring panel
+            // Bookmark profil aktif di memori, bukan saran
+            // alamat dan tidak pernah menavigasi/mencari
+            // internet. Kata kunci maks 200 karakter.
+            if self.panel == Panel::Bookmarks && self.bookmark_search_active {
+                self.bookmark_search_query = text
+                    .chars()
+                    .take(MAX_BOOKMARK_SEARCH_QUERY_CHARS)
                     .collect();
                 self.clear_suggestions();
                 return;
@@ -3716,6 +3765,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 .map(|t| (t.title.clone(), t.url.clone()))
                 .collect();
             self.store.bookmark_tabs(&tabs);
+            self.clear_bookmark_search();
             self.set_panel(Panel::Bookmarks);
         }
 
@@ -3773,14 +3823,28 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             }
         }
 
-        /// Klik baris panel Bookmark: dua baris per bookmark
-        /// (judul buat membuka, Edit buat mengedit judul dan
-        /// alamat di kolom alamat yang sama, tanpa shortcut
-        /// baru dan nol renderer/proses baru). Alamat
-        /// divalidasi ulang saat dibuka: entri hasil edit
-        /// tangan berskema berbahaya atau beruserinfo tidak
+        /// Klik baris panel Bookmark: baris 0 "Cari
+        /// bookmark" mengubah kolom alamat jadi kolom
+        /// cari (ketikan menyaring langsung, Enter
+        /// selesai, Esc keluar saringan), baris "Hapus
+        /// saringan" selama saringan aktif, lalu dua
+        /// baris per hasil (judul buat membuka, Edit
+        /// buat mengedit judul dan alamat di kolom
+        /// alamat yang sama, tanpa shortcut baru dan nol
+        /// renderer/proses baru). Baris hasil dipetakan
+        /// ke indeks bookmark asli render terakhir dan
+        /// pasangan judul/alamatnya dicek, jadi membuka
+        /// atau mengedit hasil tersaring selalu mengenai
+        /// bookmark yang terlihat itu. Alamat divalidasi
+        /// ulang saat dibuka: entri hasil edit tangan
+        /// berskema berbahaya atau beruserinfo tidak
         /// pernah dinavigasikan. Selama editor jalan klik
         /// baris diabaikan, Esc/Batal yang membatalkan.
+        /// Saringan tetap berlaku selama edit; sesudah
+        /// simpan hasil dinilai ulang panel_rows, jadi
+        /// bookmark yang tidak cocok lagi hilang dari
+        /// hasil dan hitungan diperbarui, panel tetap
+        /// terbuka dan kata kunci tetap.
         fn click_bookmark_row(
             &mut self,
             window: &tao::window::Window,
@@ -3791,39 +3855,82 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             if self.bookmark_edit.is_some() {
                 return;
             }
-            let (index, action) = (row / 2, row % 2);
-            let Some(bookmark) = self.store.bookmarks.get(index).cloned() else {
+            let filter_active = !self.bookmark_search_query.trim().is_empty();
+            let Some(kind) = bookmark_panel_row(
+                row,
+                self.bookmark_search_indices.len(),
+                filter_active,
+            ) else {
                 return;
             };
-            if action == 1 {
-                self.clear_suggestions();
-                self.bookmark_edit = Some(BookmarkEditState {
-                    index,
-                    stage: BookmarkEditStage::Title,
-                    title: String::new(),
-                });
-                native::set_bookmark_edit_mode(&bookmark.title);
-                return;
-            }
-            if reading_list_url_ok(&bookmark.url) {
-                // Skema huruf besar (edit tangan) tetap dibuka
-                // sebagai alamat, bukan pencarian.
-                let url = match bookmark.url.split_once("://") {
-                    Some((scheme, rest)) => {
-                        format!("{}://{rest}", scheme.to_ascii_lowercase())
+            match kind {
+                BookmarkPanelRow::Search => {
+                    self.clear_suggestions();
+                    self.bookmark_search_active = true;
+                    let query = self.bookmark_search_query.clone();
+                    native::begin_bookmark_search(&query);
+                }
+                BookmarkPanelRow::ClearFilter => {
+                    // Kembali panel penuh tanpa navigasi dan
+                    // tanpa mengubah bookmark apa pun.
+                    self.clear_bookmark_search();
+                }
+                BookmarkPanelRow::Empty => {}
+                BookmarkPanelRow::Open(pos) | BookmarkPanelRow::Edit(pos) => {
+                    let (Some(&index), Some((title, url))) = (
+                        self.bookmark_search_indices.get(pos),
+                        self.bookmark_search_keys.get(pos),
+                    ) else {
+                        return;
+                    };
+                    let refs: Vec<(&str, &str)> = self
+                        .store
+                        .bookmarks
+                        .iter()
+                        .map(|b| (b.title.as_str(), b.url.as_str()))
+                        .collect();
+                    let Some(index) =
+                        resolve_bookmark_index(&refs, index, title, url)
+                    else {
+                        return;
+                    };
+                    let bookmark = self.store.bookmarks[index].clone();
+                    if matches!(kind, BookmarkPanelRow::Edit(_)) {
+                        self.clear_suggestions();
+                        // Kolom alamat pindah dari cari ke
+                        // editor; kata kunci tetap disimpan
+                        // di memori buat menilai ulang hasil.
+                        self.bookmark_search_active = false;
+                        self.bookmark_edit = Some(BookmarkEditState {
+                            index,
+                            stage: BookmarkEditStage::Title,
+                            title: String::new(),
+                        });
+                        native::set_bookmark_edit_mode(&bookmark.title);
+                        return;
                     }
-                    None => bookmark.url.clone(),
-                };
-                self.navigate_active(window, &url, w, h);
-            } else {
-                native::show_toast(
-                    self.hwnd,
-                    if self.store.settings.lang == "en" {
-                        "This link cannot be opened"
+                    if reading_list_url_ok(&bookmark.url) {
+                        // Skema huruf besar (edit tangan) tetap dibuka
+                        // sebagai alamat, bukan pencarian. Navigasi
+                        // menutup panel dan membersihkan saringan.
+                        let url = match bookmark.url.split_once("://") {
+                            Some((scheme, rest)) => {
+                                format!("{}://{rest}", scheme.to_ascii_lowercase())
+                            }
+                            None => bookmark.url.clone(),
+                        };
+                        self.navigate_active(window, &url, w, h);
                     } else {
-                        "Tautan ini tidak bisa dibuka"
-                    },
-                );
+                        native::show_toast(
+                            self.hwnd,
+                            if self.store.settings.lang == "en" {
+                                "This link cannot be opened"
+                            } else {
+                                "Tautan ini tidak bisa dibuka"
+                            },
+                        );
+                    }
+                }
             }
         }
 
@@ -4068,11 +4175,18 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             let en = self.store.settings.lang == "en";
             match self.panel {
                 Panel::Bookmarks => {
-                    // Dua baris per bookmark (buka, lalu Edit),
-                    // pola daftar bacaan. Judul panel jadi
-                    // petunjuk editor selama edit jalan:
-                    // tahap, Enter, dan Esc/Batal selalu
-                    // terlihat, bukan cuma toast sesaat.
+                    // Baris "Cari bookmark" di atas daftar,
+                    // baris "Hapus saringan" selama saringan
+                    // aktif, lalu dua baris per hasil (buka,
+                    // lalu Edit), pola daftar bacaan. Saringan
+                    // hanya bookmark profil aktif di memori,
+                    // urutan tersimpan tidak berubah, dan peta
+                    // posisi hasil ke indeks asli + pasangan
+                    // judul/alamat disimpan buat klik render
+                    // ini. Judul panel jadi petunjuk editor/
+                    // kolom cari selama salah satunya jalan:
+                    // tahap, Enter, dan Esc selalu terlihat,
+                    // bukan cuma toast sesaat.
                     let plain = |t: &str| t.replace('&', "&&");
                     let title = match (self.bookmark_edit.as_ref().map(|e| e.stage), en) {
                         (Some(BookmarkEditStage::Title), true) => {
@@ -4087,25 +4201,84 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                         (Some(BookmarkEditStage::Url), false) => {
                             "Mengedit alamat bookmark \u{b7} Enter Simpan \u{b7} Esc Batal".into()
                         }
+                        (None, true) if self.bookmark_search_active => {
+                            "Search bookmarks \u{b7} Type a bookmark title or address \u{b7} Enter Done \u{b7} Esc Clear filter".into()
+                        }
+                        (None, false) if self.bookmark_search_active => {
+                            "Cari bookmark \u{b7} Ketik judul atau alamat bookmark \u{b7} Enter Selesai \u{b7} Esc Hapus saringan".into()
+                        }
                         (None, true) => "Bookmarks".into(),
                         (None, false) => "Bookmark".into(),
                     };
+                    let refs: Vec<(&str, &str)> = self
+                        .store
+                        .bookmarks
+                        .iter()
+                        .map(|b| (b.title.as_str(), b.url.as_str()))
+                        .collect();
+                    let matched = filter_bookmarks(&refs, &self.bookmark_search_query);
+                    self.bookmark_search_indices = matched.clone();
+                    self.bookmark_search_keys = matched
+                        .iter()
+                        .map(|i| {
+                            let b = &self.store.bookmarks[*i];
+                            (b.title.clone(), b.url.clone())
+                        })
+                        .collect();
+                    let total = self.store.bookmarks.len();
+                    let count = if en {
+                        format!("{} of {total} bookmarks", matched.len())
+                    } else {
+                        format!("{} dari {total} bookmark", matched.len())
+                    };
+                    let filter_active = !self.bookmark_search_query.trim().is_empty();
                     let mut rows: Vec<(String, String)> = Vec::new();
-                    if self.store.bookmarks.is_empty() {
+                    rows.push((
+                        if en { "Search bookmarks".into() } else { "Cari bookmark".into() },
+                        if filter_active {
+                            format!(
+                                "\u{201c}{}\u{201d} \u{b7} {count}",
+                                plain(self.bookmark_search_query.trim())
+                            )
+                        } else if en {
+                            format!("Type a bookmark title or address \u{b7} {count}")
+                        } else {
+                            format!("Ketik judul atau alamat bookmark \u{b7} {count}")
+                        },
+                    ));
+                    if filter_active {
                         rows.push((
-                            if en {
-                                "No bookmarks yet".into()
-                            } else {
-                                "Belum ada bookmark".into()
-                            },
-                            if en {
-                                "Press Ctrl+D on a page to bookmark it".into()
-                            } else {
-                                "Tekan Ctrl+D di halaman buat mem-bookmark".into()
-                            },
+                            if en { "Clear filter".into() } else { "Hapus saringan".into() },
+                            count.clone(),
                         ));
                     }
-                    for b in &self.store.bookmarks {
+                    if matched.is_empty() {
+                        rows.push(if total == 0 {
+                            (
+                                if en {
+                                    "No bookmarks yet".into()
+                                } else {
+                                    "Belum ada bookmark".into()
+                                },
+                                if en {
+                                    "Press Ctrl+D on a page to bookmark it".into()
+                                } else {
+                                    "Tekan Ctrl+D di halaman buat mem-bookmark".into()
+                                },
+                            )
+                        } else {
+                            (
+                                if en {
+                                    "No matching bookmarks".into()
+                                } else {
+                                    "Tidak ada bookmark yang cocok".into()
+                                },
+                                count,
+                            )
+                        });
+                    }
+                    for i in &matched {
+                        let b = &self.store.bookmarks[*i];
                         rows.push((plain(&b.title), plain(&b.url)));
                         rows.push(("Edit".into(), plain(&b.title)));
                     }
@@ -4830,6 +5003,12 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
         }
 
         fn cycle_setting(&mut self, row: usize) {
+            if row == 8 {
+                // Ganti profil: saringan bookmark profil
+                // lama tidak dibawa (berlaku sesudah restart,
+                // kueri memang hanya di memori).
+                self.clear_bookmark_search();
+            }
             let mut apply_autofill = false;
             let s = &mut self.store.settings;
             match row {
@@ -5314,6 +5493,10 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             pdf_job: None,
             pdf_seq: 0,
             bookmark_edit: None,
+            bookmark_search_query: String::new(),
+            bookmark_search_active: false,
+            bookmark_search_indices: Vec::new(),
+            bookmark_search_keys: Vec::new(),
             favicon_cache: FaviconCache::default(),
             profile: profile_name(),
             restoring: true,
@@ -5734,6 +5917,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 if !app.perm_shared.borrow().pending.is_empty() {
                     app.clear_suggestions();
                     app.clear_tab_search();
+                    app.clear_bookmark_search();
                     app.clear_reader();
                     app.clear_site_info();
                     app.panel = Panel::PermissionAsk;
@@ -6025,6 +6209,26 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 _ => app.cancel_bookmark_edit(true),
             }
         }
+        // Selama kolom cari bookmark memegang kolom
+        // alamat: ketikan, klik baris panel (cari/hapus/
+        // buka/Edit hasil), Enter selesai, dan Esc keluar
+        // saringan diteruskan; Esc jendela utama juga
+        // hanya keluar saringan; aksi lain apa pun
+        // membersihkan saringan dulu baru jalan, jadi
+        // kueri tidak pernah tertinggal jadi alamat.
+        if app.bookmark_search_active {
+            match &action {
+                Action::AddressEdited(_)
+                | Action::PanelRow(_)
+                | Action::BookmarkSearchApply
+                | Action::BookmarkSearchCancel => {}
+                Action::Shortcut(a) if a == "stop" => {
+                    app.clear_bookmark_search();
+                    return;
+                }
+                _ => app.clear_bookmark_search(),
+            }
+        }
         match action {
             Action::Activate(i) => app.activate(window, i, w, h),
             Action::Close(i) => app.close_tab(window, i, w, h),
@@ -6104,6 +6308,14 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             }
             Action::BookmarkEditStep(text) => app.bookmark_edit_step(&text),
             Action::BookmarkEditCancel => app.cancel_bookmark_edit(true),
+            Action::BookmarkSearchApply => {
+                // Selesai mengetik: saringan tetap berlaku,
+                // panel tetap terbuka, kolom alamat kembali
+                // ke URL tab aktif.
+                app.bookmark_search_active = false;
+                native::end_bookmark_search();
+            }
+            Action::BookmarkSearchCancel => app.clear_bookmark_search(),
             Action::AddressEdited(text) => app.address_edited(&text),
         }
     }
@@ -6116,6 +6328,25 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             if action == "stop" {
                 app.cancel_bookmark_edit(true);
             }
+            return;
+        }
+        // Kolom cari bookmark memegang kolom alamat:
+        // shortcut halaman/menu tidak merebutnya. Esc
+        // hanya keluar saringan, panel kembali penuh.
+        if app.bookmark_search_active {
+            if action == "stop" {
+                app.clear_bookmark_search();
+            }
+            return;
+        }
+        // Saringan bookmark masih berlaku sesudah Enter:
+        // satu Esc keluar saringan dulu (panel tetap
+        // terbuka), Esc berikutnya menutup panel.
+        if action == "stop"
+            && app.panel == Panel::Bookmarks
+            && !app.bookmark_search_query.trim().is_empty()
+        {
+            app.clear_bookmark_search();
             return;
         }
         if let Some(q) = action.strip_prefix("findq:") {
