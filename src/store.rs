@@ -1,7 +1,8 @@
 //! Penyimpanan JSON lokal: settings, bookmark, riwayat, sesi.
 use crate::logic::{
     bookmark_dedupe_key, clean_untrusted_text, export_bookmarks_html, host_of,
-    parse_bookmark_import, parse_settings, reading_list_url_ok, validate_bookmark_edit,
+    parse_bookmark_import, parse_settings, reading_list_url_ok, resolve_history_index,
+    validate_bookmark_edit,
     BookmarkEditError, Settings, MAX_READING_ENTRIES, MAX_READING_TITLE_CHARS,
 };
 use serde::{Deserialize, Serialize};
@@ -358,8 +359,8 @@ impl Store {
     pub fn save_bookmarks(&self) -> bool {
         write_json(&self.dir.join("bookmarks.json"), &self.bookmarks)
     }
-    pub fn save_history(&self) {
-        write_json(&self.dir.join("history.json"), &self.history);
+    pub fn save_history(&self) -> bool {
+        write_json(&self.dir.join("history.json"), &self.history)
     }
     pub fn save_reading_list(&self) {
         write_json(&self.dir.join("reading-list.json"), &self.reading_list);
@@ -555,6 +556,42 @@ impl Store {
         export_bookmarks_html(&pairs, add_date)
     }
 
+    /// Hapus tepat satu entri riwayat profil aktif ini:
+    /// indeks render dipakai hanya bila judul, alamat,
+    /// dan waktunya masih persis entri yang terlihat;
+    /// daftar bergeser dicari tigaan persisnya, duplikat
+    /// persis hanya satu yang hilang, dan target yang
+    /// sudah hilang berarti false tanpa mengubah apa
+    /// pun. Sukses hanya diklaim sesudah berkas riwayat
+    /// profil ini tertulis: gagal menulis memulihkan
+    /// entri di memori dan mengembalikan false. Cookie,
+    /// cache, bookmark, dan profil lain tidak disentuh
+    /// (store ini memang satu profil); saran alamat
+    /// membaca daftar yang sama, jadi entri terhapus
+    /// langsung hilang dari saran riwayat.
+    pub fn remove_history_entry(
+        &mut self,
+        index: usize,
+        title: &str,
+        url: &str,
+        at_unix: u64,
+    ) -> bool {
+        let refs: Vec<(&str, &str, u64)> = self
+            .history
+            .iter()
+            .map(|x| (x.title.as_str(), x.url.as_str(), x.at_unix))
+            .collect();
+        let Some(pos) = resolve_history_index(&refs, index, title, url, at_unix) else {
+            return false;
+        };
+        let removed = self.history.remove(pos);
+        if !self.dir.as_os_str().is_empty() && !self.save_history() {
+            self.history.insert(pos, removed);
+            return false;
+        }
+        true
+    }
+
     /// Hapus semua riwayat profil ini dan simpan. Bookmark,
     /// pengaturan, dan sesi tab tidak disentuh. Mengembalikan
     /// jumlah entri yang terhapus.
@@ -691,6 +728,67 @@ mod tests {
         let muat = Store::load(dir.clone());
         assert!(muat.history.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hapus_satu_riwayat_persis_duplikat_dan_berkas() {
+        let base = std::env::temp_dir().join(format!("hampa-del-one-{}", std::process::id()));
+        let dir_a = base.join("a");
+        let dir_b = base.join("b");
+        let mut a = Store { dir: dir_a.clone(), ..Default::default() };
+        let mut b = Store { dir: dir_b.clone(), ..Default::default() };
+        // Duplikat tigaan persis (judul, alamat, waktu)
+        // plus entri lain dan bookmark alamat sama.
+        for _ in 0..2 {
+            a.history.push(HistoryEntry {
+                title: "Sama".into(),
+                url: "https://sama.example/".into(),
+                at_unix: 50,
+            });
+        }
+        a.history.push(HistoryEntry {
+            title: "Lain".into(),
+            url: "https://lain.example/".into(),
+            at_unix: 60,
+        });
+        a.toggle_bookmark("Sama", "https://sama.example/");
+        a.save_history();
+        a.save_bookmarks();
+        b.add_history("Sama", "https://sama.example/", 50);
+        b.save_history();
+
+        // Hapus duplikat kedua: hanya satu yang hilang,
+        // entri lain dan bookmark utuh, berkas profil
+        // ini ikut berubah, profil lain tidak disentuh.
+        assert!(a.remove_history_entry(1, "Sama", "https://sama.example/", 50));
+        assert_eq!(a.history.len(), 2);
+        assert_eq!(a.history[0].title, "Sama");
+        assert_eq!(a.history[1].title, "Lain");
+        assert_eq!(a.bookmarks.len(), 1);
+        let muat_a = Store::load(dir_a.clone());
+        assert_eq!(muat_a.history.len(), 2);
+        assert_eq!(muat_a.bookmarks.len(), 1);
+        let muat_b = Store::load(dir_b.clone());
+        assert_eq!(muat_b.history.len(), 1);
+
+        // Indeks bergeser: tigaan persis tetap yang
+        // dihapus, bukan entri di indeks lama.
+        assert!(a.remove_history_entry(9, "Lain", "https://lain.example/", 60));
+        assert_eq!(a.history.len(), 1);
+        assert_eq!(a.history[0].title, "Sama");
+
+        // Pasangan tidak cocok (waktu beda, judul beda,
+        // alamat beda) dan target hilang: false, tidak
+        // ada yang berubah di memori maupun berkas.
+        assert!(!a.remove_history_entry(0, "Sama", "https://sama.example/", 999));
+        assert!(!a.remove_history_entry(0, "Beda", "https://sama.example/", 50));
+        assert!(!a.remove_history_entry(0, "Sama", "https://beda.example/", 50));
+        assert!(!a.remove_history_entry(0, "Hilang", "https://hilang.example/", 1));
+        assert_eq!(a.history.len(), 1);
+        let muat_a = Store::load(dir_a.clone());
+        assert_eq!(muat_a.history.len(), 1);
+        assert_eq!(muat_a.history[0].title, "Sama");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

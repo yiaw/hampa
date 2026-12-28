@@ -1376,7 +1376,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
         /// Saring riwayat panel Riwayat: kata kunci,
         /// apakah kolom alamat sedang jadi kolom cari,
         /// dan peta posisi hasil render terakhir ke
-        /// indeks entri asli + pasangan judul/alamat
+        /// indeks entri asli + tigaan judul/alamat/waktu
         /// yang terlihat buat cek baris basi. Memori
         /// saja: tidak pernah masuk disk/log/riwayat/
         /// sesi/saran alamat, dibersihkan saat panel
@@ -1385,7 +1385,15 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
         history_search_query: String,
         history_search_active: bool,
         history_search_indices: Vec<usize>,
-        history_search_keys: Vec<(String, String)>,
+        history_search_keys: Vec<(String, String, u64)>,
+        /// Konfirmasi hapus satu entri riwayat yang
+        /// sedang dipersenjatai: (indeks asli, judul,
+        /// alamat, waktu) entri yang terlihat. Klik
+        /// kedua di baris hapus yang sama menghapus
+        /// tepat entri itu; klik baris lain, ubah
+        /// saringan, tutup/ganti panel, dan ganti profil
+        /// membatalkannya. Memori saja.
+        history_delete_confirm: Option<(usize, String, String, u64)>,
         /// Pilihan urutan panel Bookmark sedang dibuka.
         /// Memori saja; pilihan urutannya sendiri
         /// tersimpan per profil di settings profil aktif
@@ -2651,6 +2659,9 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             self.history_search_active = false;
             self.history_search_indices.clear();
             self.history_search_keys.clear();
+            // Keluar saringan/panel membatalkan konfirmasi
+            // hapus satu entri yang sedang dipersenjatai.
+            self.history_delete_confirm = None;
             native::end_history_search();
         }
 
@@ -3664,6 +3675,9 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                     .chars()
                     .take(MAX_HISTORY_SEARCH_QUERY_CHARS)
                     .collect();
+                // Mengubah saringan membatalkan konfirmasi
+                // hapus satu entri yang dipersenjatai.
+                self.history_delete_confirm = None;
                 self.clear_suggestions();
                 return;
             }
@@ -4019,19 +4033,35 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
         /// riwayat" mengubah kolom alamat jadi kolom
         /// cari (ketikan menyaring langsung, Enter
         /// selesai, Esc keluar saringan), baris "Hapus
-        /// saringan" selama saringan aktif, lalu satu
-        /// baris per hasil. Hasil membuka di tab aktif
-        /// yang sama seperti klik riwayat biasa dan
-        /// menutup panel, tidak pernah tab baru
-        /// diam-diam. Baris hasil dipetakan ke indeks
-        /// entri asli render terakhir dan pasangan
-        /// judul/alamatnya dicek, jadi membuka hasil
-        /// tersaring selalu mengenai entri yang terlihat
-        /// itu. Alamat divalidasi ulang saat dibuka:
-        /// entri hasil edit tangan berskema berbahaya
-        /// atau beruserinfo tidak pernah dinavigasikan.
-        /// Panel ini tidak punya hapus per entri; hapus
-        /// semua riwayat tetap di Pengaturan.
+        /// saringan" selama saringan aktif, lalu dua
+        /// baris per hasil (buka, lalu "Hapus entri
+        /// ini"), pola baris Edit bookmark. Hasil
+        /// membuka di tab aktif yang sama seperti klik
+        /// riwayat biasa dan menutup panel, tidak pernah
+        /// tab baru diam-diam. Baris hasil dipetakan ke
+        /// indeks entri asli render terakhir dan tigaan
+        /// judul/alamat/waktunya dicek, jadi membuka
+        /// atau menghapus hasil tersaring selalu
+        /// mengenai entri yang terlihat itu. Alamat
+        /// divalidasi ulang saat dibuka: entri hasil
+        /// edit tangan berskema berbahaya atau
+        /// beruserinfo tidak pernah dinavigasikan.
+        /// Hapus satu entri dua klik di baris hapusnya
+        /// sendiri: klik pertama hanya mempersenjatai
+        /// konfirmasi di baris yang sama (label dan
+        /// keterangan cookie/cache/bookmark tidak ikut),
+        /// klik kedua menghapus tepat entri itu saja
+        /// dari riwayat profil aktif dan menyimpannya
+        /// ke disk, panel dan saringan tetap, hitungan
+        /// dinilai ulang render berikutnya. Duplikat
+        /// persis hanya satu yang hilang, daftar
+        /// bergeser tidak menghapus entri lain, target
+        /// hilang atau gagal simpan jujur gagal. Klik
+        /// baris lain membatalkan konfirmasi; ubah
+        /// saringan, tutup panel, dan ganti profil juga.
+        /// Nol renderer/proses/fetch baru, tanpa
+        /// shortcut baru. Hapus semua riwayat tetap di
+        /// Pengaturan.
         fn click_history_row(
             &mut self,
             window: &tao::window::Window,
@@ -4045,10 +4075,14 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 self.history_search_indices.len(),
                 filter_active,
             ) else {
+                // Klik di luar daftar adalah klik baris
+                // lain: konfirmasi batal.
+                self.history_delete_confirm = None;
                 return;
             };
             match kind {
                 HistoryPanelRow::Search => {
+                    self.history_delete_confirm = None;
                     self.clear_suggestions();
                     self.history_search_active = true;
                     let query = self.history_search_query.clone();
@@ -4056,26 +4090,30 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 }
                 HistoryPanelRow::ClearFilter => {
                     // Kembali daftar penuh tanpa navigasi
-                    // dan tanpa mengubah riwayat apa pun.
+                    // dan tanpa mengubah riwayat apa pun;
+                    // konfirmasi hapus ikut batal.
                     self.clear_history_search();
                 }
-                HistoryPanelRow::Empty => {}
+                HistoryPanelRow::Empty => {
+                    self.history_delete_confirm = None;
+                }
                 HistoryPanelRow::Open(pos) => {
-                    let (Some(&index), Some((title, url))) = (
+                    self.history_delete_confirm = None;
+                    let (Some(&index), Some((title, url, at_unix))) = (
                         self.history_search_indices.get(pos),
                         self.history_search_keys.get(pos),
                     ) else {
                         return;
                     };
-                    let refs: Vec<(&str, &str)> = self
+                    let refs: Vec<(&str, &str, u64)> = self
                         .store
                         .history
                         .iter()
-                        .map(|x| (x.title.as_str(), x.url.as_str()))
+                        .map(|x| (x.title.as_str(), x.url.as_str(), x.at_unix))
                         .collect();
-                    let Some(index) =
-                        resolve_history_index(&refs, index, title, url)
-                    else {
+                    let Some(index) = resolve_history_index(
+                        &refs, index, title, url, *at_unix,
+                    ) else {
                         return;
                     };
                     let entry = self.store.history[index].clone();
@@ -4100,6 +4138,59 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                                 "Tautan ini tidak bisa dibuka"
                             },
                         );
+                    }
+                }
+                HistoryPanelRow::Delete(pos) => {
+                    let en = self.store.settings.lang == "en";
+                    let (Some(&index), Some((title, url, at_unix))) = (
+                        self.history_search_indices.get(pos),
+                        self.history_search_keys.get(pos),
+                    ) else {
+                        self.history_delete_confirm = None;
+                        native::show_toast(
+                            self.hwnd,
+                            if en {
+                                "Failed to delete history entry."
+                            } else {
+                                "Gagal menghapus entri riwayat."
+                            },
+                        );
+                        return;
+                    };
+                    let (title, url, at_unix) =
+                        (title.clone(), url.clone(), *at_unix);
+                    let key = (index, title.clone(), url.clone(), at_unix);
+                    if self.history_delete_confirm.as_ref() == Some(&key) {
+                        // Klik kedua di baris yang sama:
+                        // hapus tepat entri itu saja. Panel
+                        // tetap terbuka, saringan dan kueri
+                        // tetap, hitungan dan hasil kosong
+                        // dinilai ulang render berikutnya.
+                        self.history_delete_confirm = None;
+                        self.clear_suggestions();
+                        let ok = self
+                            .store
+                            .remove_history_entry(index, &title, &url, at_unix);
+                        native::show_toast(
+                            self.hwnd,
+                            match (ok, en) {
+                                (true, true) => "History entry deleted.",
+                                (true, false) => "Entri riwayat dihapus.",
+                                (false, true) => {
+                                    "Failed to delete history entry."
+                                }
+                                (false, false) => {
+                                    "Gagal menghapus entri riwayat."
+                                }
+                            },
+                        );
+                    } else {
+                        // Klik pertama hanya mempersenjatai
+                        // konfirmasi di baris ini; baris
+                        // lain yang tadinya dipersenjatai
+                        // batal. Belum ada yang dihapus.
+                        self.history_delete_confirm = Some(key);
+                        self.clear_suggestions();
                     }
                 }
             }
@@ -4515,16 +4606,21 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                     // Baris "Cari riwayat" di atas daftar,
                     // baris "Hapus saringan" selama
                     // saringan aktif, lalu hasil kronologis
-                    // terbaru dulu. Saringan hanya riwayat
-                    // profil aktif di memori (privat/sekali
-                    // pakai tidak pernah masuk riwayat):
-                    // urutan dan isi tersimpan tidak
-                    // berubah, hasil tersaring ditampilkan
-                    // maks 200 terbaru dengan hitungan
-                    // jujur, tanpa saringan daftar penuh.
-                    // Peta posisi hasil ke indeks asli +
-                    // pasangan judul/alamat disimpan buat
-                    // klik render ini. Judul kosong tampil
+                    // terbaru dulu, dua baris per hasil
+                    // (buka, lalu "Hapus entri ini"; baris
+                    // hapus yang dipersenjatai jadi label
+                    // konfirmasi klik lagi + keterangan
+                    // cookie/cache/bookmark tidak ikut).
+                    // Saringan hanya riwayat profil aktif
+                    // di memori (privat/sekali pakai tidak
+                    // pernah masuk riwayat): urutan dan
+                    // isi tersimpan tidak berubah, hasil
+                    // tersaring ditampilkan maks 200
+                    // terbaru dengan hitungan jujur, tanpa
+                    // saringan daftar penuh. Peta posisi
+                    // hasil ke indeks asli + tigaan
+                    // judul/alamat/waktu disimpan buat klik
+                    // render ini. Judul kosong tampil
                     // host+path alamatnya.
                     let plain = |t: &str| t.replace('&', "&&");
                     let title = match (self.history_search_active, en) {
@@ -4550,7 +4646,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                         .iter()
                         .map(|i| {
                             let x = &self.store.history[*i];
-                            (x.title.clone(), x.url.clone())
+                            (x.title.clone(), x.url.clone(), x.at_unix)
                         })
                         .collect();
                     let filter_active = !self.history_search_query.trim().is_empty();
@@ -4634,6 +4730,39 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                             plain(&history_display_title(&x.title, &x.url)),
                             plain(&x.url),
                         ));
+                        let armed = self.history_delete_confirm.as_ref()
+                            == Some(&(
+                                *i,
+                                x.title.clone(),
+                                x.url.clone(),
+                                x.at_unix,
+                            ));
+                        rows.push(if armed {
+                            (
+                                if en {
+                                    "Click again to delete from history".into()
+                                } else {
+                                    "Klik lagi untuk menghapus dari riwayat"
+                                        .into()
+                                },
+                                if en {
+                                    "Only this history entry will be deleted. Cookies, cache, and bookmarks will not be deleted."
+                                        .into()
+                                } else {
+                                    "Hanya entri riwayat ini yang dihapus. Cookie, cache, dan bookmark tidak ikut terhapus."
+                                        .into()
+                                },
+                            )
+                        } else {
+                            (
+                                if en {
+                                    "Delete this entry".into()
+                                } else {
+                                    "Hapus entri ini".into()
+                                },
+                                plain(&history_display_title(&x.title, &x.url)),
+                            )
+                        });
                     }
                     (title, rows)
                 }
@@ -5392,6 +5521,9 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 6 => s.search_engine = next_search_engine(&s.search_engine).into(),
                 7 => s.adblock = !s.adblock,
                 8 => {
+                    // Ganti profil membatalkan konfirmasi
+                    // hapus satu entri riwayat.
+                    self.history_delete_confirm = None;
                     let i = PROFILES.iter().position(|p| *p == s.profile).unwrap_or(0);
                     s.profile = PROFILES[(i + 1) % PROFILES.len()].into();
                     let _ = std::fs::create_dir_all(app_dir());
@@ -5847,6 +5979,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             history_search_active: false,
             history_search_indices: Vec::new(),
             history_search_keys: Vec::new(),
+            history_delete_confirm: None,
             bookmark_sort_open: false,
             favicon_cache: FaviconCache::default(),
             profile: profile_name(),

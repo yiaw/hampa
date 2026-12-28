@@ -776,17 +776,19 @@ pub fn history_display_title(title: &str, url: &str) -> String {
 
 /// Arti satu baris panel Riwayat: baris 0 selalu "Cari
 /// riwayat", baris berikutnya "Hapus saringan" hanya
-/// selama saringan aktif, lalu satu baris per hasil
-/// yang ditampilkan atau satu baris kosong bila tidak
-/// ada hasil. Posisi di Open adalah posisi hasil
-/// tampil; pemanggil memetakannya ke indeks entri asli
-/// lewat peta render yang sama.
+/// selama saringan aktif, lalu dua baris per hasil
+/// yang ditampilkan (buka, lalu hapus entri ini) atau
+/// satu baris kosong bila tidak ada hasil. Posisi di
+/// Open/Delete adalah posisi hasil tampil; pemanggil
+/// memetakannya ke indeks entri asli lewat peta render
+/// yang sama.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HistoryPanelRow {
     Search,
     ClearFilter,
     Empty,
     Open(usize),
+    Delete(usize),
 }
 
 /// Petakan nomor baris panel Riwayat ke artinya.
@@ -812,27 +814,38 @@ pub fn history_panel_row(
     if shown == 0 {
         return (rest == 0).then_some(HistoryPanelRow::Empty);
     }
-    (rest < shown).then_some(HistoryPanelRow::Open(rest))
+    let pos = rest / 2;
+    if pos >= shown {
+        return None;
+    }
+    Some(if rest % 2 == 0 {
+        HistoryPanelRow::Open(pos)
+    } else {
+        HistoryPanelRow::Delete(pos)
+    })
 }
 
 /// Tunjuk entri riwayat asli dari baris hasil: indeks
-/// render terakhir dipakai hanya bila judul dan
-/// alamatnya masih persis entri yang terlihat itu;
+/// render terakhir dipakai hanya bila judul, alamat,
+/// dan waktunya masih persis entri yang terlihat itu;
 /// daftar bergeser di antara render dan klik dicari
-/// pasangan persisnya. Pasangan identik yang ganda
-/// membuka alamat yang sama persis, jadi yang pertama
-/// ketemu aman dipakai dan klik tidak pernah membuka
-/// alamat lain diam-diam. Tidak ketemu: None.
+/// tigaan persisnya. Tigaan identik yang ganda adalah
+/// entri yang tidak bisa dibedakan, jadi yang pertama
+/// ketemu aman dipakai: membuka alamat yang sama
+/// persis, dan menghapus hanya menghilangkan satu dari
+/// duplikat itu. Klik tidak pernah mengenai entri lain
+/// diam-diam. Tidak ketemu: None.
 pub fn resolve_history_index(
-    entries: &[(&str, &str)],
+    entries: &[(&str, &str, u64)],
     index: usize,
     title: &str,
     url: &str,
+    at_unix: u64,
 ) -> Option<usize> {
-    if entries.get(index) == Some(&(title, url)) {
+    if entries.get(index) == Some(&(title, url, at_unix)) {
         return Some(index);
     }
-    entries.iter().position(|e| *e == (title, url))
+    entries.iter().position(|e| *e == (title, url, at_unix))
 }
 
 /// Angka hitungan panel dengan pemisah ribuan: titik
@@ -5638,7 +5651,8 @@ mod tests {
 
     #[test]
     fn baris_panel_riwayat_dengan_baris_cari() {
-        // Tanpa saringan: cari, lalu hasil.
+        // Tanpa saringan: cari, lalu dua baris per hasil
+        // (buka, hapus entri ini).
         assert_eq!(
             history_panel_row(0, 2, false),
             Some(HistoryPanelRow::Search)
@@ -5649,9 +5663,17 @@ mod tests {
         );
         assert_eq!(
             history_panel_row(2, 2, false),
+            Some(HistoryPanelRow::Delete(0))
+        );
+        assert_eq!(
+            history_panel_row(3, 2, false),
             Some(HistoryPanelRow::Open(1))
         );
-        assert_eq!(history_panel_row(3, 2, false), None);
+        assert_eq!(
+            history_panel_row(4, 2, false),
+            Some(HistoryPanelRow::Delete(1))
+        );
+        assert_eq!(history_panel_row(5, 2, false), None);
         // Saringan aktif: Hapus saringan menggeser hasil.
         assert_eq!(
             history_panel_row(1, 2, true),
@@ -5661,6 +5683,15 @@ mod tests {
             history_panel_row(2, 2, true),
             Some(HistoryPanelRow::Open(0))
         );
+        assert_eq!(
+            history_panel_row(3, 2, true),
+            Some(HistoryPanelRow::Delete(0))
+        );
+        assert_eq!(
+            history_panel_row(5, 2, true),
+            Some(HistoryPanelRow::Delete(1))
+        );
+        assert_eq!(history_panel_row(6, 2, true), None);
         // Kosong: satu baris kosong sesudah baris cari
         // (dan Hapus saringan bila saringan aktif).
         assert_eq!(
@@ -5687,25 +5718,51 @@ mod tests {
         // pertama adalah entri ke-4.
         let hasil = filter_history(&entries, "kopi");
         assert_eq!(hasil.indices, vec![3, 1]);
-        let (title, url) = entries[hasil.indices[0]];
+        // Resolusi klik memakai tigaan judul/alamat/waktu.
+        let timed: Vec<(&str, &str, u64)> = entries
+            .iter()
+            .enumerate()
+            .map(|(i, (t, u))| (*t, *u, 100 + i as u64))
+            .collect();
+        let (title, url, at) = timed[hasil.indices[0]];
         assert_eq!(
-            resolve_history_index(&entries, hasil.indices[0], title, url),
+            resolve_history_index(&timed, hasil.indices[0], title, url, at),
             Some(3)
         );
-        // Daftar bergeser sesudah render: pasangan persis
-        // tetap ketemu; ganda identik membuka alamat yang
-        // sama persis jadi aman; hilang tidak menebak.
+        // Daftar bergeser sesudah render: tigaan persis
+        // tetap ketemu di tempat barunya; indeks lama yang
+        // sekarang menunjuk entri lain tidak dipakai.
         let bergeser = [
-            ("Baru", "https://baru.example/"),
-            ("Empat Kopi", "https://empat.example/"),
-            ("Empat Kopi", "https://empat.example/"),
+            ("Baru", "https://baru.example/", 200),
+            ("Empat Kopi", "https://empat.example/", 103),
+            ("Lain", "https://lain.example/", 201),
         ];
         assert_eq!(
-            resolve_history_index(&bergeser, 3, "Empat Kopi", "https://empat.example/"),
+            resolve_history_index(&bergeser, 3, "Empat Kopi", "https://empat.example/", 103),
+            Some(1)
+        );
+        // Judul/alamat sama tapi waktu beda adalah entri
+        // lain: tidak ketemu, tidak menebak.
+        assert_eq!(
+            resolve_history_index(&bergeser, 1, "Empat Kopi", "https://empat.example/", 999),
+            None
+        );
+        // Duplikat tigaan persis: satu indeks saja yang
+        // ditunjuk, jadi hapus hanya menghilangkan satu.
+        let ganda = [
+            ("Sama", "https://sama.example/", 50),
+            ("Sama", "https://sama.example/", 50),
+        ];
+        assert_eq!(
+            resolve_history_index(&ganda, 1, "Sama", "https://sama.example/", 50),
             Some(1)
         );
         assert_eq!(
-            resolve_history_index(&bergeser, 0, "Hilang", "https://hilang.example/"),
+            resolve_history_index(&ganda, 9, "Sama", "https://sama.example/", 50),
+            Some(0)
+        );
+        assert_eq!(
+            resolve_history_index(&bergeser, 0, "Hilang", "https://hilang.example/", 1),
             None
         );
     }
