@@ -1493,6 +1493,9 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
         reader_url: String,
         reader_pending: Option<(u64, u64, String)>,
         reader_unavailable: bool,
+        /// Alasan label tidak tersedia (isi utama tidak
+        /// ketemu, halaman masuk, atau isi iframe).
+        reader_reason: ReaderUnavailable,
         reader_seq: u64,
         /// Picture-in-picture video: tab pemilik PiP menurut
         /// status terakhir dari halaman (`pip_tab`, token
@@ -3354,6 +3357,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             self.reader_url.clear();
             self.reader_pending = None;
             self.reader_unavailable = false;
+            self.reader_reason = ReaderUnavailable::NoArticle;
         }
 
         /// Satu pintu ganti panel: meninggalkan panel cari
@@ -3427,6 +3431,17 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             self.panel = panel;
         }
 
+        /// Keadaan menu mode baca tab aktif buat label
+        /// nonaktif beralasan di menu tiga titik: beranda
+        /// dan tab tidur tidak pernah dibangunkan/dibuatkan
+        /// WebView2 hanya karena menu dibuka.
+        fn reader_menu_state_active(&self) -> &'static str {
+            match self.tabs.get(self.active) {
+                Some(tab) => reader_menu_state(&tab.url, tab.view.is_some()),
+                None => "invalid",
+            }
+        }
+
         /// Buka mode baca dari menu (tanpa shortcut tab
         /// baru): ekstraksi hanya sekarang, dari DOM tab
         /// aktif yang sudah termuat, script di-evaluate ke
@@ -3454,7 +3469,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             self.reader_url = url.clone();
             self.panel = Panel::Reader;
             native::focus_main(self.hwnd);
-            if url == HOME_URL || tab.view.is_none() {
+            if reader_menu_state(&url, tab.view.is_some()) != "ok" {
                 self.reader_unavailable = true;
                 return;
             }
@@ -7732,11 +7747,8 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                         return (
                             title,
                             vec![(
-                                if en {
-                                    "Reader mode is not available on this page".into()
-                                } else {
-                                    "Mode baca tidak tersedia di halaman ini".into()
-                                },
+                                reader_unavailable_label(self.reader_reason, en)
+                                    .into(),
                                 "note".into(),
                             )],
                         );
@@ -7763,18 +7775,25 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                     {
                         rows.push((doc.title.clone(), "title".into()));
                     }
-                    rows.extend(
-                        doc.blocks
-                            .iter()
-                            .map(|b| (b.text.clone(), b.kind.clone())),
-                    );
+                    // Potret sesaat disebut apa adanya di
+                    // awal: hanya teks yang sudah terbuka,
+                    // tidak ada isi paywall/login/iframe yang
+                    // diambil, dan media halaman yang masih
+                    // jalan tidak disembunyikan.
+                    rows.push((reader_snapshot_label(en).into(), "note".into()));
+                    if doc.media_active {
+                        rows.push((reader_media_label(en).into(), "note".into()));
+                    }
+                    rows.extend(doc.blocks.iter().map(|b| {
+                        if b.kind == "img" {
+                            (reader_image_label(&b.text, en), "note".into())
+                        } else {
+                            (b.text.clone(), b.kind.clone())
+                        }
+                    }));
                     if doc.truncated {
                         rows.push((
-                            if en {
-                                "Content truncated at the reader mode limit.".into()
-                            } else {
-                                "Isi terpotong pada batas mode baca.".into()
-                            },
+                            reader_truncated_label(en).into(),
                             "note".into(),
                         ));
                     }
@@ -8529,6 +8548,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 screenshot_save: self.screenshot_save_state_active().to_string(),
                 open_private: self.open_private_state_active().to_string(),
                 copy_title_address: self.copy_title_address_state_active().to_string(),
+                reader_menu: self.reader_menu_state_active().to_string(),
                 closed_group: self
                     .closed_groups
                     .last()
@@ -8926,6 +8946,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             reader_url: String::new(),
             reader_pending: None,
             reader_unavailable: false,
+            reader_reason: ReaderUnavailable::NoArticle,
             reader_seq: 0,
             pip_tab: None,
             pip_token: 0,
@@ -9671,6 +9692,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                                     app.reader_doc = Some(doc);
                                     app.reader_unavailable = false;
                                 } else {
+                                    app.reader_reason = doc.unavailable;
                                     app.reader_doc = None;
                                     app.reader_unavailable = true;
                                 }

@@ -4818,25 +4818,54 @@ pub fn download_parent_is(path: &str, dir: &str) -> bool {
 /// asal tidak diubah. Isi tidak pernah ditulis ke riwayat,
 /// sesi, cache, log, atau disk, termasuk tab privat dan
 /// Sekali Pakai yang boleh memakai mode ini.
-pub const READER_MAX_BLOCKS: usize = 300;
-pub const READER_MAX_TOTAL_CHARS: usize = 100_000;
-pub const READER_MAX_BLOCK_CHARS: usize = 5_000;
+pub const READER_MAX_BLOCKS: usize = 1_500;
+pub const READER_MAX_TOTAL_CHARS: usize = 200_000;
+pub const READER_MAX_BLOCK_CHARS: usize = 20_000;
 pub const READER_MAX_TITLE_CHARS: usize = 300;
+/// Pindai DOM script ekstraksi berhenti sesudah sekian
+/// node elemen, jadi halaman raksasa tidak membuat menu
+/// klik menggantung; host tetap memvalidasi hasil akhirnya.
+pub const READER_MAX_SCANNED_NODES: usize = 25_000;
+/// Kedalaman daftar bersarang yang masih diambil; lebih
+/// dalam dari ini dilewati (menu pohon biasanya).
+pub const READER_MAX_LIST_DEPTH: usize = 6;
 /// Payload IPC mode baca ditolak sebelum parse kalau lebih
 /// besar dari ini, jadi halaman jahat tidak bisa memaksa
-/// host mengalokasi/mem-parse JSON raksasa.
-pub const READER_MAX_PAYLOAD_BYTES: usize = 512 * 1024;
-/// Ambang ketersediaan (Athena): artikel dianggap layak
-/// dibaca kalau punya minimal 3 blok paragraf (p, li, atau
-/// blockquote) dan total minimal 600 huruf blok. Di bawah
-/// itu panel jujur bilang mode baca tidak tersedia di
-/// halaman ini, bukan overlay kosong atau potongan menu.
-pub const READER_MIN_PARAGRAPH_BLOCKS: usize = 3;
-pub const READER_MIN_TOTAL_CHARS: usize = 600;
+/// host mengalokasi/mem-parse JSON raksasa. Cukup buat
+/// 200.000 huruf hasil sah dalam UTF-8 plus overhead blok.
+pub const READER_MAX_PAYLOAD_BYTES: usize = 1024 * 1024;
+/// Ambang ketersediaan: artikel dianggap layak dibaca
+/// kalau punya minimal 2 blok paragraf (p, li, atau
+/// blockquote) dan total minimal 280 huruf blok. Di bawah
+/// itu panel jujur bilang isi utama tidak ditemukan,
+/// bukan overlay kosong atau potongan menu.
+pub const READER_MIN_PARAGRAPH_BLOCKS: usize = 2;
+pub const READER_MIN_TOTAL_CHARS: usize = 280;
+
+/// Alasan mode baca tidak tersedia, dari script ekstraksi
+/// (allowlist, divalidasi host) atau keadaan tab. Labelnya
+/// jujur per alasan; halaman tidak pernah diubah dan isi
+/// di balik login/paywall/iframe tidak pernah diambil.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ReaderUnavailable {
+    /// Isi utama tidak ketemu atau di bawah ambang.
+    #[default]
+    NoArticle,
+    /// Halaman masuk: ada formulir kata sandi terlihat dan
+    /// isi artikelnya tidak cukup; nilai formulir tidak
+    /// pernah disalin.
+    Login,
+    /// Isi hanya ada di iframe yang tidak dibaca script;
+    /// URL iframe tidak pernah di-fetch sebagai jalan pintas.
+    Iframe,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReaderBlock {
-    /// Jenis blok allowlist: h1, h2, h3, p, li, blockquote, pre.
+    /// Jenis blok allowlist: h1-h6, p, li, blockquote, pre,
+    /// img (penanda gambar dihilangkan, teks = alt yang
+    /// sudah disanitasi, boleh kosong; gambarnya sendiri
+    /// tidak pernah dimuat/di-fetch).
     pub kind: String,
     pub text: String,
 }
@@ -4849,6 +4878,13 @@ pub struct ReaderDoc {
     /// blok dibuang karena batas jumlah/total tercapai;
     /// panel menampilkan penanda terpotong.
     pub truncated: bool,
+    /// Alasan bila isi di bawah ambang; diabaikan kalau
+    /// dokumennya layak tampil.
+    pub unavailable: ReaderUnavailable,
+    /// True kalau audio/video halaman sedang jalan di
+    /// bawah panel; panel menyebutnya apa adanya karena
+    /// halaman asal memang tidak dibekukan.
+    pub media_active: bool,
 }
 
 /// Bersihkan teks tak tepercaya dari halaman buat panel
@@ -4905,9 +4941,13 @@ pub fn sanitize_reader_text(raw: &str, max_chars: usize, keep_lines: bool) -> (S
 /// dan dibatasi di host (batas script tidak dipercaya):
 /// jenis blok di luar allowlist dibuang, blok kosong
 /// dibuang, blok berurutan yang teksnya sama didedupe,
-/// judul/blok/total/jumlah dipotong sesuai batas Fenrir
-/// dengan penanda truncated. Gambar tidak ikut sama sekali
-/// (alt juga tidak), jadi tidak ada unduhan gambar.
+/// judul/blok/total/jumlah dipotong sesuai batas dengan
+/// penanda truncated. Gambar hanya jadi penanda dengan alt
+/// tersanitasi; gambarnya tidak pernah dimuat. Tautan
+/// tampil sebagai teks bloknya saja, tidak pernah jadi
+/// tautan yang bisa diklik dari panel. Alasan tidak
+/// tersedia dan penanda media aktif allowlist boolean/
+/// enum pendek dari script, bukan teks bebas halaman.
 /// Mengembalikan (id tab, token permintaan, dokumen).
 pub fn parse_reader_payload(body: &str) -> Option<(u64, u64, ReaderDoc)> {
     if body.len() > READER_MAX_PAYLOAD_BYTES {
@@ -4930,25 +4970,57 @@ pub fn parse_reader_payload(body: &str) -> Option<(u64, u64, ReaderDoc)> {
     let mut doc = ReaderDoc {
         title,
         blocks: Vec::new(),
-        truncated: title_cut,
+        truncated: title_cut
+            || v.get("trunc").and_then(|t| t.as_bool()).unwrap_or(false),
+        unavailable: match v.get("reason").and_then(|r| r.as_str()) {
+            Some("login") => ReaderUnavailable::Login,
+            Some("iframe") => ReaderUnavailable::Iframe,
+            _ => ReaderUnavailable::NoArticle,
+        },
+        media_active: v
+            .get("media")
+            .and_then(|m| m.as_bool())
+            .unwrap_or(false),
     };
     let mut total = 0usize;
+    let mut title_deduped = false;
     let raw_blocks = v.get("blocks").and_then(|b| b.as_array());
     if let Some(raw_blocks) = raw_blocks {
         for raw in raw_blocks {
             let kind = raw.get("k").and_then(|k| k.as_str()).unwrap_or("");
-            if !matches!(kind, "h1" | "h2" | "h3" | "p" | "li" | "blockquote" | "pre") {
+            if !matches!(
+                kind,
+                "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "p" | "li"
+                    | "blockquote" | "pre" | "img"
+            ) {
                 continue;
             }
             let Some(text_raw) = raw.get("t").and_then(|t| t.as_str()) else {
                 continue;
             };
+            // Alt gambar dibatasi jauh lebih pendek dari
+            // blok teks; penandanya yang tampil, bukan
+            // gambarnya.
+            let max_chars = if kind == "img" {
+                READER_MAX_TITLE_CHARS
+            } else {
+                READER_MAX_BLOCK_CHARS
+            };
             let (text, cut) =
-                sanitize_reader_text(text_raw, READER_MAX_BLOCK_CHARS, kind == "pre");
-            if text.is_empty() {
+                sanitize_reader_text(text_raw, max_chars, kind == "pre");
+            if text.is_empty() && kind != "img" {
                 continue;
             }
-            if doc.blocks.last().map(|b| b.text.as_str()) == Some(text.as_str()) {
+            // Judul dari h1 pertama (atau judul dokumen yang
+            // sama persis) tidak ditampilkan dobel sebagai
+            // blok, di posisi mana pun ia muncul pertama.
+            if kind == "h1" && !title_deduped && text == doc.title {
+                title_deduped = true;
+                continue;
+            }
+            if kind != "img"
+                && doc.blocks.last().map(|b| b.text.as_str()) == Some(text.as_str())
+            {
                 continue;
             }
             if doc.blocks.len() >= READER_MAX_BLOCKS {
@@ -4981,20 +5053,113 @@ pub fn parse_reader_payload(body: &str) -> Option<(u64, u64, ReaderDoc)> {
     Some((id, token, doc))
 }
 
-/// Artikel layak ditampilkan di mode baca menurut ambang
-/// Athena: minimal READER_MIN_PARAGRAPH_BLOCKS blok
-/// paragraf (p/li/blockquote) dan total blok minimal
-/// READER_MIN_TOTAL_CHARS huruf. Judul dan heading tidak
-/// menghitung, jadi halaman menu/daftar tautan pendek
-/// jujur tidak tersedia.
+/// Artikel layak ditampilkan di mode baca menurut ambang:
+/// minimal READER_MIN_PARAGRAPH_BLOCKS blok paragraf
+/// (p/li/blockquote) dan total blok minimal
+/// READER_MIN_TOTAL_CHARS huruf. Alt penanda gambar tidak
+/// menghitung, jadi halaman galeri/menu pendek jujur
+/// tidak tersedia.
 pub fn reader_available(doc: &ReaderDoc) -> bool {
     let paragraphs = doc
         .blocks
         .iter()
         .filter(|b| matches!(b.kind.as_str(), "p" | "li" | "blockquote"))
         .count();
-    let total: usize = doc.blocks.iter().map(|b| b.text.chars().count()).sum();
+    let total: usize = doc
+        .blocks
+        .iter()
+        .filter(|b| b.kind != "img")
+        .map(|b| b.text.chars().count())
+        .sum();
     paragraphs >= READER_MIN_PARAGRAPH_BLOCKS && total >= READER_MIN_TOTAL_CHARS
+}
+
+/// Keadaan menu mode baca buat tab aktif: "ok" hanya
+/// halaman http/https/file yang webview-nya hidup (tab
+/// privat/sekali pakai termasuk, memori saja). Beranda
+/// native "home" tidak pernah membuat WebView2, tab tanpa
+/// webview "sleeping" tidak dibangunkan diam-diam, skema
+/// lain "invalid". Selain ok item menu nonaktif berlabel
+/// alasannya.
+pub fn reader_menu_state(url: &str, has_view: bool) -> &'static str {
+    if url == HOME_URL {
+        return "home";
+    }
+    if !has_view {
+        return "sleeping";
+    }
+    let scheme = url.split(':').next().unwrap_or("");
+    if matches!(scheme, "http" | "https" | "file") {
+        "ok"
+    } else {
+        "invalid"
+    }
+}
+
+/// Label jujur panel mode baca saat isi tidak layak tampil,
+/// per alasan ekstraksi. Dua bahasa ikut pola label lain.
+pub fn reader_unavailable_label(reason: ReaderUnavailable, en: bool) -> &'static str {
+    match (reason, en) {
+        (ReaderUnavailable::Login, true) => {
+            "Reader mode is not available for sign-in pages."
+        }
+        (ReaderUnavailable::Login, false) => {
+            "Mode baca tidak tersedia untuk halaman masuk."
+        }
+        (ReaderUnavailable::Iframe, true) => {
+            "Reader mode is not available on this page."
+        }
+        (ReaderUnavailable::Iframe, false) => {
+            "Mode baca tidak tersedia untuk halaman ini."
+        }
+        (ReaderUnavailable::NoArticle, true) => {
+            "The main content was not found on this page."
+        }
+        (ReaderUnavailable::NoArticle, false) => {
+            "Isi utama tidak ditemukan di halaman ini."
+        }
+    }
+}
+
+/// Penanda isi terpotong batas mode baca.
+pub fn reader_truncated_label(en: bool) -> &'static str {
+    if en {
+        "Content was cut off because it is too long."
+    } else {
+        "Isi dipotong karena terlalu panjang."
+    }
+}
+
+/// Catatan potret sesaat: mode baca hanya menampilkan teks
+/// yang sudah terbuka di tab ini, tidak mengambil isi di
+/// balik paywall/login/iframe dan tidak mengikuti perubahan
+/// halaman sesudahnya.
+pub fn reader_snapshot_label(en: bool) -> &'static str {
+    if en {
+        "Reader mode only shows text already open on this page."
+    } else {
+        "Mode baca hanya menampilkan teks yang sudah terbuka di halaman ini."
+    }
+}
+
+/// Catatan media halaman yang masih jalan di bawah panel.
+pub fn reader_media_label(en: bool) -> &'static str {
+    if en {
+        "Audio or video on this page is still playing."
+    } else {
+        "Audio atau video halaman ini masih berjalan."
+    }
+}
+
+/// Penanda gambar yang dihilangkan, dengan alt tersanitasi
+/// bila ada. Gambarnya tidak pernah dimuat.
+pub fn reader_image_label(alt: &str, en: bool) -> String {
+    match (alt.is_empty(), en) {
+        (true, true) => "[image omitted]".into(),
+        (true, false) => "[gambar dihilangkan]".into(),
+        (false, true) => format!("[image omitted: {alt}]"),
+        (false, false) => format!("[gambar dihilangkan: {alt}]"),
+    }
 }
 
 /// Hasil ekstraksi hanya diterima kalau token, id tab, dan
@@ -5022,39 +5187,101 @@ pub fn reader_result_current(
 
 /// Script ekstraksi mode baca, di-evaluate ke tab aktif
 /// hanya saat menu diklik. Membaca DOM yang sudah termuat
-/// saja: kandidat article/main/[role=main] dengan teks
-/// terpanjang, fallback body; blok allowlist h1-h3, p, li,
-/// blockquote, pre; nav/header/footer/aside/form/script/
-/// style/iframe dan elemen tersembunyi dilewati sebisa
-/// wajar; blok bersarang di li/blockquote/pre tidak dobel;
-/// gambar tidak ikut. Halaman tidak diubah sama sekali dan
-/// tidak ada unduhan/fetch apa pun; hasil teks polos
-/// dikirim balik lewat window.ipc.postMessage dengan id
-/// tab + token permintaan. Batas di script hanya penghemat
-/// payload, host tetap memvalidasi semuanya.
+/// saja, tanpa mengubah/meminjam node halaman: kandidat
+/// article/main/[role=main] dan section/div dinilai dari
+/// teks paragraf + heading dengan penalti kepadatan
+/// tautan, elemen semantik menang bila skornya minimal
+/// 70% kandidat generik terbaik; blok allowlist h1-h6, p,
+/// li (kedalaman daftar maks 6), blockquote, pre, dan
+/// penanda img (alt saja, gambar tidak dimuat);
+/// nav/header/footer/aside/form/dialog/iframe, elemen
+/// tersembunyi, dan blok iklan/berbagi/rekomendasi menurut
+/// class/id dilewati; blok yang mayoritas tautan dibuang;
+/// blok bersarang di li/blockquote/pre tidak dobel.
+/// Pindai maks 25.000 node, hasil maks 1.500 blok/
+/// 200.000 huruf/20.000 per blok dengan penanda terpotong.
+/// Halaman masuk dan isi iframe dilaporkan sebagai alasan
+/// enum pendek, media yang masih jalan sebagai boolean;
+/// nilai formulir tidak pernah dibaca. Tidak ada unduhan
+/// apa pun; hasil teks polos dikirim balik lewat
+/// window.ipc.postMessage dengan id tab + token. Batas di
+/// script hanya penghemat payload, host tetap memvalidasi.
 pub fn reader_extract_script(id: u64, token: u64) -> String {
     const TEMPLATE: &str = r#"(function(){var ID=__ID__,TOKEN=__TOKEN__;
-function send(title,blocks){try{window.ipc.postMessage(JSON.stringify({src:'tab',id:ID,cmd:'reader',token:TOKEN,title:title,blocks:blocks}));}catch(e){}}
+function send(title,blocks,reason,media,trunc){try{window.ipc.postMessage(JSON.stringify({src:'tab',id:ID,cmd:'reader',token:TOKEN,title:title,blocks:blocks,reason:reason,media:!!media,trunc:!!trunc}));}catch(e){}}
 try{
-var skip='nav,header,footer,aside,form,script,style,iframe,noscript,svg,button,select,textarea,input';
+var scanned=0;
+var skip='nav,header,footer,aside,form,dialog,script,style,iframe,noscript,svg,button,select,textarea,input,[role="navigation"],[role="banner"],[role="contentinfo"],[role="complementary"],[role="dialog"]';
+var junk=/(^|[-_\s])(ad|ads|advert\w*|promo\w*|share|sharing|social|related|recommend\w*|newsletter|cookie|popup|modal|sidebar|comments?|paywall|subscribe|signup|breadcrumb|pagination|toolbar)([-_\s]|$)/i;
 function textOf(el,keepLines){var t='';if(keepLines){t=el.textContent||'';}else{try{t=el.innerText||'';}catch(e){}if(!t)t=el.textContent||'';t=t.replace(/\s+/g,' ');}return t.trim();}
-function visible(el){try{var cs=window.getComputedStyle(el);if(cs.display==='none'||cs.visibility==='hidden')return false;if(el.offsetParent===null&&cs.position!=='fixed')return false;}catch(e){}return true;}
-var roots=document.querySelectorAll('article,main,[role="main"]');var root=document.body;var best=-1;
-for(var i=0;i<roots.length;i++){if(roots[i].closest(skip))continue;var len=textOf(roots[i],false).length;if(len>best){best=len;root=roots[i];}}
-if(!root){send(document.title||'',[]);return;}
-var els=root.querySelectorAll('h1,h2,h3,p,li,blockquote,pre');var blocks=[];var total=0;var prev='';
-for(var j=0;j<els.length&&blocks.length<300;j++){var el=els[j];var tag=el.tagName.toLowerCase();
-if(el.closest(skip))continue;
-var anc=el.parentElement;var nested=false;
-while(anc&&anc!==root){var tn=anc.tagName.toLowerCase();if(tn==='li'||tn==='blockquote'||tn==='pre'){nested=true;break;}anc=anc.parentElement;}
-if(nested)continue;
+function visible(el){var n=el;while(n&&n!==document.body){if(n.hidden||n.getAttribute&&n.getAttribute('aria-hidden')==='true')return false;n=n.parentElement;}
+try{var cs=window.getComputedStyle(el);if(cs.display==='none'||cs.visibility==='hidden')return false;if(el.offsetParent===null&&cs.position!=='fixed')return false;}catch(e){}return true;}
+function inJunk(el,root){var n=el;while(n&&n!==root){var c='';try{c=(n.className&&n.className.baseVal!==undefined?n.className.baseVal:n.className||'')+' '+(n.id||'');}catch(e){}
+if(junk.test(c))return true;n=n.parentElement;}return false;}
+function score(el){var s=0;var ps=el.querySelectorAll('p,li,blockquote');
+for(var i=0;i<ps.length;i++){if(++scanned>25000)break;var len=textOf(ps[i],false).length;if(len>=40)s+=Math.min(len,2000);}
+var hs=el.querySelectorAll('h1,h2,h3');s+=hs.length*100;
+var links=el.querySelectorAll('a');var linkText=0;
+for(var j=0;j<links.length;j++){if(++scanned>25000)break;linkText+=textOf(links[j],false).length;}
+if(linkText>s*0.5)s-=linkText;return s;}
+var sem=document.querySelectorAll('article,main,[role="main"]');
+var bestSem=null,bestSemScore=0;
+for(var i=0;i<sem.length;i++){if(++scanned>25000)break;var c=sem[i];
+if(c.closest(skip)||inJunk(c,document.body)||!visible(c))continue;
+var sc=score(c);if(sc>bestSemScore){bestSemScore=sc;bestSem=c;}}
+var bestGen=null,bestGenScore=0;
+var gens=document.querySelectorAll('section,div');
+for(var g=0;g<gens.length&&g<600;g++){if(++scanned>25000)break;var d=gens[g];
+if(d.closest(skip)||inJunk(d,document.body))continue;
+if(d.querySelectorAll('p').length<2)continue;
+var gs=score(d);if(gs>bestGenScore){bestGenScore=gs;bestGen=d;}}
+var root=document.body;
+if(bestSem&&bestSemScore>=bestGenScore*0.7)root=bestSem;
+else if(bestGen)root=bestGen;
+else if(bestSem)root=bestSem;
+if(!root){send(document.title||'',[],'none',false,false);return;}
+var media=false;var medias=document.querySelectorAll('video,audio');
+for(var m=0;m<medias.length;m++){if(!medias[m].paused&&!medias[m].ended){media=true;break;}}
+var els=root.querySelectorAll('h1,h2,h3,h4,h5,h6,p,li,blockquote,pre,img');
+var blocks=[];var total=0;var paras=0;var prev='';var trunc=false;var title='';
+for(var j2=0;j2<els.length;j2++){if(++scanned>25000){trunc=true;break;}
+if(blocks.length>=1500){trunc=true;break;}
+var el=els[j2];var tag=el.tagName.toLowerCase();
+if(el.closest(skip)||inJunk(el,root))continue;
+var anc=el.parentElement;var nested=false;var depth=0;
+while(anc&&anc!==root){var tn=anc.tagName.toLowerCase();
+if(tn==='li'||tn==='blockquote'||tn==='pre')nested=true;
+if(tn==='ul'||tn==='ol')depth++;anc=anc.parentElement;}
+if(nested&&tag!=='img')continue;
+if(tag==='li'&&depth>6)continue;
 if(!visible(el))continue;
+if(tag==='img'){var r=el.getBoundingClientRect();
+if(r.width<8&&r.height<8)continue;
+if(el.getAttribute('role')==='presentation')continue;
+blocks.push({k:'img',t:(el.getAttribute('alt')||'').slice(0,300)});continue;}
 var t=textOf(el,tag==='pre');if(!t||t===prev)continue;
-if(t.length>5000)t=t.slice(0,5000);
-if(total+t.length>100000){t=t.slice(0,100000-total);if(t)blocks.push({k:tag,t:t});break;}
-blocks.push({k:tag,t:t});total+=t.length;prev=t;}
-send((document.title||'').slice(0,300),blocks);
-}catch(e){send('',[]);}
+if(tag==='p'||tag==='li'){var la=el.querySelectorAll('a');var lt=0;
+for(var a=0;a<la.length;a++)lt+=textOf(la[a],false).length;
+if(lt>t.length*0.6)continue;}
+if(tag==='h1'&&!title)title=t.slice(0,300);
+if(t.length>20000){t=t.slice(0,20000);trunc=true;}
+if(total+t.length>200000){t=t.slice(0,200000-total);trunc=true;
+if(t){blocks.push({k:tag,t:t});}break;}
+blocks.push({k:tag,t:t});total+=t.length;prev=t;
+if(tag==='p'||tag==='li'||tag==='blockquote')paras++;}
+if(!title)title=(document.title||'').slice(0,300);
+var reason='none';
+if(total<280||paras<2){
+var pw=document.querySelectorAll('input[type="password"]');var hasPw=false;
+for(var p=0;p<pw.length;p++){if(visible(pw[p])){hasPw=true;break;}}
+if(hasPw)reason='login';
+else{var fr=document.querySelectorAll('iframe');var area=0;
+for(var f=0;f<fr.length;f++){var fr2=fr[f].getBoundingClientRect();
+area+=Math.max(0,fr2.width)*Math.max(0,fr2.height);}
+var view=Math.max(1,window.innerWidth*window.innerHeight);
+if(fr.length&&(area>view*0.4||total<280))reason='iframe';}}
+send(title,blocks,reason,media,trunc);
+}catch(e){send('',[],'none',false,false);}
 })();"#;
     TEMPLATE
         .replace("__ID__", &id.to_string())
@@ -9589,7 +9816,9 @@ mod tests {
     #[test]
     fn mode_baca_parse_allowlist_dedupe_dan_batas() {
         let body = reader_payload(&[
-            ("h1", "Judul artikel"),
+            ("img", "Foto pembuka"),
+            ("h1", "Judul"),
+            ("h4", "Subjudul kecil"),
             ("div", "bukan allowlist"),
             ("p", "Paragraf satu."),
             ("p", "Paragraf satu."),
@@ -9601,8 +9830,11 @@ mod tests {
         let (id, token, doc) = parse_reader_payload(&body).unwrap();
         assert_eq!((id, token), (7, 42));
         let kinds: Vec<&str> = doc.blocks.iter().map(|b| b.kind.as_str()).collect();
-        assert_eq!(kinds, ["h1", "p", "li", "pre"]);
-        assert_eq!(doc.blocks[3].text, "kode\nbaris");
+        // h1 yang sama dengan judul tidak dobel walau
+        // bukan blok pertama; img jadi penanda alt saja
+        assert_eq!(kinds, ["img", "h4", "p", "li", "pre"]);
+        assert_eq!(doc.blocks[0].text, "Foto pembuka");
+        assert_eq!(doc.blocks[4].text, "kode\nbaris");
         assert!(!doc.truncated);
         // cmd/token/id rusak ditolak
         assert!(parse_reader_payload("{\"cmd\":\"state\",\"id\":7,\"token\":42}").is_none());
@@ -9611,22 +9843,22 @@ mod tests {
         )
         .is_none());
         assert!(parse_reader_payload("bukan json").is_none());
-        // payload di atas 512KB ditolak sebelum parse
+        // payload di atas batas ditolak sebelum parse
         let raksasa = reader_payload(&[("p", &"a".repeat(READER_MAX_PAYLOAD_BYTES))]);
         assert!(raksasa.len() > READER_MAX_PAYLOAD_BYTES);
         assert!(parse_reader_payload(&raksasa).is_none());
-        // judul dipotong 300, blok dipotong 5000, penanda nyala
+        // judul dipotong 300, blok dipotong 20.000, penanda nyala
         let panjang = format!(
             "{{\"cmd\":\"reader\",\"id\":1,\"token\":2,\"title\":{},\"blocks\":[{{\"k\":\"p\",\"t\":{}}}]}}",
             serde_json::to_string(&"j".repeat(400)).unwrap(),
-            serde_json::to_string(&"x".repeat(6000)).unwrap()
+            serde_json::to_string(&"x".repeat(21000)).unwrap()
         );
         let (_, _, doc) = parse_reader_payload(&panjang).unwrap();
         assert_eq!(doc.title.chars().count(), READER_MAX_TITLE_CHARS);
         assert_eq!(doc.blocks[0].text.chars().count(), READER_MAX_BLOCK_CHARS);
         assert!(doc.truncated);
-        // jumlah blok maks 300
-        let banyak: Vec<(String, String)> = (0..350)
+        // jumlah blok maks 1.500
+        let banyak: Vec<(String, String)> = (0..1600)
             .map(|i| ("p".to_string(), format!("blok {i}")))
             .collect();
         let refs: Vec<(&str, &str)> =
@@ -9634,10 +9866,10 @@ mod tests {
         let (_, _, doc) = parse_reader_payload(&reader_payload(&refs)).unwrap();
         assert_eq!(doc.blocks.len(), READER_MAX_BLOCKS);
         assert!(doc.truncated);
-        // total maks 100.000 huruf: 21 blok 5.000 = blok
+        // total maks 200.000 huruf: 11 blok 20.000 = blok
         // terakhir terpotong pas di batas total
-        let total_banyak: Vec<(String, String)> = (0..21)
-            .map(|i| ("p".to_string(), format!("{i:02}") + &"y".repeat(4998)))
+        let total_banyak: Vec<(String, String)> = (0..11)
+            .map(|i| ("p".to_string(), format!("{i:02}") + &"y".repeat(19998)))
             .collect();
         let refs: Vec<(&str, &str)> =
             total_banyak.iter().map(|(k, t)| (k.as_str(), t.as_str())).collect();
@@ -9659,25 +9891,25 @@ mod tests {
                     text: format!("{i}") + &"a".repeat(n.saturating_sub(1)),
                 })
                 .collect(),
-            truncated: false,
+            ..ReaderDoc::default()
         };
-        // pas ambang: 3 paragraf, total tepat 600
-        assert!(reader_available(&doc(vec![("p", 200), ("p", 200), ("p", 200)])));
-        // total 599 kurang
-        assert!(!reader_available(&doc(vec![("p", 200), ("p", 200), ("p", 199)])));
-        // dua paragraf panjang tetap kurang blok paragraf
-        assert!(!reader_available(&doc(vec![("p", 500), ("p", 500)])));
-        // heading/pre tidak menghitung blok paragraf
+        // pas ambang: 2 paragraf, total tepat 280
+        assert!(reader_available(&doc(vec![("p", 140), ("p", 140)])));
+        // total 279 kurang
+        assert!(!reader_available(&doc(vec![("p", 140), ("p", 139)])));
+        // satu paragraf panjang tetap kurang blok paragraf
+        assert!(!reader_available(&doc(vec![("p", 500)])));
+        // heading/pre/alt gambar tidak menghitung
         assert!(!reader_available(&doc(vec![
             ("h1", 300),
             ("pre", 300),
+            ("img", 300),
             ("p", 300)
         ])));
         // li dan blockquote menghitung
         assert!(reader_available(&doc(vec![
-            ("li", 200),
-            ("blockquote", 200),
-            ("p", 200)
+            ("li", 140),
+            ("blockquote", 140)
         ])));
         assert!(!reader_available(&ReaderDoc::default()));
     }
@@ -9730,7 +9962,11 @@ mod tests {
         assert!(script.contains("var ID=7,TOKEN=42"));
         assert!(script.contains("window.ipc.postMessage"));
         assert!(script.contains("article,main,[role=\"main\"]"));
-        assert!(script.contains("h1,h2,h3,p,li,blockquote,pre"));
+        assert!(script.contains("h1,h2,h3,h4,h5,h6,p,li,blockquote,pre,img"));
+        // batas pindai/hasil dan penalti tautan ada di script
+        for wajib in ["25000", "1500", "200000", "20000", "0.7", "depth>6"] {
+            assert!(script.contains(wajib), "{wajib}");
+        }
         // tidak mengunduh dan tidak menyuntik/mengubah halaman
         for terlarang in [
             "fetch",
@@ -9745,6 +9981,48 @@ mod tests {
         ] {
             assert!(!script.contains(terlarang), "{terlarang}");
         }
+    }
+
+    #[test]
+    fn mode_baca_menu_label_dan_alasan() {
+        assert_eq!(reader_menu_state("https://contoh.id/a", true), "ok");
+        assert_eq!(reader_menu_state("file:///C:/a.html", true), "ok");
+        assert_eq!(reader_menu_state(HOME_URL, false), "home");
+        assert_eq!(reader_menu_state(HOME_URL, true), "home");
+        assert_eq!(reader_menu_state("https://contoh.id/a", false), "sleeping");
+        assert_eq!(reader_menu_state("about:blank", true), "invalid");
+        assert_eq!(reader_menu_state("data:text/html,halo", true), "invalid");
+        // label jujur per alasan, dua bahasa
+        assert_eq!(
+            reader_unavailable_label(ReaderUnavailable::NoArticle, false),
+            "Isi utama tidak ditemukan di halaman ini."
+        );
+        assert_eq!(
+            reader_unavailable_label(ReaderUnavailable::Login, false),
+            "Mode baca tidak tersedia untuk halaman masuk."
+        );
+        assert_eq!(
+            reader_unavailable_label(ReaderUnavailable::Iframe, false),
+            "Mode baca tidak tersedia untuk halaman ini."
+        );
+        assert_eq!(
+            reader_truncated_label(false),
+            "Isi dipotong karena terlalu panjang."
+        );
+        assert_eq!(reader_image_label("", false), "[gambar dihilangkan]");
+        assert_eq!(
+            reader_image_label("Foto kucing", false),
+            "[gambar dihilangkan: Foto kucing]"
+        );
+        // alasan/media dari payload allowlist; teks bebas
+        // halaman tidak bisa jadi alasan karangan
+        let body = "{\"cmd\":\"reader\",\"id\":7,\"token\":42,\"title\":\"T\",\"reason\":\"login\",\"media\":true,\"trunc\":true,\"blocks\":[]}";
+        let (_, _, doc) = parse_reader_payload(body).unwrap();
+        assert_eq!(doc.unavailable, ReaderUnavailable::Login);
+        assert!(doc.media_active && doc.truncated);
+        let body = body.replace("login", "karangan");
+        let (_, _, doc) = parse_reader_payload(&body).unwrap();
+        assert_eq!(doc.unavailable, ReaderUnavailable::NoArticle);
     }
 
     #[test]

@@ -225,6 +225,12 @@ pub struct Snap {
     /// menu nonaktif berlabel alasannya; tab tidur dan
     /// tab privat/sekali pakai yang alamatnya sah tetap ok.
     pub copy_title_address: String,
+    /// Keadaan menu mode baca tab aktif: "ok", "home",
+    /// "sleeping", atau "invalid"
+    /// (logic::reader_menu_state). Selain ok item menu
+    /// nonaktif berlabel alasannya; beranda tidak membuat
+    /// WebView2 dan tab tidur tidak dibangunkan.
+    pub reader_menu: String,
 }
 
 impl Default for Snap {
@@ -253,6 +259,7 @@ impl Default for Snap {
             open_private: "invalid".to_string(),
             closed_group: String::new(),
             copy_title_address: "invalid".to_string(),
+            reader_menu: "invalid".to_string(),
         }
     }
 }
@@ -284,6 +291,10 @@ struct Shared {
     suppress_edit_change: bool,
     font: HFONT,
     font_big: HFONT,
+    /// Huruf isi mode baca 18px dan judulnya 30px, dibuat
+    /// sekali di install; panel lain tetap font biasa.
+    font_reader: HFONT,
+    font_reader_title: HFONT,
     brush_field: HBRUSH,
     find_mode: bool,
     /// Gulir maksimum panel mode baca hasil ukur lukisan
@@ -866,11 +877,14 @@ unsafe fn wrapped_text_height(hdc: HDC, width: i32, txt: &str) -> i32 {
     (r.bottom - r.top).max(1)
 }
 
-/// Lukisan mode baca: kolom tengah maks 760, judul besar,
-/// blok teks membungkus utuh (tidak dipotong satu baris
-/// seperti panel daftar). Baris panel = (teks, jenis):
-/// title/h1 font besar, h2/h3 aksen, li berpenanda titik,
-/// blockquote garis kiri + redup, pre redup, note redup.
+/// Lukisan mode baca: kolom tengah maks 680px (di bawah
+/// batas 720px dan kira-kira 68 karakter huruf isi 18px),
+/// padding samping minimal 24px, judul 30px, subjudul
+/// aksen, isi 18px rata kiri satu kolom. Baris panel =
+/// (teks, jenis): title/h1 font judul, h2-h6 aksen, li
+/// berpenanda titik, blockquote garis kiri + redup, pre
+/// dan note redup. Tombol Tutup berlabel jelas, area klik
+/// 88x44, tetap di kanan atas tidak ikut gulir.
 /// Semua teks polos dari host yang sudah disanitasi; tidak
 /// ada HTML yang digambar. Gulir maksimum hasil ukur
 /// disimpan buat roda mouse/tombol gulir.
@@ -879,21 +893,21 @@ unsafe fn paint_reader(hdc: HDC, w: i32, h: i32, sh: &Shared, p: &Palette) {
     let scale = snap.scale;
     let area = RECT { left: 0, top: CHROME_H, right: w, bottom: h };
     fill(hdc, &area, p.bg2);
-    let title_r = RECT { left: s(scale, 24), top: CHROME_H + s(scale, 12), right: w - s(scale, 80), bottom: CHROME_H + s(scale, 48) };
+    let title_r = RECT { left: s(scale, 24), top: CHROME_H + s(scale, 12), right: w - s(scale, 128), bottom: CHROME_H + s(scale, 48) };
     text(hdc, &title_r, &snap.panel_title, p.fg, DT_SINGLELINE | DT_VCENTER);
-    let close_r = RECT { left: w - s(scale, 64), top: CHROME_H + s(scale, 12), right: w - s(scale, 24), bottom: CHROME_H + s(scale, 48) };
-    text(hdc, &close_r, "×", p.muted, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
+    let close_r = RECT { left: w - s(scale, 112), top: CHROME_H + s(scale, 8), right: w - s(scale, 24), bottom: CHROME_H + s(scale, 52) };
+    text(hdc, &close_r, if snap.lang_en { "Close" } else { "Tutup" }, p.muted, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
 
-    let col_w = s(scale, 760).min(w - s(scale, 48)).max(s(scale, 120));
+    let col_w = s(scale, 680).min(w - s(scale, 48)).max(s(scale, 120));
     let x0 = (w - col_w) / 2;
     let top = CHROME_H + s(scale, 64);
-    let gap = s(scale, 14);
+    let gap = s(scale, 18);
     // Ukur dulu semua blok buat gulir maksimum yang jujur,
     // baru gambar yang masuk layar.
     let mut heights: Vec<i32> = Vec::with_capacity(snap.panel_rows.len());
     for (main, kind) in &snap.panel_rows {
         let big = matches!(kind.as_str(), "title" | "h1");
-        SelectObject(hdc, if big { sh.font_big } else { sh.font } as _);
+        SelectObject(hdc, if big { sh.font_reader_title } else { sh.font_reader } as _);
         let indent = if kind == "li" || kind == "blockquote" { s(scale, 18) } else { 0 };
         heights.push(wrapped_text_height(hdc, col_w - indent, main));
     }
@@ -909,7 +923,7 @@ unsafe fn paint_reader(hdc: HDC, w: i32, h: i32, sh: &Shared, p: &Palette) {
         let bottom = y + height;
         if bottom >= top && y < h {
             let big = matches!(kind.as_str(), "title" | "h1");
-            SelectObject(hdc, if big { sh.font_big } else { sh.font } as _);
+            SelectObject(hdc, if big { sh.font_reader_title } else { sh.font_reader } as _);
             let indent = if kind == "li" || kind == "blockquote" { s(scale, 18) } else { 0 };
             if kind == "li" {
                 let dot = RECT { left: x0, top: y, right: x0 + indent, bottom };
@@ -920,7 +934,7 @@ unsafe fn paint_reader(hdc: HDC, w: i32, h: i32, sh: &Shared, p: &Palette) {
                 fill(hdc, &bar, p.accent);
             }
             let color = match kind.as_str() {
-                "h2" | "h3" => p.accent,
+                "h2" | "h3" | "h4" | "h5" | "h6" => p.accent,
                 "blockquote" | "pre" | "note" => p.muted,
                 _ => p.fg,
             };
@@ -1344,7 +1358,28 @@ fn copy_title_address_label(lang_en: bool, state: &str) -> String {
     }
 }
 
-unsafe fn show_menu(hwnd: HWND, x: i32, y: i32, lang_en: bool, close_others: usize, close_right: usize, group_items: Vec<(String, String)>, reading_add: &str, pdf_save: &str, screenshot_save: &str, open_private: &str, closed_group: &str, copy_title_address: &str) {
+/// Label menu mode baca: polos bila tab aktif boleh,
+/// beralasan jujur (dan nonaktif) di beranda native, tab
+/// tidur, atau halaman yang tidak bisa dibaca. Tanpa
+/// shortcut keyboard, menu tiga titik saja.
+fn reader_label(lang_en: bool, state: &str) -> String {
+    match (lang_en, state) {
+        (true, "home") => "Reader mode (not available on the home page)".into(),
+        (false, "home") => "Mode baca (tidak tersedia di beranda)".into(),
+        (true, "sleeping") => {
+            "Reader mode (sleeping tab \u{2014} open the tab first)".into()
+        }
+        (false, "sleeping") => {
+            "Mode baca (tab tidur \u{2014} aktifkan tab dulu untuk mode baca)".into()
+        }
+        (true, "ok") => "Reader mode".into(),
+        (false, "ok") => "Mode baca".into(),
+        (true, _) => "Reader mode (not available on this page)".into(),
+        (false, _) => "Mode baca (tidak tersedia di halaman ini)".into(),
+    }
+}
+
+unsafe fn show_menu(hwnd: HWND, x: i32, y: i32, lang_en: bool, close_others: usize, close_right: usize, group_items: Vec<(String, String)>, reading_add: &str, pdf_save: &str, screenshot_save: &str, open_private: &str, closed_group: &str, copy_title_address: &str, reader_menu: &str) {
     let menu = CreatePopupMenu();
     // Label tutup massal menyebut jumlah persis yang akan
     // tertutup (Baldur); nol target itemnya tidak ditampilkan.
@@ -1380,7 +1415,7 @@ unsafe fn show_menu(hwnd: HWND, x: i32, y: i32, lang_en: bool, close_others: usi
             ("History\tCtrl+H".into(), "history".into(), 4, true),
             ("Downloads\tCtrl+J".into(), "downloads".into(), 5, true),
             ("Search open tabs".into(), "tabSearch".into(), 30, true),
-            ("Reader mode".into(), "reader".into(), 200, true),
+            (reader_label(lang_en, reader_menu), "reader".into(), 200, reader_menu == "ok"),
             ("Picture-in-picture video".into(), "pip".into(), 201, true),
             ("Site security info".into(), "siteInfo".into(), 202, true),
             ("Site permissions".into(), "sitePermissions".into(), 203, true),
@@ -1422,7 +1457,7 @@ unsafe fn show_menu(hwnd: HWND, x: i32, y: i32, lang_en: bool, close_others: usi
             ("Riwayat\tCtrl+H".into(), "history".into(), 4, true),
             ("Unduhan\tCtrl+J".into(), "downloads".into(), 5, true),
             ("Cari tab terbuka".into(), "tabSearch".into(), 30, true),
-            ("Mode baca".into(), "reader".into(), 200, true),
+            (reader_label(lang_en, reader_menu), "reader".into(), 200, reader_menu == "ok"),
             ("Picture-in-picture video".into(), "pip".into(), 201, true),
             ("Info keamanan situs".into(), "siteInfo".into(), 202, true),
             ("Izin situs".into(), "sitePermissions".into(), 203, true),
@@ -1638,7 +1673,7 @@ unsafe fn on_click(hwnd: HWND, x: i32, y: i32) {
                                     ));
                                 }
                             }
-                            show_menu(hwnd, r.left, r.bottom, snap.lang_en, count(false), count(true), group_items, &snap.reading_add, &snap.pdf_save, &snap.screenshot_save, &snap.open_private, &snap.closed_group, &snap.copy_title_address)
+                            show_menu(hwnd, r.left, r.bottom, snap.lang_en, count(false), count(true), group_items, &snap.reading_add, &snap.pdf_save, &snap.screenshot_save, &snap.open_private, &snap.closed_group, &snap.copy_title_address, &snap.reader_menu)
                         }
                     }
                     _ => {}
@@ -1649,7 +1684,13 @@ unsafe fn on_click(hwnd: HWND, x: i32, y: i32) {
         return;
     }
     if snap.panel != Panel::None {
-        let close_r = RECT { left: w - s(scale, 64), top: CHROME_H + s(scale, 12), right: w - s(scale, 24), bottom: CHROME_H + s(scale, 48) };
+        // Tombol Tutup mode baca area kliknya 88x44 sesuai
+        // lukisannya; panel lain tetap tombol × lama.
+        let close_r = if snap.panel == Panel::Reader {
+            RECT { left: w - s(scale, 112), top: CHROME_H + s(scale, 8), right: w - s(scale, 24), bottom: CHROME_H + s(scale, 52) }
+        } else {
+            RECT { left: w - s(scale, 64), top: CHROME_H + s(scale, 12), right: w - s(scale, 24), bottom: CHROME_H + s(scale, 48) }
+        };
         if in_rect(&close_r, x, y) {
             push_action(Action::PanelClose);
             return;
@@ -2463,6 +2504,14 @@ pub fn install(hwnd_isize: isize, scale: f64, wake: Box<dyn Fn()>) {
             -s(scale, 26), 0, 0, 0, 600, 0, 0, 0, 0, 0, 0, 5, 0,
             wide("Segoe UI").as_ptr(),
         );
+        let font_reader = CreateFontW(
+            -s(scale, 18), 0, 0, 0, 400, 0, 0, 0, 0, 0, 0, 5, 0,
+            wide("Segoe UI").as_ptr(),
+        );
+        let font_reader_title = CreateFontW(
+            -s(scale, 30), 0, 0, 0, 600, 0, 0, 0, 0, 0, 0, 5, 0,
+            wide("Segoe UI").as_ptr(),
+        );
         let mut client: RECT = std::mem::zeroed();
         GetClientRect(hwnd, &mut client);
         let r = edit_rect(client.right, scale);
@@ -2521,6 +2570,8 @@ pub fn install(hwnd_isize: isize, scale: f64, wake: Box<dyn Fn()>) {
                 suppress_edit_change: false,
                 font,
                 font_big,
+                font_reader,
+                font_reader_title,
                 brush_field: CreateSolidBrush(palette(true).field),
                 find_mode: false,
                 reader_scroll_max: std::cell::Cell::new(0),
