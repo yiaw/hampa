@@ -1,6 +1,7 @@
 //! Penyimpanan JSON lokal: settings, bookmark, riwayat, sesi.
 use crate::logic::{
-    bookmark_dedupe_key, clean_untrusted_text, export_bookmarks_html, host_of,
+    bookmark_dedupe_key, clean_untrusted_text, export_bookmarks_html, export_history_html,
+    host_of,
     parse_bookmark_import, parse_settings, reading_list_url_ok, resolve_bookmark_index,
     resolve_history_index, validate_bookmark_edit,
     BookmarkEditError, Settings, MAX_READING_ENTRIES, MAX_READING_TITLE_CHARS,
@@ -247,6 +248,37 @@ fn write_text_atomic(path: &Path, text: &str) -> bool {
         path.file_name().unwrap_or_default().to_string_lossy()
     ));
     std::fs::write(&tmp, text).is_ok() && std::fs::rename(&tmp, path).is_ok()
+}
+
+/// Tulis berkas ekspor pilihan pengguna (masukan Maat):
+/// isi ditulis utuh ke berkas sementara di folder yang
+/// sama lalu rename menimpa tujuan, jadi gagal di
+/// tengah tidak pernah meninggalkan berkas tujuan
+/// setengah jadi dan berkas lama yang mau ditimpa
+/// tetap utuh. Folder tujuan tidak dibuat diam-diam:
+/// path dari dialog simpan memang sudah ada, folder
+/// yang hilang berarti gagal jujur. Berkas sementara
+/// dibersihkan pada jalur gagal; true hanya sesudah
+/// rename berhasil, pemanggil tidak mengklaim beres
+/// sebelum itu.
+pub fn write_export_file(path: &Path, text: &str) -> bool {
+    let Some(file_name) = path.file_name() else {
+        return false;
+    };
+    let tmp = path.with_file_name(format!(
+        "{}.hampa-tmp-{}",
+        file_name.to_string_lossy(),
+        std::process::id()
+    ));
+    if std::fs::write(&tmp, text).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return false;
+    }
+    if std::fs::rename(&tmp, path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return false;
+    }
+    true
 }
 
 fn read_json<T: for<'de> Deserialize<'de> + Default>(path: &Path) -> T {
@@ -589,6 +621,27 @@ impl Store {
         export_bookmarks_html(&pairs, add_date)
     }
 
+    /// Snapshot ekspor riwayat profil aktif ini saja ke
+    /// HTML Netscape siap impor browser lain, beserta
+    /// jumlah entrinya buat label hasil yang jujur.
+    /// Dibaca dari riwayat tersimpan yang sudah ada di
+    /// memori: nol renderer/proses/fetch baru (masukan
+    /// Hel). Tab privat/sekali pakai tidak pernah masuk
+    /// riwayat tersimpan dan profil lain punya store
+    /// sendiri, jadi keduanya tidak ikut diam-diam
+    /// (masukan Baldur). Saringan panel yang sedang
+    /// aktif tidak mengubah ekspor: yang diekspor
+    /// seluruh riwayat profil ini, urutan tersimpan
+    /// lama ke baru, tiap kejadian dipertahankan.
+    pub fn export_history(&self) -> (String, usize) {
+        let refs: Vec<(&str, &str, u64)> = self
+            .history
+            .iter()
+            .map(|x| (x.title.as_str(), x.url.as_str(), x.at_unix))
+            .collect();
+        (export_history_html(&refs), refs.len())
+    }
+
     /// Hapus tepat satu entri riwayat profil aktif ini:
     /// indeks render dipakai hanya bila judul, alamat,
     /// dan waktunya masih persis entri yang terlihat;
@@ -745,6 +798,65 @@ mod tests {
         s.add_history("Home", "data:text/html;base64,AAAA", 4);
         assert_eq!(s.history.len(), 1);
         assert_eq!(s.history[0].title, "A2");
+    }
+
+    #[test]
+    fn ekspor_riwayat_hanya_profil_ini_dan_tulis_atomik() {
+        let base =
+            std::env::temp_dir().join(format!("hampa-ekspor-riwayat-{}", std::process::id()));
+        let dir_a = base.join("a");
+        let dir_b = base.join("b");
+        let mut a = Store { dir: dir_a.clone(), ..Default::default() };
+        let mut b = Store { dir: dir_b.clone(), ..Default::default() };
+        // Alamat sama dikunjungi lagi sesudah alamat
+        // lain: dua kejadian, dua-duanya diekspor.
+        a.add_history("Kopi Pagi", "https://kopi.example/", 100);
+        a.add_history("Teh Melati", "https://teh.example/", 200);
+        a.add_history("Kopi Pagi", "https://kopi.example/", 300);
+        b.add_history("Profil Lain", "https://lain.example/", 400);
+        a.save_history();
+        b.save_history();
+
+        let (html, count) = a.export_history();
+        assert_eq!(count, 3);
+        assert_eq!(html.matches("https://kopi.example/").count(), 2);
+        assert!(html.contains("ADD_DATE=\"100\""));
+        assert!(html.contains("ADD_DATE=\"300\""));
+        // Profil lain tidak ikut diam-diam, urutan
+        // tersimpan lama ke baru dipertahankan.
+        assert!(!html.contains("lain.example"));
+        assert!(html.find("ADD_DATE=\"100\"").unwrap() < html.find("ADD_DATE=\"200\"").unwrap());
+        assert!(html.find("ADD_DATE=\"200\"").unwrap() < html.find("ADD_DATE=\"300\"").unwrap());
+        // Snapshot sesudah restart sama: ekspor membaca
+        // riwayat tersimpan yang sudah ada.
+        let (html_muat, count_muat) = Store::load(dir_a.clone()).export_history();
+        assert_eq!(count_muat, 3);
+        assert_eq!(html_muat, html);
+        // Riwayat kosong: hitungan nol, berkas tetap sah.
+        let (html_kosong, count_kosong) = Store::default().export_history();
+        assert_eq!(count_kosong, 0);
+        assert!(!html_kosong.contains("<DT>"));
+
+        // Tulis ekspor: menimpa berkas lama utuh, tidak
+        // meninggalkan berkas sementara.
+        std::fs::create_dir_all(&base).unwrap();
+        let tujuan = base.join("hampa-riwayat-20261228-150135.html");
+        std::fs::write(&tujuan, "isi lama").unwrap();
+        assert!(write_export_file(&tujuan, &html));
+        assert_eq!(std::fs::read_to_string(&tujuan).unwrap(), html);
+        let sisa: Vec<_> = std::fs::read_dir(&base)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains("hampa-tmp"))
+            .collect();
+        assert!(sisa.is_empty(), "sisa sementara: {sisa:?}");
+        // Folder tujuan tidak ada: gagal jujur, tidak
+        // ada folder/berkas yang dibuat diam-diam.
+        let gagal = base.join("tidak-ada").join("x.html");
+        assert!(!write_export_file(&gagal, &html));
+        assert!(!base.join("tidak-ada").exists());
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

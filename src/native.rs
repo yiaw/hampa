@@ -77,6 +77,11 @@ pub enum Action {
     PanelClose,
     ImportBookmarks,
     ExportBookmarks,
+    /// Tombol "Ekspor riwayat" panel Riwayat: klik
+    /// pertama mempersenjatai konfirmasi di tombol yang
+    /// sama, klik kedua membuka dialog simpan. Tanpa
+    /// shortcut baru (masukan Surtur).
+    ExportHistory,
     InstallExtension,
     OpenExtensionsFolder,
     Shortcut(String),
@@ -159,6 +164,12 @@ pub struct Snap {
     /// jadi tab privat/sekali pakai/beranda tidak pernah
     /// masuk daftar persisten tanpa user sadar.
     pub reading_add: String,
+    /// Konfirmasi ekspor riwayat sedang dipersenjatai:
+    /// tombol panel Riwayat berganti label peringatan
+    /// berkas tidak terenkripsi berisi alamat lengkap
+    /// profil aktif saja, klik kedua membuka dialog
+    /// simpan (masukan Baldur/Surtur).
+    pub history_export_armed: bool,
     /// Keadaan menu "Simpan halaman sebagai PDF" tab
     /// aktif: "ok", "home", "sleeping", "busy", atau
     /// "invalid" (logic::pdf_save_state). Selain ok item
@@ -188,6 +199,7 @@ impl Default for Snap {
             scale: 1.0,
             suggestions: Vec::new(),
             reading_add: "invalid".to_string(),
+            history_export_armed: false,
             pdf_save: "invalid".to_string(),
         }
     }
@@ -881,20 +893,34 @@ unsafe fn paint_panel(hdc: HDC, w: i32, h: i32, sh: &Shared, p: &Palette) {
     text(hdc, &title_r, &snap.panel_title, p.fg, DT_SINGLELINE | DT_VCENTER);
     let close_r = RECT { left: w - s(scale, 64), top: CHROME_H + s(scale, 12), right: w - s(scale, 24), bottom: CHROME_H + s(scale, 48) };
     text(hdc, &close_r, "×", p.muted, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
-    let import_row = matches!(snap.panel, Panel::Bookmarks | Panel::Extensions);
+    // Baris tombol atas panel: Bookmark/Ekstensi dua
+    // tombol separuh lebar, Riwayat satu tombol ekspor
+    // selebar panel (masukan Surtur). Tombol ekspor
+    // yang dipersenjatai berganti label konfirmasi yang
+    // wajib menyebut berkas tidak terenkripsi berisi
+    // alamat lengkap profil aktif saja (masukan Baldur).
+    let import_row = matches!(
+        snap.panel,
+        Panel::Bookmarks | Panel::Extensions | Panel::History
+    );
     if import_row {
         let mid = w / 2;
-        let labels = match (snap.panel, snap.lang_en) {
-            (Panel::Extensions, true) => ["Install extension from folder (pick manifest.json)…", "Open extensions folder"],
-            (Panel::Extensions, false) => ["Pasang ekstensi dari folder (pilih manifest.json)…", "Buka folder ekstensi"],
-            (_, true) => ["Import bookmarks (Chrome/Firefox HTML)…", "Export bookmarks to HTML…"],
-            (_, false) => ["Impor bookmark (HTML Chrome/Firefox)…", "Ekspor bookmark ke HTML…"],
+        let labels: &[&str] = match (snap.panel, snap.lang_en, snap.history_export_armed) {
+            (Panel::Extensions, true, _) => &["Install extension from folder (pick manifest.json)…", "Open extensions folder"],
+            (Panel::Extensions, false, _) => &["Pasang ekstensi dari folder (pilih manifest.json)…", "Buka folder ekstensi"],
+            (Panel::History, true, true) => &["Click again to export this profile's history — unencrypted file with full addresses…"],
+            (Panel::History, false, true) => &["Klik lagi untuk ekspor riwayat profil ini — berkas tidak terenkripsi berisi alamat lengkap…"],
+            (Panel::History, true, false) => &["Export history to HTML…"],
+            (Panel::History, false, false) => &["Ekspor riwayat ke HTML…"],
+            (_, true, _) => &["Import bookmarks (Chrome/Firefox HTML)…", "Export bookmarks to HTML…"],
+            (_, false, _) => &["Impor bookmark (HTML Chrome/Firefox)…", "Ekspor bookmark ke HTML…"],
         };
+        let single = labels.len() == 1;
         for (i, label) in labels.iter().enumerate() {
             let r = RECT {
-                left: if i == 0 { s(scale, 24) } else { mid + s(scale, 6) },
+                left: if single || i == 0 { s(scale, 24) } else { mid + s(scale, 6) },
                 top: CHROME_H + s(scale, 56),
-                right: if i == 0 { mid - s(scale, 6) } else { w - s(scale, 24) },
+                right: if single || i == 1 { w - s(scale, 24) } else { mid - s(scale, 6) },
                 bottom: CHROME_H + s(scale, 96),
             };
             frame(hdc, &r, p.accent);
@@ -1377,13 +1403,19 @@ unsafe fn on_click(hwnd: HWND, x: i32, y: i32) {
             push_action(Action::PanelClose);
             return;
         }
-        if matches!(snap.panel, Panel::Bookmarks | Panel::Extensions) {
+        if matches!(
+            snap.panel,
+            Panel::Bookmarks | Panel::Extensions | Panel::History
+        ) {
             let mid = w / 2;
             let r = RECT { left: s(scale, 24), top: CHROME_H + s(scale, 56), right: w - s(scale, 24), bottom: CHROME_H + s(scale, 96) };
             if in_rect(&r, x, y) {
                 match (snap.panel, x < mid) {
                     (Panel::Extensions, true) => push_action(Action::InstallExtension),
                     (Panel::Extensions, false) => push_action(Action::OpenExtensionsFolder),
+                    // Tombol ekspor riwayat selebar panel:
+                    // separuh mana pun klik yang sama.
+                    (Panel::History, _) => push_action(Action::ExportHistory),
                     (_, true) => push_action(Action::ImportBookmarks),
                     (_, false) => push_action(Action::ExportBookmarks),
                 }
@@ -1396,7 +1428,7 @@ unsafe fn on_click(hwnd: HWND, x: i32, y: i32) {
             return;
         }
         let scroll = SHARED.with(|cell| cell.borrow().as_ref().map(|sh| sh.panel_scroll).unwrap_or(0));
-        let rects = panel_row_rects(w, h, snap.panel_rows.len(), scale, matches!(snap.panel, Panel::Bookmarks | Panel::Extensions));
+        let rects = panel_row_rects(w, h, snap.panel_rows.len(), scale, matches!(snap.panel, Panel::Bookmarks | Panel::Extensions | Panel::History));
         for (i, r0) in rects.iter().enumerate() {
             let r = &RECT { top: r0.top - scroll, bottom: r0.bottom - scroll, ..*r0 };
             if in_rect(r, x, y) {

@@ -1394,6 +1394,16 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
         /// saringan, tutup/ganti panel, dan ganti profil
         /// membatalkannya. Memori saja.
         history_delete_confirm: Option<(usize, String, String, u64)>,
+        /// Konfirmasi ekspor riwayat yang sedang
+        /// dipersenjatai klik pertama tombol panel
+        /// Riwayat: label tombol jadi peringatan berkas
+        /// tidak terenkripsi berisi alamat lengkap
+        /// profil aktif saja, klik kedua membuka dialog
+        /// simpan. Klik baris lain, ubah saringan, Esc,
+        /// tutup/ganti panel, dan ganti profil
+        /// membatalkannya; dialog simpan dibatalkan
+        /// tidak menulis apa pun. Memori saja.
+        history_export_confirm: bool,
         /// Konfirmasi hapus satu bookmark yang sedang
         /// dipersenjatai: (indeks asli, judul, alamat,
         /// waktu klik pertama) bookmark yang terlihat.
@@ -2698,8 +2708,10 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             self.history_search_indices.clear();
             self.history_search_keys.clear();
             // Keluar saringan/panel membatalkan konfirmasi
-            // hapus satu entri yang sedang dipersenjatai.
+            // hapus satu entri dan ekspor riwayat yang
+            // sedang dipersenjatai.
             self.history_delete_confirm = None;
+            self.history_export_confirm = false;
             native::end_history_search();
         }
 
@@ -3726,8 +3738,10 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                     .take(MAX_HISTORY_SEARCH_QUERY_CHARS)
                     .collect();
                 // Mengubah saringan membatalkan konfirmasi
-                // hapus satu entri yang dipersenjatai.
+                // hapus satu entri dan ekspor riwayat yang
+                // dipersenjatai.
                 self.history_delete_confirm = None;
+                self.history_export_confirm = false;
                 self.clear_suggestions();
                 return;
             }
@@ -4237,6 +4251,10 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             w: f64,
             h: f64,
         ) {
+            // Klik baris mana pun membatalkan konfirmasi
+            // ekspor riwayat yang dipersenjatai; ekspor
+            // hanya jalan dari klik kedua tombolnya.
+            self.history_export_confirm = false;
             let filter_active = !self.history_search_query.trim().is_empty();
             let Some(kind) = history_panel_row(
                 row,
@@ -6027,9 +6045,10 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 7 => s.adblock = !s.adblock,
                 8 => {
                     // Ganti profil membatalkan konfirmasi
-                    // hapus satu entri riwayat dan satu
-                    // bookmark.
+                    // hapus satu entri riwayat, ekspor
+                    // riwayat, dan satu bookmark.
                     self.history_delete_confirm = None;
+                    self.history_export_confirm = false;
                     self.bookmark_delete_confirm = None;
                     self.download_delete_confirm = None;
                     self.download_clear_confirm = None;
@@ -6191,6 +6210,8 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 // tab baru duplikat/tempel/sumber yang tidak
                 // lewat activate ikut tertahan penjaga id ini.
                 reading_add: self.reading_add_state().to_string(),
+                history_export_armed: self.history_export_confirm
+                    && self.panel == Panel::History,
                 pdf_save: self.pdf_save_state_active().to_string(),
                 suggestions: match active_tab {
                     Some(tab)
@@ -6313,6 +6334,130 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                     let path = String::from_utf16_lossy(&file[..end]);
                     let _ = std::fs::write(&path, self.store.export_bookmarks());
                 }
+            }
+        }
+
+        /// Klik tombol "Ekspor riwayat" panel Riwayat,
+        /// dua klik konfirmasi pola hapus satu entri
+        /// (masukan Surtur), tanpa shortcut baru. Klik
+        /// pertama hanya mempersenjatai: label tombol
+        /// jadi peringatan berkas tidak terenkripsi
+        /// berisi alamat lengkap riwayat profil aktif
+        /// saja (tab privat/sekali pakai tidak pernah
+        /// masuk riwayat, profil lain tidak ikut;
+        /// masukan Baldur). Klik kedua mengambil
+        /// snapshot riwayat tersimpan profil aktif dari
+        /// memori (nol renderer/proses/fetch baru;
+        /// masukan Hel), membuka dialog simpan bernama
+        /// bawaan hampa-riwayat-YYYYMMDD-HHmmss.html
+        /// waktu lokal (masukan Maat), lalu menulis
+        /// atomik lewat berkas sementara: dialog
+        /// dibatalkan tidak menulis apa pun, gagal
+        /// tulis jujur gagal dan berkas lama yang mau
+        /// ditimpa tetap utuh, sukses menyebut jumlah
+        /// entri. Saringan panel tidak mengubah isi
+        /// ekspor. Riwayat kosong jujur kosong, tidak
+        /// ada konfirmasi dan tidak ada dialog.
+        fn export_history_click(&mut self) {
+            let en = self.store.settings.lang == "en";
+            if self.store.history.is_empty() {
+                self.history_export_confirm = false;
+                native::show_toast(
+                    self.hwnd,
+                    if en { "No history yet." } else { "Belum ada riwayat." },
+                );
+                return;
+            }
+            if !self.history_export_confirm {
+                self.history_export_confirm = true;
+                self.history_delete_confirm = None;
+                self.clear_suggestions();
+                return;
+            }
+            self.history_export_confirm = false;
+            let (html, count) = self.store.export_history();
+            use std::os::windows::ffi::OsStrExt;
+            use windows_sys::Win32::System::SystemInformation::GetLocalTime;
+            use windows_sys::Win32::UI::Controls::Dialogs::{
+                GetSaveFileNameW, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+            };
+            let mut now: windows_sys::Win32::Foundation::SYSTEMTIME =
+                unsafe { std::mem::zeroed() };
+            unsafe { GetLocalTime(&mut now) };
+            let default_name = history_export_filename(
+                now.wYear as u32,
+                now.wMonth as u32,
+                now.wDay as u32,
+                now.wHour as u32,
+                now.wMinute as u32,
+                now.wSecond as u32,
+            );
+            let mut file = [0u16; 1024];
+            for (i, c) in default_name.encode_utf16().enumerate() {
+                file[i] = c;
+            }
+            let filter: Vec<u16> = "HTML\0*.html;*.htm\0\0".encode_utf16().collect();
+            let title: Vec<u16> = std::ffi::OsStr::new(if en {
+                "Export history"
+            } else {
+                "Ekspor riwayat"
+            })
+            .encode_wide()
+            .chain([0])
+            .collect();
+            let def_ext: Vec<u16> = "html\0".encode_utf16().collect();
+            let chosen = unsafe {
+                let mut ofn: OPENFILENAMEW = std::mem::zeroed();
+                ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+                ofn.hwndOwner = self.hwnd as _;
+                ofn.lpstrFilter = filter.as_ptr();
+                ofn.lpstrFile = file.as_mut_ptr();
+                ofn.nMaxFile = file.len() as u32;
+                ofn.lpstrTitle = title.as_ptr();
+                ofn.lpstrDefExt = def_ext.as_ptr();
+                ofn.Flags = OFN_PATHMUSTEXIST | OFN_OVERWRITEPROMPT;
+                if GetSaveFileNameW(&mut ofn) != 0 {
+                    let end = file.iter().position(|c| *c == 0).unwrap_or(file.len());
+                    Some(PathBuf::from(String::from_utf16_lossy(&file[..end])))
+                } else {
+                    None
+                }
+            };
+            let Some(path) = chosen else {
+                // Batal di dialog: tidak ada yang ditulis.
+                native::show_toast(
+                    self.hwnd,
+                    if en {
+                        "History export cancelled."
+                    } else {
+                        "Ekspor riwayat dibatalkan."
+                    },
+                );
+                return;
+            };
+            if write_export_file(&path, &html) {
+                let toast = if en {
+                    format!(
+                        "History exported: {} {}.",
+                        format_grouped_count(count, en),
+                        if count == 1 { "entry" } else { "entries" }
+                    )
+                } else {
+                    format!(
+                        "Riwayat diekspor: {} entri.",
+                        format_grouped_count(count, en)
+                    )
+                };
+                native::show_toast(self.hwnd, &toast);
+            } else {
+                native::show_toast(
+                    self.hwnd,
+                    if en {
+                        "Failed to export history."
+                    } else {
+                        "Gagal mengekspor riwayat."
+                    },
+                );
             }
         }
     }
@@ -6493,6 +6638,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             history_search_indices: Vec::new(),
             history_search_keys: Vec::new(),
             history_delete_confirm: None,
+            history_export_confirm: false,
             bookmark_delete_confirm: None,
             download_delete_confirm: None,
             download_clear_confirm: None,
@@ -7265,6 +7411,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             match &action {
                 Action::AddressEdited(_)
                 | Action::PanelRow(_)
+                | Action::ExportHistory
                 | Action::HistorySearchApply
                 | Action::HistorySearchCancel => {}
                 Action::Shortcut(a) if a == "stop" => {
@@ -7277,6 +7424,22 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                     return;
                 }
                 _ => app.clear_history_search(),
+            }
+        }
+        // Konfirmasi ekspor riwayat yang dipersenjatai:
+        // Esc hanya membatalkannya (panel dan saringan
+        // tetap), klik kedua tombol ekspor meneruskannya
+        // ke dialog, klik baris panel dinilai
+        // click_history_row (yang membatalkannya), aksi
+        // lain apa pun membatalkannya dulu baru jalan.
+        if app.history_export_confirm {
+            match &action {
+                Action::Shortcut(a) if a == "stop" => {
+                    app.history_export_confirm = false;
+                    return;
+                }
+                Action::ExportHistory | Action::PanelRow(_) => {}
+                _ => app.history_export_confirm = false,
             }
         }
         match action {
@@ -7341,6 +7504,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 let _ = std::process::Command::new("explorer.exe").arg(&dir).spawn();
             }
             Action::ExportBookmarks => app.export_bookmarks_dialog(),
+            Action::ExportHistory => app.export_history_click(),
             Action::Shortcut(action) => shortcut_action(app, window, &action, w, h),
             Action::RenameGroup(old, new_raw) => {
                 app.rename_group_active(&old, &new_raw, w, h)
@@ -7417,6 +7581,16 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             if action == "stop" {
                 app.clear_history_search();
             }
+            return;
+        }
+        // Esc saat konfirmasi ekspor riwayat
+        // dipersenjatai hanya membatalkannya; panel dan
+        // saringan tetap, tidak ada yang diekspor.
+        if action == "stop"
+            && app.panel == Panel::History
+            && app.history_export_confirm
+        {
+            app.history_export_confirm = false;
             return;
         }
         // Saringan riwayat masih berlaku sesudah Enter:

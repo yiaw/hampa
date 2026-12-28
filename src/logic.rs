@@ -3088,9 +3088,19 @@ fn escape_html(s: &str) -> String {
             '>' => out.push_str("&gt;"),
             '"' => out.push_str("&quot;"),
             '\'' => out.push_str("&#39;"),
-            // newline di judul diratakan jadi spasi supaya satu
-            // bookmark tidak pecah jadi dua baris (masukan Baldur)
-            '\n' | '\r' | '\t' => out.push(' '),
+            // Karakter kontrol (termasuk newline) dan penanda
+            // arah teks diratakan jadi spasi supaya satu entri
+            // tidak pecah jadi dua baris dan judul hasil edit
+            // tangan tidak bisa menyamar lewat bidi override
+            // di berkas ekspor (masukan Baldur).
+            c if c.is_control()
+                || matches!(
+                    c,
+                    '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}'
+                ) =>
+            {
+                out.push(' ')
+            }
             _ => out.push(c),
         }
     }
@@ -3115,6 +3125,56 @@ pub fn export_bookmarks_html(bookmarks: &[(String, String)], add_date: u64) -> S
     }
     out.push_str("</DL><p>\n");
     out
+}
+
+/// Ekspor riwayat penjelajahan profil aktif ke format
+/// Netscape Bookmark yang sama dengan ekspor bookmark,
+/// jadi berkasnya bisa diimpor browser lain (dan Hampa
+/// sendiri sebagai bookmark). Satu format saja, tanpa
+/// CSV/JSON. Masukan adalah snapshot entri tersimpan
+/// profil aktif urutan lama ke baru dan urutan itu
+/// dipertahankan apa adanya: tiap kejadian riwayat
+/// tetap satu baris, termasuk alamat sama yang
+/// dikunjungi lagi di waktu berbeda (masukan Urd),
+/// dengan ADD_DATE waktu kunjungan entri itu sendiri.
+/// Judul kosong diekspor sebagai url-nya. Tab
+/// privat/sekali pakai tidak pernah masuk riwayat
+/// tersimpan, jadi tidak ada jalurnya ikut ke sini;
+/// profil lain juga tidak, pemanggil hanya menyerahkan
+/// snapshot profil aktifnya (masukan Baldur/Hel).
+/// Berkas hasil tidak terenkripsi dan berisi alamat
+/// lengkap; konfirmasi di UI wajib menyebut itu
+/// sebelum ekspor jalan.
+pub fn export_history_html(entries: &[(&str, &str, u64)]) -> String {
+    let mut out = String::from(
+        "<!DOCTYPE NETSCAPE-Bookmark-file-1>\n<META HTTP-EQUIV=\"Content-Type\" CONTENT=\"text/html; charset=UTF-8\">\n<TITLE>History</TITLE>\n<H1>History</H1>\n<DL><p>\n",
+    );
+    for (title, url, at_unix) in entries {
+        let label = if title.trim().is_empty() { url } else { title };
+        out.push_str(&format!(
+            "    <DT><A HREF=\"{}\" ADD_DATE=\"{at_unix}\">{}</A>\n",
+            escape_html(url),
+            escape_html(label)
+        ));
+    }
+    out.push_str("</DL><p>\n");
+    out
+}
+
+/// Nama berkas bawaan ekspor riwayat dari waktu lokal
+/// pemanggil (masukan Maat): hampa-riwayat-YYYYMMDD-
+/// HHmmss.html, semua bidang dua digit kecuali tahun
+/// empat digit, jadi urutan nama sama dengan urutan
+/// waktu dan tidak ada karakter yang dilarang Windows.
+pub fn history_export_filename(
+    year: u32,
+    month: u32,
+    day: u32,
+    hour: u32,
+    minute: u32,
+    second: u32,
+) -> String {
+    format!("hampa-riwayat-{year:04}{month:02}{day:02}-{hour:02}{minute:02}{second:02}.html")
 }
 
 /// Favicon tab: hanya dari stream GetFavicon WebView2 (ikon yang
@@ -5190,6 +5250,82 @@ mod tests {
         let html = export_bookmarks_html(&[], 1);
         assert!(html.contains("<DL><p>"));
         assert!(parse_bookmark_import(&html).is_empty());
+    }
+
+    #[test]
+    fn ekspor_riwayat_escape_judul_kosong_dan_urutan() {
+        // Urutan masukan lama ke baru dipertahankan,
+        // alamat sama di waktu berbeda tetap dua baris
+        // dengan ADD_DATE masing-masing (masukan Urd),
+        // judul kosong jadi url-nya, entitas di judul
+        // dan alamat di-escape.
+        let entries = [
+            ("Tom & Jerry <bukan tag>", "https://example.com/?a=1&b=2", 1_700_000_000),
+            ("", "https://rust-lang.org", 1_700_000_100),
+            ("Tom & Jerry <bukan tag>", "https://example.com/?a=1&b=2", 1_700_000_200),
+            ("Kutip \"ganda\" 'tunggal'", "https://example.com/\"x\"", 1_700_000_300),
+        ];
+        let html = export_history_html(&entries);
+        assert!(html.starts_with("<!DOCTYPE NETSCAPE-Bookmark-file-1>"));
+        assert!(html.contains("<TITLE>History</TITLE>"));
+        assert!(html.contains(
+            "<DT><A HREF=\"https://example.com/?a=1&amp;b=2\" ADD_DATE=\"1700000000\">Tom &amp; Jerry &lt;bukan tag&gt;</A>"
+        ));
+        assert!(html.contains(
+            "<DT><A HREF=\"https://rust-lang.org\" ADD_DATE=\"1700000100\">https://rust-lang.org</A>"
+        ));
+        assert!(html.contains("ADD_DATE=\"1700000200\""));
+        assert!(html.contains(
+            "HREF=\"https://example.com/&quot;x&quot;\" ADD_DATE=\"1700000300\">Kutip &quot;ganda&quot; &#39;tunggal&#39;</A>"
+        ));
+        // Urutan baris persis urutan masukan.
+        let pos: Vec<usize> = ["1700000000", "1700000100", "1700000200", "1700000300"]
+            .iter()
+            .map(|d| html.find(d).unwrap())
+            .collect();
+        assert!(pos.windows(2).all(|w| w[0] < w[1]));
+        // Bisa diimpor balik sebagai bookmark: duplikat
+        // alamat memang digabung jalur impor bookmark,
+        // itu urusan impor, bukan ekspor.
+        let back = parse_bookmark_import(&html);
+        assert_eq!(back.len(), 3);
+        assert_eq!(back[0].1, "https://example.com/?a=1&b=2");
+    }
+
+    #[test]
+    fn ekspor_riwayat_kosong_dan_karakter_kontrol() {
+        let html = export_history_html(&[]);
+        assert!(html.contains("<DL><p>"));
+        assert!(html.contains("</DL><p>"));
+        assert!(!html.contains("<DT>"));
+        assert!(parse_bookmark_import(&html).is_empty());
+        // Kontrol, newline, dan bidi override di judul
+        // maupun alamat diratakan jadi spasi: satu entri
+        // tetap satu baris dan tidak ada byte kontrol
+        // yang lolos ke berkas.
+        let entries = [(
+            "Baris\nbaru\t\u{7}bel\u{202e}terbalik",
+            "https://example.com/a\u{1}b",
+            42,
+        )];
+        let html = export_history_html(&entries);
+        assert!(html.contains(">Baris baru  bel terbalik</A>"));
+        assert!(html.contains("HREF=\"https://example.com/a b\""));
+        assert!(!html.chars().any(|c| c.is_control() && c != '\n'));
+        assert_eq!(html.matches("<DT>").count(), 1);
+    }
+
+    #[test]
+    fn nama_berkas_ekspor_riwayat_waktu_lokal() {
+        assert_eq!(
+            history_export_filename(2026, 12, 28, 15, 1, 35),
+            "hampa-riwayat-20261228-150135.html"
+        );
+        // Bidang satu digit tetap dua digit.
+        assert_eq!(
+            history_export_filename(2027, 1, 5, 3, 4, 9),
+            "hampa-riwayat-20270105-030409.html"
+        );
     }
 
     #[test]
