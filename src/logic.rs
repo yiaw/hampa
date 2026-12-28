@@ -388,9 +388,10 @@ fn fold_bookmark_search_text(text: &str) -> String {
 /// semua. Yang dikembalikan indeks bookmark asli dalam
 /// urutan tersimpan, jadi baris hasil selalu menunjuk
 /// bookmark yang terlihat itu, bukan nomor urut hasil.
-/// Urutan tersimpan tidak pernah diubah dan tidak ada
-/// pengurutan ulang. Kata kunci dipotong 200 karakter
-/// pertama sebelum ditokenkan.
+/// Urutan tersimpan tidak pernah diubah; urutan
+/// tampilan sesudahnya urusan sort_bookmark_indices.
+/// Kata kunci dipotong 200 karakter pertama sebelum
+/// ditokenkan.
 pub fn filter_bookmarks(bookmarks: &[(&str, &str)], query: &str) -> Vec<usize> {
     let capped: String = query
         .chars()
@@ -422,17 +423,173 @@ pub fn filter_bookmarks(bookmarks: &[(&str, &str)], query: &str) -> Vec<usize> {
     out
 }
 
-/// Arti satu baris panel Bookmark sesudah baris cari
-/// ditambahkan di atas daftar: baris 0 selalu "Cari
-/// bookmark", baris berikutnya "Hapus saringan" hanya
-/// selama saringan aktif, lalu dua baris per hasil
-/// (buka, Edit) atau satu baris kosong bila tidak ada
-/// hasil. Posisi di Open/Edit adalah posisi hasil
-/// tersaring; pemanggil memetakannya ke indeks bookmark
-/// asli lewat hasil filter_bookmarks render yang sama.
+/// Pilihan urutan tampilan panel Bookmark, disimpan per
+/// profil di settings.json profil itu. Ini urutan
+/// tampilan saja: daftar bookmark tersimpan, berkas
+/// bookmarks.json, dan ekspor tidak pernah diubah oleh
+/// pilihan ini. Berkas settings lama tanpa pilihan ini
+/// (atau dengan nilai tidak dikenal) berarti
+/// Urutan tersimpan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum BookmarkSort {
+    #[default]
+    #[serde(rename = "stored")]
+    Stored,
+    #[serde(rename = "name-asc")]
+    NameAsc,
+    #[serde(rename = "name-desc")]
+    NameDesc,
+    #[serde(rename = "newest")]
+    Newest,
+    #[serde(rename = "oldest")]
+    Oldest,
+}
+
+impl BookmarkSort {
+    /// Semua pilihan, urutan tampilnya di panel.
+    pub const ALL: [Self; 5] = [
+        Self::Stored,
+        Self::NameAsc,
+        Self::NameDesc,
+        Self::Newest,
+        Self::Oldest,
+    ];
+
+    pub fn label(self, en: bool) -> &'static str {
+        match (self, en) {
+            (Self::Stored, false) => "Urutan tersimpan",
+            (Self::Stored, true) => "Stored order",
+            (Self::NameAsc, false) => "Nama A\u{2013}Z",
+            (Self::NameAsc, true) => "Name A\u{2013}Z",
+            (Self::NameDesc, false) => "Nama Z\u{2013}A",
+            (Self::NameDesc, true) => "Name Z\u{2013}A",
+            (Self::Newest, false) => "Terbaru ditambahkan",
+            (Self::Newest, true) => "Newest added",
+            (Self::Oldest, false) => "Terlama ditambahkan",
+            (Self::Oldest, true) => "Oldest added",
+        }
+    }
+}
+
+/// Baca pilihan urutan bookmark dari settings.json dengan
+/// toleransi: nilai tidak dikenal, bukan string, atau
+/// null jadi Urutan tersimpan, bukan menggagalkan
+/// seluruh settings profil itu.
+fn de_bookmark_sort<'de, D>(deserializer: D) -> Result<BookmarkSort, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let v = Box::<serde_json::value::RawValue>::deserialize(deserializer)?;
+    Ok(serde_json::from_str::<BookmarkSort>(v.get()).unwrap_or_default())
+}
+
+/// Kunci banding nama satu bookmark: (kelompok, kunci).
+/// Judul kosong/spasi saja memakai host alamatnya.
+/// Nama dilipat kapital dan diakritik Latin dengan
+/// aturan yang sama seperti saringan cari. Judul yang
+/// diawali huruf/angka kelompok 0; judul berawalan
+/// emoji/simbol tapi masih punya huruf/angka kelompok 1
+/// dan dibandingkan dari huruf/angka pertamanya, jadi
+/// keduanya selalu sesudah huruf+angka di A-Z maupun
+/// Z-A; judul emoji/simbol saja (tanpa huruf/angka
+/// sama sekali) kelompok 2 dan dibandingkan menurut
+/// alamatnya, bukan menurut emojinya.
+fn bookmark_name_sort_key(title: &str, url: &str) -> (u8, String) {
+    let effective = if title.trim().is_empty() {
+        host_of(url).unwrap_or_else(|| url.to_string())
+    } else {
+        title.trim().to_string()
+    };
+    let folded = fold_bookmark_search_text(&effective);
+    let Some((pos, _)) = folded
+        .char_indices()
+        .find(|(_, c)| c.is_alphanumeric())
+    else {
+        return (2, fold_bookmark_search_text(url));
+    };
+    if pos == 0 {
+        (0, folded)
+    } else {
+        (1, folded[pos..].to_string())
+    }
+}
+
+/// Urutkan indeks hasil saringan buat tampilan panel,
+/// tanpa mengubah daftar bookmark tersimpan: yang
+/// dikembalikan indeks bookmark asli yang sama persis
+/// (jumlah dan isinya sama dengan masukan), hanya
+/// urutannya yang berubah, jadi baris terurut tetap
+/// menunjuk bookmark aslinya buat dibuka/diedit.
+/// Urutan tersimpan dan Terlama ditambahkan adalah
+/// urutan tersimpan apa adanya; Terbaru ditambahkan
+/// adalah urutan tersimpan terbalik (bookmark tidak
+/// punya cap waktu, jadi tidak ada waktu karangan).
+/// Nama A-Z/Z-A membandingkan nama terlipat (lihat
+/// bookmark_name_sort_key); nama yang sama persis
+/// sesudah dilipat ditentukan alamatnya, dan yang
+/// alamatnya pun sama mempertahankan urutan tersimpan
+/// (stabil) di kedua arah.
+pub fn sort_bookmark_indices(
+    bookmarks: &[(&str, &str)],
+    indices: Vec<usize>,
+    sort: BookmarkSort,
+) -> Vec<usize> {
+    let mut indices: Vec<usize> = indices
+        .into_iter()
+        .filter(|i| *i < bookmarks.len())
+        .collect();
+    match sort {
+        BookmarkSort::Stored | BookmarkSort::Oldest => {
+            indices.sort_unstable();
+        }
+        BookmarkSort::Newest => {
+            indices.sort_unstable_by(|a, b| b.cmp(a));
+        }
+        BookmarkSort::NameAsc | BookmarkSort::NameDesc => {
+            let desc = sort == BookmarkSort::NameDesc;
+            let mut keyed: Vec<(usize, u8, String, String)> = indices
+                .into_iter()
+                .map(|i| {
+                    let (title, url) = bookmarks[i];
+                    let (bucket, key) = bookmark_name_sort_key(title, url);
+                    (i, bucket, key, fold_bookmark_search_text(url))
+                })
+                .collect();
+            keyed.sort_by(|a, b| {
+                a.1.cmp(&b.1)
+                    .then_with(|| {
+                        if desc {
+                            b.2.cmp(&a.2)
+                        } else {
+                            a.2.cmp(&b.2)
+                        }
+                    })
+                    .then_with(|| a.3.cmp(&b.3))
+                    .then_with(|| bookmarks[a.0].1.cmp(bookmarks[b.0].1))
+                    .then_with(|| a.0.cmp(&b.0))
+            });
+            indices = keyed.into_iter().map(|(i, _, _, _)| i).collect();
+        }
+    }
+    indices
+}
+
+/// Arti satu baris panel Bookmark: baris 0 selalu "Cari
+/// bookmark", baris 1 selalu "Urutkan bookmark", lalu
+/// selama pilihan urutan dibuka lima baris pilihan dan
+/// satu baris keterangan, baris berikutnya "Hapus
+/// saringan" hanya selama saringan aktif, lalu dua
+/// baris per hasil (buka, Edit) atau satu baris kosong
+/// bila tidak ada hasil. Posisi di Open/Edit adalah
+/// posisi hasil tersaring+terurut; pemanggil
+/// memetakannya ke indeks bookmark asli lewat peta
+/// render yang sama.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BookmarkPanelRow {
     Search,
+    SortToggle,
+    SortOption(BookmarkSort),
+    SortNote,
     ClearFilter,
     Empty,
     Open(usize),
@@ -441,17 +598,31 @@ pub enum BookmarkPanelRow {
 
 /// Petakan nomor baris panel Bookmark ke artinya.
 /// `matched` jumlah hasil tersaring, `filter_active`
-/// kata kunci bukan kosong/spasi saja. Baris di luar
-/// daftar None, kliknya tidak melakukan apa-apa.
+/// kata kunci bukan kosong/spasi saja, `sort_open`
+/// pilihan urutan sedang dibuka. Baris di luar daftar
+/// None, kliknya tidak melakukan apa-apa.
 pub fn bookmark_panel_row(
     row: usize,
     matched: usize,
     filter_active: bool,
+    sort_open: bool,
 ) -> Option<BookmarkPanelRow> {
     if row == 0 {
         return Some(BookmarkPanelRow::Search);
     }
-    let mut rest = row - 1;
+    if row == 1 {
+        return Some(BookmarkPanelRow::SortToggle);
+    }
+    let mut rest = row - 2;
+    if sort_open {
+        if rest < BookmarkSort::ALL.len() {
+            return Some(BookmarkPanelRow::SortOption(BookmarkSort::ALL[rest]));
+        }
+        if rest == BookmarkSort::ALL.len() {
+            return Some(BookmarkPanelRow::SortNote);
+        }
+        rest -= BookmarkSort::ALL.len() + 1;
+    }
     if filter_active {
         if rest == 0 {
             return Some(BookmarkPanelRow::ClearFilter);
@@ -1298,6 +1469,14 @@ pub struct Settings {
     pub password_autofill: bool,
     /// Mesin pencari address bar: duckduckgo/bing/google/brave.
     pub search_engine: String,
+    /// Urutan tampilan panel Bookmark profil ini saja.
+    /// Memilih urutan hanya menulis settings.json profil
+    /// ini; bookmarks.json dan ekspor tetap urutan
+    /// tersimpan. Settings lama tanpa field ini, atau
+    /// dengan nilai tidak dikenal, berarti Urutan
+    /// tersimpan (de_bookmark_sort).
+    #[serde(default, deserialize_with = "de_bookmark_sort")]
+    pub bookmark_sort: BookmarkSort,
     /// Folder ekstensi yang dimatikan per satu (panel Ekstensi).
     pub disabled_extensions: Vec<String>,
     /// Zoom per situs profil ini: pasangan `[origin, zoom]`,
@@ -1336,6 +1515,7 @@ impl Default for Settings {
             extensions: false,
             password_autofill: true,
             search_engine: "duckduckgo".into(),
+            bookmark_sort: BookmarkSort::Stored,
             disabled_extensions: Vec::new(),
             site_zoom: Vec::new(),
             site_permissions: Vec::new(),
@@ -4869,49 +5049,272 @@ mod tests {
 
     #[test]
     fn baris_panel_bookmark_dengan_baris_cari() {
-        // Tanpa saringan: cari, lalu buka/Edit per bookmark.
+        // Tanpa saringan, pilihan urutan tertutup: cari,
+        // urutkan, lalu buka/Edit per bookmark.
         assert_eq!(
-            bookmark_panel_row(0, 2, false),
+            bookmark_panel_row(0, 2, false, false),
             Some(BookmarkPanelRow::Search)
         );
         assert_eq!(
-            bookmark_panel_row(1, 2, false),
+            bookmark_panel_row(1, 2, false, false),
+            Some(BookmarkPanelRow::SortToggle)
+        );
+        assert_eq!(
+            bookmark_panel_row(2, 2, false, false),
             Some(BookmarkPanelRow::Open(0))
         );
         assert_eq!(
-            bookmark_panel_row(2, 2, false),
+            bookmark_panel_row(3, 2, false, false),
             Some(BookmarkPanelRow::Edit(0))
         );
         assert_eq!(
-            bookmark_panel_row(4, 2, false),
+            bookmark_panel_row(5, 2, false, false),
             Some(BookmarkPanelRow::Edit(1))
         );
-        assert_eq!(bookmark_panel_row(5, 2, false), None);
+        assert_eq!(bookmark_panel_row(6, 2, false, false), None);
         // Saringan aktif: baris Hapus saringan menggeser
         // semua baris hasil satu ke bawah.
         assert_eq!(
-            bookmark_panel_row(1, 1, true),
+            bookmark_panel_row(2, 1, true, false),
             Some(BookmarkPanelRow::ClearFilter)
         );
         assert_eq!(
-            bookmark_panel_row(2, 1, true),
+            bookmark_panel_row(3, 1, true, false),
             Some(BookmarkPanelRow::Open(0))
         );
         assert_eq!(
-            bookmark_panel_row(3, 1, true),
+            bookmark_panel_row(4, 1, true, false),
             Some(BookmarkPanelRow::Edit(0))
         );
-        assert_eq!(bookmark_panel_row(4, 1, true), None);
+        assert_eq!(bookmark_panel_row(5, 1, true, false), None);
         // Hasil kosong satu baris info, klik berikutnya diam.
         assert_eq!(
-            bookmark_panel_row(2, 0, true),
+            bookmark_panel_row(3, 0, true, false),
             Some(BookmarkPanelRow::Empty)
         );
-        assert_eq!(bookmark_panel_row(3, 0, true), None);
+        assert_eq!(bookmark_panel_row(4, 0, true, false), None);
         assert_eq!(
-            bookmark_panel_row(1, 0, false),
+            bookmark_panel_row(2, 0, false, false),
             Some(BookmarkPanelRow::Empty)
         );
+    }
+
+    #[test]
+    fn baris_panel_bookmark_pilihan_urutan_dibuka() {
+        // Pilihan dibuka: lima pilihan persis urutan
+        // panel, lalu keterangan, baru Hapus saringan
+        // dan hasil. Saringan tetap menggeser hasil.
+        for (i, sort) in BookmarkSort::ALL.iter().enumerate() {
+            assert_eq!(
+                bookmark_panel_row(2 + i, 1, true, true),
+                Some(BookmarkPanelRow::SortOption(*sort))
+            );
+        }
+        assert_eq!(
+            bookmark_panel_row(7, 1, true, true),
+            Some(BookmarkPanelRow::SortNote)
+        );
+        assert_eq!(
+            bookmark_panel_row(8, 1, true, true),
+            Some(BookmarkPanelRow::ClearFilter)
+        );
+        assert_eq!(
+            bookmark_panel_row(9, 1, true, true),
+            Some(BookmarkPanelRow::Open(0))
+        );
+        assert_eq!(
+            bookmark_panel_row(10, 1, true, true),
+            Some(BookmarkPanelRow::Edit(0))
+        );
+        assert_eq!(bookmark_panel_row(11, 1, true, true), None);
+        // Tanpa saringan dan hasil kosong pun pilihan
+        // tetap di tempat yang sama.
+        assert_eq!(
+            bookmark_panel_row(8, 0, false, true),
+            Some(BookmarkPanelRow::Empty)
+        );
+        assert_eq!(bookmark_panel_row(9, 0, false, true), None);
+        // Label pilihan persis seperti di panel.
+        let label: Vec<&str> = BookmarkSort::ALL.iter().map(|s| s.label(false)).collect();
+        assert_eq!(
+            label,
+            [
+                "Urutan tersimpan",
+                "Nama A\u{2013}Z",
+                "Nama Z\u{2013}A",
+                "Terbaru ditambahkan",
+                "Terlama ditambahkan",
+            ]
+        );
+    }
+
+    #[test]
+    fn urut_bookmark_nama_kapital_dan_diakritik() {
+        let bookmarks = [
+            ("Zebra", "https://zebra.example/"),
+            ("\u{c9}clair", "https://eclair.example/"),
+            ("caf\u{e9}", "https://b.example/"),
+            ("CAFE", "https://a.example/"),
+            ("Banana", "https://banana.example/"),
+            ("Cafe\u{301} Terurai", "https://terurai.example/"),
+        ];
+        let semua: Vec<usize> = (0..bookmarks.len()).collect();
+        // Kapital dan diakritik Latin (gabungan maupun
+        // terurai) dilipat seperti saringan cari; cafe
+        // yang sama persis ditentukan alamatnya.
+        assert_eq!(
+            sort_bookmark_indices(&bookmarks, semua.clone(), BookmarkSort::NameAsc),
+            vec![4, 3, 2, 5, 1, 0]
+        );
+        assert_eq!(
+            sort_bookmark_indices(&bookmarks, semua, BookmarkSort::NameDesc),
+            vec![0, 1, 5, 3, 2, 4]
+        );
+    }
+
+    #[test]
+    fn urut_bookmark_kosong_host_emoji_dan_simbol() {
+        let bookmarks = [
+            ("\u{1f431}", "https://zeta.example/"),
+            ("", "https://melon.example/"),
+            ("\u{1f34e}\u{1f34f}", "https://apel.example/"),
+            ("\u{1f436} Anjing", "https://anjing.example/"),
+            ("#Tagar", "https://tagar.example/"),
+            ("123 Angka", "https://angka.example/"),
+            ("Zebra", "https://zebra.example/"),
+            ("   ", "https://buku.example/"),
+        ];
+        let semua: Vec<usize> = (0..bookmarks.len()).collect();
+        // Judul kosong memakai host (buku, melon);
+        // awalan emoji/simbol sesudah huruf+angka dan
+        // dibandingkan dari katanya (anjing, tagar);
+        // emoji saja paling belakang menurut alamat
+        // (apel sebelum zeta).
+        assert_eq!(
+            sort_bookmark_indices(&bookmarks, semua.clone(), BookmarkSort::NameAsc),
+            vec![5, 7, 1, 6, 3, 4, 2, 0]
+        );
+        // Z-A membalik nama di dalam kelompoknya, tapi
+        // kelompok emoji/simbol tetap sesudah huruf+angka.
+        assert_eq!(
+            sort_bookmark_indices(&bookmarks, semua, BookmarkSort::NameDesc),
+            vec![6, 1, 7, 5, 4, 3, 0, 2]
+        );
+    }
+
+    #[test]
+    fn urut_bookmark_judul_sama_stabil_lalu_alamat() {
+        let bookmarks = [
+            ("Sama", "https://zeta.example/"),
+            ("Sama", "https://alfa.example/"),
+            ("Sama", "https://alfa.example/"),
+            ("Sama", "https://beta.example/"),
+        ];
+        let semua: Vec<usize> = (0..bookmarks.len()).collect();
+        // Judul sama ditentukan alamat; alamat pun sama
+        // mempertahankan urutan tersimpan (1 sebelum 2),
+        // di kedua arah.
+        assert_eq!(
+            sort_bookmark_indices(&bookmarks, semua.clone(), BookmarkSort::NameAsc),
+            vec![1, 2, 3, 0]
+        );
+        assert_eq!(
+            sort_bookmark_indices(&bookmarks, semua, BookmarkSort::NameDesc),
+            vec![1, 2, 3, 0]
+        );
+    }
+
+    #[test]
+    fn urut_bookmark_terbaru_terlama_urutan_tersimpan() {
+        let bookmarks = [
+            ("Satu", "https://satu.example/"),
+            ("Dua", "https://dua.example/"),
+            ("Tiga", "https://tiga.example/"),
+            ("Empat", "https://empat.example/"),
+        ];
+        // Tanpa cap waktu: terlama = urutan tersimpan,
+        // terbaru = urutan tersimpan terbalik, termasuk
+        // buat subset hasil saringan.
+        assert_eq!(
+            sort_bookmark_indices(&bookmarks, vec![2, 0, 3, 1], BookmarkSort::Stored),
+            vec![0, 1, 2, 3]
+        );
+        assert_eq!(
+            sort_bookmark_indices(&bookmarks, vec![3, 1], BookmarkSort::Oldest),
+            vec![1, 3]
+        );
+        assert_eq!(
+            sort_bookmark_indices(&bookmarks, vec![1, 3], BookmarkSort::Newest),
+            vec![3, 1]
+        );
+        assert_eq!(
+            sort_bookmark_indices(&bookmarks, vec![0, 1, 2, 3], BookmarkSort::Newest),
+            vec![3, 2, 1, 0]
+        );
+    }
+
+    #[test]
+    fn urut_bookmark_saringan_hasil_sama_menunjuk_asli() {
+        let bookmarks = [
+            ("Kopi Zebra", "https://zebra.example/kopi"),
+            ("Teh", "https://teh.example/"),
+            ("Kopi Alfa", "https://alfa.example/kopi"),
+            ("Kopi Melon", "https://melon.example/kopi"),
+        ];
+        let matched = filter_bookmarks(&bookmarks, "kopi");
+        assert_eq!(matched, vec![0, 2, 3]);
+        // Mengganti urutan tidak mengubah saringan:
+        // hitungan dan isi hasil sama, hanya urutan
+        // tampilnya beda, dan indeksnya tetap menunjuk
+        // bookmark asli yang terlihat.
+        for sort in BookmarkSort::ALL {
+            let terurut = sort_bookmark_indices(&bookmarks, matched.clone(), sort);
+            assert_eq!(terurut.len(), matched.len(), "{sort:?}");
+            let mut isi = terurut.clone();
+            isi.sort_unstable();
+            assert_eq!(isi, matched, "{sort:?}");
+        }
+        let nama = sort_bookmark_indices(&bookmarks, matched.clone(), BookmarkSort::NameAsc);
+        assert_eq!(nama, vec![2, 3, 0]);
+        assert_eq!(bookmarks[nama[0]].0, "Kopi Alfa");
+        let terbaru = sort_bookmark_indices(&bookmarks, matched, BookmarkSort::Newest);
+        assert_eq!(terbaru, vec![3, 2, 0]);
+        assert_eq!(bookmarks[terbaru[0]].0, "Kopi Melon");
+        // Daftar tersimpan sendiri tidak berubah.
+        assert_eq!(bookmarks[0].0, "Kopi Zebra");
+        assert_eq!(bookmarks[2].0, "Kopi Alfa");
+    }
+
+    #[test]
+    fn pilihan_urut_bookmark_settings_lama_dan_rusak() {
+        // Settings lama tanpa pilihan: Urutan tersimpan.
+        assert_eq!(parse_settings("{}").bookmark_sort, BookmarkSort::Stored);
+        assert_eq!(
+            parse_settings(r#"{"lang":"en"}"#).bookmark_sort,
+            BookmarkSort::Stored
+        );
+        // Pilihan sah terbaca, pengaturan lain utuh.
+        let s = parse_settings(r#"{"lang":"en","bookmark_sort":"name-desc"}"#);
+        assert_eq!(s.bookmark_sort, BookmarkSort::NameDesc);
+        assert_eq!(s.lang, "en");
+        // Nilai tidak dikenal/bukan string/null: jatuh ke
+        // Urutan tersimpan saja, settings lain tidak ikut
+        // jatuh ke default.
+        for json in [
+            r#"{"lang":"en","bookmark_sort":"acak"}"#,
+            r#"{"lang":"en","bookmark_sort":42}"#,
+            r#"{"lang":"en","bookmark_sort":null}"#,
+        ] {
+            let s = parse_settings(json);
+            assert_eq!(s.bookmark_sort, BookmarkSort::Stored, "{json}");
+            assert_eq!(s.lang, "en", "{json}");
+        }
+        // Tersimpan sebagai enum string yang terbaca balik.
+        let mut s = Settings::default();
+        s.bookmark_sort = BookmarkSort::Newest;
+        let json = serde_json::to_string(&s).unwrap();
+        assert!(json.contains(r#""bookmark_sort":"newest""#));
+        assert_eq!(parse_settings(&json).bookmark_sort, BookmarkSort::Newest);
     }
 
     #[test]

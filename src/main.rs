@@ -1373,6 +1373,11 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
         bookmark_search_active: bool,
         bookmark_search_indices: Vec<usize>,
         bookmark_search_keys: Vec<(String, String)>,
+        /// Pilihan urutan panel Bookmark sedang dibuka.
+        /// Memori saja; pilihan urutannya sendiri
+        /// tersimpan per profil di settings profil aktif
+        /// (Settings::bookmark_sort), bukan di sini.
+        bookmark_sort_open: bool,
         /// Cache favicon memori profil aktif, tab normal saja.
         favicon_cache: FaviconCache,
         profile: String,
@@ -2621,6 +2626,10 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             self.bookmark_search_active = false;
             self.bookmark_search_indices.clear();
             self.bookmark_search_keys.clear();
+            // Pilihan urutan ikut tertutup; pilihan
+            // urutannya sendiri tetap tersimpan per
+            // profil dan tidak ikut terhapus.
+            self.bookmark_sort_open = false;
             native::end_bookmark_search();
         }
 
@@ -3826,16 +3835,22 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
         /// Klik baris panel Bookmark: baris 0 "Cari
         /// bookmark" mengubah kolom alamat jadi kolom
         /// cari (ketikan menyaring langsung, Enter
-        /// selesai, Esc keluar saringan), baris "Hapus
+        /// selesai, Esc keluar saringan), baris
+        /// "Urutkan bookmark" membuka/menutup lima
+        /// pilihan urutan tampilan, baris "Hapus
         /// saringan" selama saringan aktif, lalu dua
         /// baris per hasil (judul buat membuka, Edit
         /// buat mengedit judul dan alamat di kolom
         /// alamat yang sama, tanpa shortcut baru dan nol
-        /// renderer/proses baru). Baris hasil dipetakan
+        /// renderer/proses baru). Memilih urutan hanya
+        /// menyimpan settings profil aktif: bookmarks.json
+        /// tidak ditulis ulang, ekspor tetap urutan
+        /// tersimpan, dan saringan yang aktif tetap aktif
+        /// dengan hasil yang sama. Baris hasil dipetakan
         /// ke indeks bookmark asli render terakhir dan
         /// pasangan judul/alamatnya dicek, jadi membuka
-        /// atau mengedit hasil tersaring selalu mengenai
-        /// bookmark yang terlihat itu. Alamat divalidasi
+        /// atau mengedit hasil tersaring+terurut selalu
+        /// mengenai bookmark yang terlihat itu. Alamat divalidasi
         /// ulang saat dibuka: entri hasil edit tangan
         /// berskema berbahaya atau beruserinfo tidak
         /// pernah dinavigasikan. Selama editor jalan klik
@@ -3860,16 +3875,32 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 row,
                 self.bookmark_search_indices.len(),
                 filter_active,
+                self.bookmark_sort_open,
             ) else {
                 return;
             };
             match kind {
                 BookmarkPanelRow::Search => {
                     self.clear_suggestions();
+                    self.bookmark_sort_open = false;
                     self.bookmark_search_active = true;
                     let query = self.bookmark_search_query.clone();
                     native::begin_bookmark_search(&query);
                 }
+                BookmarkPanelRow::SortToggle => {
+                    self.clear_suggestions();
+                    self.bookmark_sort_open = !self.bookmark_sort_open;
+                }
+                BookmarkPanelRow::SortOption(sort) => {
+                    self.clear_suggestions();
+                    // Urutan tampilan saja: hanya settings
+                    // profil aktif yang ditulis, daftar
+                    // bookmark dan saringan tidak disentuh.
+                    self.store.settings.bookmark_sort = sort;
+                    self.store.save_settings();
+                    self.bookmark_sort_open = false;
+                }
+                BookmarkPanelRow::SortNote => {}
                 BookmarkPanelRow::ClearFilter => {
                     // Kembali panel penuh tanpa navigasi dan
                     // tanpa mengubah bookmark apa pun.
@@ -3897,6 +3928,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                     let bookmark = self.store.bookmarks[index].clone();
                     if matches!(kind, BookmarkPanelRow::Edit(_)) {
                         self.clear_suggestions();
+                        self.bookmark_sort_open = false;
                         // Kolom alamat pindah dari cari ke
                         // editor; kata kunci tetap disimpan
                         // di memori buat menilai ulang hasil.
@@ -4175,15 +4207,20 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             let en = self.store.settings.lang == "en";
             match self.panel {
                 Panel::Bookmarks => {
-                    // Baris "Cari bookmark" di atas daftar,
-                    // baris "Hapus saringan" selama saringan
-                    // aktif, lalu dua baris per hasil (buka,
-                    // lalu Edit), pola daftar bacaan. Saringan
-                    // hanya bookmark profil aktif di memori,
-                    // urutan tersimpan tidak berubah, dan peta
-                    // posisi hasil ke indeks asli + pasangan
-                    // judul/alamat disimpan buat klik render
-                    // ini. Judul panel jadi petunjuk editor/
+                    // Baris "Cari bookmark" dan "Urutkan
+                    // bookmark" di atas daftar, lima pilihan
+                    // urutan + keterangan selama pilihan
+                    // dibuka, baris "Hapus saringan" selama
+                    // saringan aktif, lalu dua baris per
+                    // hasil (buka, lalu Edit), pola daftar
+                    // bacaan. Saringan dan urutan tampilan
+                    // hanya bookmark profil aktif di memori:
+                    // urutan tersimpan tidak berubah, hasil
+                    // saringan yang sama hanya ditampilkan
+                    // menurut pilihan urutan profil ini, dan
+                    // peta posisi hasil ke indeks asli +
+                    // pasangan judul/alamat disimpan buat
+                    // klik render ini. Judul panel jadi petunjuk editor/
                     // kolom cari selama salah satunya jalan:
                     // tahap, Enter, dan Esc selalu terlihat,
                     // bukan cuma toast sesaat.
@@ -4216,7 +4253,11 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                         .iter()
                         .map(|b| (b.title.as_str(), b.url.as_str()))
                         .collect();
-                    let matched = filter_bookmarks(&refs, &self.bookmark_search_query);
+                    let matched = sort_bookmark_indices(
+                        &refs,
+                        filter_bookmarks(&refs, &self.bookmark_search_query),
+                        self.store.settings.bookmark_sort,
+                    );
                     self.bookmark_search_indices = matched.clone();
                     self.bookmark_search_keys = matched
                         .iter()
@@ -4246,6 +4287,53 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                             format!("Ketik judul atau alamat bookmark \u{b7} {count}")
                         },
                     ));
+                    let sort_note = if en {
+                        "Display order only. Your stored bookmark order does not change."
+                    } else {
+                        "Urutan tampilan saja. Urutan bookmark tersimpan tidak berubah."
+                    };
+                    rows.push((
+                        if en {
+                            "Sort bookmarks".into()
+                        } else {
+                            "Urutkan bookmark".into()
+                        },
+                        format!(
+                            "{} \u{b7} {sort_note}",
+                            self.store.settings.bookmark_sort.label(en)
+                        ),
+                    ));
+                    if self.bookmark_sort_open {
+                        for sort in BookmarkSort::ALL {
+                            let active = sort == self.store.settings.bookmark_sort;
+                            rows.push((
+                                format!(
+                                    "{} {}",
+                                    if active { "\u{25cf}" } else { "\u{25cb}" },
+                                    sort.label(en)
+                                ),
+                                if active {
+                                    if en {
+                                        "Active choice".into()
+                                    } else {
+                                        "Pilihan aktif".into()
+                                    }
+                                } else if en {
+                                    "Click to use".into()
+                                } else {
+                                    "Klik buat memakai".into()
+                                },
+                            ));
+                        }
+                        rows.push((
+                            sort_note.into(),
+                            if en {
+                                "Export keeps the stored order".into()
+                            } else {
+                                "Ekspor tetap urutan tersimpan".into()
+                            },
+                        ));
+                    }
                     if filter_active {
                         rows.push((
                             if en { "Clear filter".into() } else { "Hapus saringan".into() },
@@ -5497,6 +5585,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             bookmark_search_active: false,
             bookmark_search_indices: Vec::new(),
             bookmark_search_keys: Vec::new(),
+            bookmark_sort_open: false,
             favicon_cache: FaviconCache::default(),
             profile: profile_name(),
             restoring: true,

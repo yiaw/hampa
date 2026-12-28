@@ -863,6 +863,45 @@ mod tests {
     }
 
     #[test]
+    fn urutan_bookmark_per_profil_ekspor_dan_berkas_tetap() {
+        use crate::logic::BookmarkSort;
+        let base = std::env::temp_dir().join(format!("hampa-urut-{}", std::process::id()));
+        let dir_a = base.join("a");
+        let dir_b = base.join("b");
+        let mut a = Store { dir: dir_a.clone(), ..Default::default() };
+        a.toggle_bookmark("Zebra", "https://zebra.example/");
+        a.toggle_bookmark("Alfa", "https://alfa.example/");
+        assert!(a.save_bookmarks());
+        let berkas_sebelum = std::fs::read(dir_a.join("bookmarks.json")).unwrap();
+        // Memilih urutan tampilan hanya menyimpan
+        // settings profil ini: bookmarks.json tidak
+        // ditulis ulang dan ekspor tetap urutan
+        // tersimpan (Zebra sebelum Alfa).
+        a.settings.bookmark_sort = BookmarkSort::NameAsc;
+        a.save_settings();
+        assert_eq!(
+            std::fs::read(dir_a.join("bookmarks.json")).unwrap(),
+            berkas_sebelum
+        );
+        let ekspor = a.export_bookmarks();
+        assert!(ekspor.find("Zebra").unwrap() < ekspor.find("Alfa").unwrap());
+        // Profil sama sesudah dibuka lagi ingat
+        // pilihannya; profil lain tetap Urutan
+        // tersimpan, tidak bocor.
+        assert_eq!(Store::load(dir_a).settings.bookmark_sort, BookmarkSort::NameAsc);
+        assert_eq!(Store::load(dir_b).settings.bookmark_sort, BookmarkSort::Stored);
+        // Store lama: settings tanpa pilihan urutan
+        // berarti Urutan tersimpan, bahasa lama utuh.
+        let dir_lama = base.join("lama");
+        std::fs::create_dir_all(&dir_lama).unwrap();
+        std::fs::write(dir_lama.join("settings.json"), r#"{"lang":"en"}"#).unwrap();
+        let lama = Store::load(dir_lama);
+        assert_eq!(lama.settings.bookmark_sort, BookmarkSort::Stored);
+        assert_eq!(lama.settings.lang, "en");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn daftar_bacaan_dedupe_pindah_atas_judul_baru_belum_dibaca() {
         let mut s = Store::default();
         assert_eq!(s.add_reading("Satu", "https://satu.example/a", 10), AddReading::Added);
