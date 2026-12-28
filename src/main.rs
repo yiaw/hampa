@@ -1386,6 +1386,16 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
         history_search_active: bool,
         history_search_indices: Vec<usize>,
         history_search_keys: Vec<(String, String, u64)>,
+        /// Peta posisi bagian "Lanjut baca" panel
+        /// Riwayat render terakhir ke indeks entri asli
+        /// + tigaan judul/alamat/waktu yang terlihat,
+        /// pola yang sama dengan hasil saringan. Isinya
+        /// hanya dari riwayat profil aktif (privat dan
+        /// sekali pakai tidak pernah masuk riwayat);
+        /// memori saja, dibersihkan bareng saringan
+        /// riwayat dan dihitung ulang tiap render panel.
+        history_continue_indices: Vec<usize>,
+        history_continue_keys: Vec<(String, String, u64)>,
         /// Konfirmasi hapus satu entri riwayat yang
         /// sedang dipersenjatai: (indeks asli, judul,
         /// alamat, waktu) entri yang terlihat. Klik
@@ -2707,6 +2717,8 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             self.history_search_active = false;
             self.history_search_indices.clear();
             self.history_search_keys.clear();
+            self.history_continue_indices.clear();
+            self.history_continue_keys.clear();
             // Keluar saringan/panel membatalkan konfirmasi
             // hapus satu entri dan ekspor riwayat yang
             // sedang dipersenjatai.
@@ -4211,11 +4223,69 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             }
         }
 
+        /// Buka satu entri riwayat yang terlihat di
+        /// panel (hasil saringan maupun bagian Lanjut
+        /// baca): tigaan judul/alamat/waktu render
+        /// terakhir dicek ke daftar sekarang, jadi
+        /// daftar bergeser tidak membuka entri lain,
+        /// dan alamat divalidasi ulang sebelum
+        /// navigasi (skema berbahaya atau beruserinfo
+        /// hasil edit tangan tidak pernah dibuka).
+        /// Membuka di tab aktif yang sama dan menutup
+        /// panel lewat navigate_active.
+        fn open_history_entry(
+            &mut self,
+            window: &tao::window::Window,
+            index: usize,
+            title: &str,
+            url: &str,
+            at_unix: u64,
+            w: f64,
+            h: f64,
+        ) {
+            let refs: Vec<(&str, &str, u64)> = self
+                .store
+                .history
+                .iter()
+                .map(|x| (x.title.as_str(), x.url.as_str(), x.at_unix))
+                .collect();
+            let Some(index) = resolve_history_index(&refs, index, title, url, at_unix)
+            else {
+                return;
+            };
+            let entry = self.store.history[index].clone();
+            if reading_list_url_ok(&entry.url) {
+                // Skema huruf besar (edit tangan) tetap
+                // dibuka sebagai alamat, bukan pencarian.
+                // Navigasi menutup panel dan membersihkan
+                // saringan.
+                let url = match entry.url.split_once("://") {
+                    Some((scheme, rest)) => {
+                        format!("{}://{rest}", scheme.to_ascii_lowercase())
+                    }
+                    None => entry.url.clone(),
+                };
+                self.navigate_active(window, &url, w, h);
+            } else {
+                native::show_toast(
+                    self.hwnd,
+                    if self.store.settings.lang == "en" {
+                        "This link cannot be opened"
+                    } else {
+                        "Tautan ini tidak bisa dibuka"
+                    },
+                );
+            }
+        }
+
         /// Klik baris panel Riwayat: baris 0 "Cari
         /// riwayat" mengubah kolom alamat jadi kolom
         /// cari (ketikan menyaring langsung, Enter
         /// selesai, Esc keluar saringan), baris "Hapus
-        /// saringan" selama saringan aktif, lalu dua
+        /// saringan" selama saringan aktif, atau bagian
+        /// "Lanjut baca" tanpa saringan (judul bagian
+        /// tidak membuka apa pun, tiap halamannya klik
+        /// membuka seperti baris riwayat biasa), lalu dua
         /// baris per hasil (buka, lalu "Hapus entri
         /// ini"), pola baris Edit bookmark. Hasil
         /// membuka di tab aktif yang sama seperti klik
@@ -4259,6 +4329,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             let Some(kind) = history_panel_row(
                 row,
                 self.history_search_indices.len(),
+                self.history_continue_indices.len(),
                 filter_active,
             ) else {
                 // Klik di luar daftar adalah klik baris
@@ -4283,48 +4354,31 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 HistoryPanelRow::Empty => {
                     self.history_delete_confirm = None;
                 }
+                HistoryPanelRow::ContinueHeader => {
+                    // Judul bagian saja: tidak membuka
+                    // apa pun, hanya membatalkan konfirmasi
+                    // hapus yang dipersenjatai.
+                    self.history_delete_confirm = None;
+                }
+                HistoryPanelRow::Continue(pos) => {
+                    self.history_delete_confirm = None;
+                    let (Some(&index), Some((title, url, at_unix))) = (
+                        self.history_continue_indices.get(pos),
+                        self.history_continue_keys.get(pos).cloned(),
+                    ) else {
+                        return;
+                    };
+                    self.open_history_entry(window, index, &title, &url, at_unix, w, h);
+                }
                 HistoryPanelRow::Open(pos) => {
                     self.history_delete_confirm = None;
                     let (Some(&index), Some((title, url, at_unix))) = (
                         self.history_search_indices.get(pos),
-                        self.history_search_keys.get(pos),
+                        self.history_search_keys.get(pos).cloned(),
                     ) else {
                         return;
                     };
-                    let refs: Vec<(&str, &str, u64)> = self
-                        .store
-                        .history
-                        .iter()
-                        .map(|x| (x.title.as_str(), x.url.as_str(), x.at_unix))
-                        .collect();
-                    let Some(index) = resolve_history_index(
-                        &refs, index, title, url, *at_unix,
-                    ) else {
-                        return;
-                    };
-                    let entry = self.store.history[index].clone();
-                    if reading_list_url_ok(&entry.url) {
-                        // Skema huruf besar (edit tangan)
-                        // tetap dibuka sebagai alamat, bukan
-                        // pencarian. Navigasi menutup panel
-                        // dan membersihkan saringan.
-                        let url = match entry.url.split_once("://") {
-                            Some((scheme, rest)) => {
-                                format!("{}://{rest}", scheme.to_ascii_lowercase())
-                            }
-                            None => entry.url.clone(),
-                        };
-                        self.navigate_active(window, &url, w, h);
-                    } else {
-                        native::show_toast(
-                            self.hwnd,
-                            if self.store.settings.lang == "en" {
-                                "This link cannot be opened"
-                            } else {
-                                "Tautan ini tidak bisa dibuka"
-                            },
-                        );
-                    }
+                    self.open_history_entry(window, index, &title, &url, at_unix, w, h);
                 }
                 HistoryPanelRow::Delete(pos) => {
                     let en = self.store.settings.lang == "en";
@@ -5047,11 +5101,23 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                     // isi tersimpan tidak berubah, hasil
                     // tersaring ditampilkan maks 200
                     // terbaru dengan hitungan jujur, tanpa
-                    // saringan daftar penuh. Peta posisi
-                    // hasil ke indeks asli + tigaan
+                    // saringan daftar penuh. Tanpa saringan
+                    // dan riwayat tidak kosong, sesudah
+                    // baris cari ada bagian "Lanjut baca":
+                    // maks lima halaman berbeda terakhir
+                    // (dedupe alamat persis, terbaru dulu)
+                    // dari riwayat profil aktif yang sama,
+                    // klik membuka halamannya. Riwayat
+                    // kosong tidak menampilkan bagian itu
+                    // sama sekali, saringan aktif juga
+                    // menyembunyikannya supaya hasil tidak
+                    // tercampur. Peta posisi hasil dan
+                    // Lanjut baca ke indeks asli + tigaan
                     // judul/alamat/waktu disimpan buat klik
                     // render ini. Judul kosong tampil
-                    // host+path alamatnya.
+                    // host+path alamatnya. Nol renderer/
+                    // proses/fetch baru, tanpa shortcut
+                    // baru: semua dari riwayat di memori.
                     let plain = |t: &str| t.replace('&', "&&");
                     let title = match (self.history_search_active, en) {
                         (true, true) => {
@@ -5080,6 +5146,23 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                         })
                         .collect();
                     let filter_active = !self.history_search_query.trim().is_empty();
+                    // Bagian Lanjut baca hanya tanpa
+                    // saringan; riwayat kosong menghasilkan
+                    // daftar kosong dan bagiannya tidak
+                    // ditampilkan.
+                    self.history_continue_indices = if filter_active {
+                        Vec::new()
+                    } else {
+                        continue_reading_indices(&refs)
+                    };
+                    self.history_continue_keys = self
+                        .history_continue_indices
+                        .iter()
+                        .map(|i| {
+                            let x = &self.store.history[*i];
+                            (x.title.clone(), x.url.clone(), x.at_unix)
+                        })
+                        .collect();
                     let count = if filter_active && hasil.total > hasil.indices.len() {
                         if en {
                             format!(
@@ -5122,6 +5205,33 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                             if en { "Clear filter".into() } else { "Hapus saringan".into() },
                             count.clone(),
                         ));
+                    }
+                    if !self.history_continue_indices.is_empty() {
+                        let n = self.history_continue_indices.len();
+                        rows.push((
+                            if en {
+                                "Continue reading".into()
+                            } else {
+                                "Lanjut baca".into()
+                            },
+                            if en {
+                                format!(
+                                    "Your {n} most recent different {} \u{b7} click to open",
+                                    if n == 1 { "page" } else { "pages" }
+                                )
+                            } else {
+                                format!(
+                                    "{n} halaman terakhir yang berbeda \u{b7} klik untuk membuka"
+                                )
+                            },
+                        ));
+                        for i in &self.history_continue_indices {
+                            let x = &self.store.history[*i];
+                            rows.push((
+                                plain(&history_display_title(&x.title, &x.url)),
+                                plain(&x.url),
+                            ));
+                        }
                     }
                     if hasil.indices.is_empty() {
                         rows.push(if filter_active {
@@ -6637,6 +6747,8 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             history_search_active: false,
             history_search_indices: Vec::new(),
             history_search_keys: Vec::new(),
+            history_continue_indices: Vec::new(),
+            history_continue_keys: Vec::new(),
             history_delete_confirm: None,
             history_export_confirm: false,
             bookmark_delete_confirm: None,

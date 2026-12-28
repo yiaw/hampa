@@ -792,18 +792,57 @@ pub fn history_display_title(title: &str, url: &str) -> String {
     format!("{host}{path}")
 }
 
+/// Batas bagian "Lanjut baca" panel Riwayat: lima
+/// halaman berbeda terakhir profil aktif.
+pub const MAX_CONTINUE_READING: usize = 5;
+
+/// Indeks entri "Lanjut baca" dari riwayat profil
+/// aktif: entri masukan urutan tersimpan lama ke baru,
+/// hasil indeks entri asli terbaru dulu, maks
+/// MAX_CONTINUE_READING, alamat yang persis sama
+/// hanya muncul sekali pada kunjungan terakhirnya.
+/// Alamat yang beda sedikit saja (query, huruf besar,
+/// garis miring akhir) adalah halaman berbeda karena
+/// dedupe-nya persis per alamat, bukan per host.
+/// Riwayat kosong menghasilkan daftar kosong, jadi
+/// pemanggil tidak menampilkan bagian apa pun.
+/// Fungsi murni di memori: tidak membaca tab privat
+/// atau sekali pakai (keduanya tidak pernah masuk
+/// riwayat), tidak mengubah urutan tersimpan.
+pub fn continue_reading_indices(entries: &[(&str, &str)]) -> Vec<usize> {
+    let mut seen: Vec<&str> = Vec::new();
+    let mut indices: Vec<usize> = Vec::new();
+    for (i, (_, url)) in entries.iter().enumerate().rev() {
+        if seen.contains(url) {
+            continue;
+        }
+        seen.push(url);
+        indices.push(i);
+        if indices.len() >= MAX_CONTINUE_READING {
+            break;
+        }
+    }
+    indices
+}
+
 /// Arti satu baris panel Riwayat: baris 0 selalu "Cari
 /// riwayat", baris berikutnya "Hapus saringan" hanya
-/// selama saringan aktif, lalu dua baris per hasil
+/// selama saringan aktif, atau bagian "Lanjut baca"
+/// (satu baris judul bagian lalu satu baris per
+/// halaman, klik membuka) hanya tanpa saringan dan
+/// hanya bila ada isinya, lalu dua baris per hasil
 /// yang ditampilkan (buka, lalu hapus entri ini) atau
 /// satu baris kosong bila tidak ada hasil. Posisi di
-/// Open/Delete adalah posisi hasil tampil; pemanggil
-/// memetakannya ke indeks entri asli lewat peta render
-/// yang sama.
+/// Continue adalah posisi bagian Lanjut baca, posisi
+/// di Open/Delete adalah posisi hasil tampil;
+/// pemanggil memetakannya ke indeks entri asli lewat
+/// peta render yang sama.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HistoryPanelRow {
     Search,
     ClearFilter,
+    ContinueHeader,
+    Continue(usize),
     Empty,
     Open(usize),
     Delete(usize),
@@ -811,12 +850,18 @@ pub enum HistoryPanelRow {
 
 /// Petakan nomor baris panel Riwayat ke artinya.
 /// `shown` jumlah hasil yang ditampilkan (sudah
-/// dipotong batas tampil), `filter_active` kata kunci
-/// bukan kosong/spasi saja. Baris di luar daftar None,
+/// dipotong batas tampil), `continue_count` jumlah
+/// baris Lanjut baca (0 bila riwayat kosong),
+/// `filter_active` kata kunci bukan kosong/spasi
+/// saja. Selama saringan aktif bagian Lanjut baca
+/// tidak pernah tampil, berapa pun `continue_count`,
+/// supaya hasil saringan tidak tercampur jalan pintas
+/// halaman terakhir. Baris di luar daftar None,
 /// kliknya tidak melakukan apa-apa.
 pub fn history_panel_row(
     row: usize,
     shown: usize,
+    continue_count: usize,
     filter_active: bool,
 ) -> Option<HistoryPanelRow> {
     if row == 0 {
@@ -828,6 +873,15 @@ pub fn history_panel_row(
             return Some(HistoryPanelRow::ClearFilter);
         }
         rest -= 1;
+    } else if continue_count > 0 {
+        if rest == 0 {
+            return Some(HistoryPanelRow::ContinueHeader);
+        }
+        rest -= 1;
+        if rest < continue_count {
+            return Some(HistoryPanelRow::Continue(rest));
+        }
+        rest -= continue_count;
     }
     if shown == 0 {
         return (rest == 0).then_some(HistoryPanelRow::Empty);
@@ -6010,56 +6064,170 @@ mod tests {
         // Tanpa saringan: cari, lalu dua baris per hasil
         // (buka, hapus entri ini).
         assert_eq!(
-            history_panel_row(0, 2, false),
+            history_panel_row(0, 2, 0, false),
             Some(HistoryPanelRow::Search)
         );
         assert_eq!(
-            history_panel_row(1, 2, false),
+            history_panel_row(1, 2, 0, false),
             Some(HistoryPanelRow::Open(0))
         );
         assert_eq!(
-            history_panel_row(2, 2, false),
+            history_panel_row(2, 2, 0, false),
             Some(HistoryPanelRow::Delete(0))
         );
         assert_eq!(
-            history_panel_row(3, 2, false),
+            history_panel_row(3, 2, 0, false),
             Some(HistoryPanelRow::Open(1))
         );
         assert_eq!(
-            history_panel_row(4, 2, false),
+            history_panel_row(4, 2, 0, false),
             Some(HistoryPanelRow::Delete(1))
         );
-        assert_eq!(history_panel_row(5, 2, false), None);
+        assert_eq!(history_panel_row(5, 2, 0, false), None);
         // Saringan aktif: Hapus saringan menggeser hasil.
         assert_eq!(
-            history_panel_row(1, 2, true),
+            history_panel_row(1, 2, 0, true),
             Some(HistoryPanelRow::ClearFilter)
         );
         assert_eq!(
-            history_panel_row(2, 2, true),
+            history_panel_row(2, 2, 0, true),
             Some(HistoryPanelRow::Open(0))
         );
         assert_eq!(
-            history_panel_row(3, 2, true),
+            history_panel_row(3, 2, 0, true),
             Some(HistoryPanelRow::Delete(0))
         );
         assert_eq!(
-            history_panel_row(5, 2, true),
+            history_panel_row(5, 2, 0, true),
             Some(HistoryPanelRow::Delete(1))
         );
-        assert_eq!(history_panel_row(6, 2, true), None);
+        assert_eq!(history_panel_row(6, 2, 0, true), None);
         // Kosong: satu baris kosong sesudah baris cari
         // (dan Hapus saringan bila saringan aktif).
         assert_eq!(
-            history_panel_row(1, 0, false),
+            history_panel_row(1, 0, 0, false),
             Some(HistoryPanelRow::Empty)
         );
-        assert_eq!(history_panel_row(2, 0, false), None);
+        assert_eq!(history_panel_row(2, 0, 0, false), None);
         assert_eq!(
-            history_panel_row(2, 0, true),
+            history_panel_row(2, 0, 0, true),
             Some(HistoryPanelRow::Empty)
         );
-        assert_eq!(history_panel_row(3, 0, true), None);
+        assert_eq!(history_panel_row(3, 0, 0, true), None);
+    }
+
+    #[test]
+    fn lanjut_baca_dedupe_persis_terbaru_dulu() {
+        // Urutan tersimpan lama ke baru. Alamat yang
+        // dikunjungi lagi hanya muncul sekali, di
+        // posisi kunjungan terakhirnya.
+        let entries = [
+            ("Satu", "https://satu.example/"),
+            ("Dua", "https://dua.example/"),
+            ("Satu Lagi", "https://satu.example/"),
+            ("Tiga", "https://tiga.example/"),
+            ("Dua Lagi", "https://dua.example/"),
+        ];
+        assert_eq!(continue_reading_indices(&entries), vec![4, 3, 2]);
+        // Dedupe persis per alamat: query beda, huruf
+        // besar beda, dan garis miring akhir beda
+        // adalah halaman berbeda, bukan digabung.
+        let beda = [
+            ("A", "https://a.example/artikel"),
+            ("B", "https://a.example/artikel?x=1"),
+            ("C", "https://A.example/artikel"),
+            ("D", "https://a.example/artikel/"),
+        ];
+        assert_eq!(continue_reading_indices(&beda), vec![3, 2, 1, 0]);
+        // Semua alamat sama: satu baris saja, yang
+        // terakhir.
+        let sama = [
+            ("A", "https://sama.example/"),
+            ("B", "https://sama.example/"),
+            ("C", "https://sama.example/"),
+        ];
+        assert_eq!(continue_reading_indices(&sama), vec![2]);
+    }
+
+    #[test]
+    fn lanjut_baca_batas_lima_dan_kosong() {
+        // Kosong jujur kosong: tidak ada bagian yang
+        // ditampilkan pemanggil.
+        assert!(continue_reading_indices(&[]).is_empty());
+        // Kurang dari lima tampil semua, terbaru dulu.
+        let sedikit = [
+            ("A", "https://a.example/"),
+            ("B", "https://b.example/"),
+        ];
+        assert_eq!(continue_reading_indices(&sedikit), vec![1, 0]);
+        // Lebih dari lima berbeda: tepat lima terbaru,
+        // urutan kronologis terbalik.
+        let owned: Vec<(String, String)> = (0..9)
+            .map(|i| (format!("Judul {i}"), format!("https://h{i}.example/")))
+            .collect();
+        let entries: Vec<(&str, &str)> = owned
+            .iter()
+            .map(|(t, u)| (t.as_str(), u.as_str()))
+            .collect();
+        let hasil = continue_reading_indices(&entries);
+        assert_eq!(hasil, vec![8, 7, 6, 5, 4]);
+        assert_eq!(hasil.len(), MAX_CONTINUE_READING);
+        // Duplikat di ekor tidak memakan jatah lima:
+        // halaman berbeda yang lebih lama tetap masuk.
+        let mut ekor = entries.clone();
+        ekor.push(("Ulang", "https://h8.example/"));
+        ekor.push(("Ulang Lagi", "https://h8.example/"));
+        assert_eq!(continue_reading_indices(&ekor), vec![10, 7, 6, 5, 4]);
+    }
+
+    #[test]
+    fn baris_panel_riwayat_bagian_lanjut_baca() {
+        // Tanpa saringan, 3 halaman Lanjut baca, 4
+        // hasil: cari, judul bagian, 3 baris Lanjut
+        // baca, lalu dua baris per hasil.
+        assert_eq!(
+            history_panel_row(1, 4, 3, false),
+            Some(HistoryPanelRow::ContinueHeader)
+        );
+        assert_eq!(
+            history_panel_row(2, 4, 3, false),
+            Some(HistoryPanelRow::Continue(0))
+        );
+        assert_eq!(
+            history_panel_row(4, 4, 3, false),
+            Some(HistoryPanelRow::Continue(2))
+        );
+        assert_eq!(
+            history_panel_row(5, 4, 3, false),
+            Some(HistoryPanelRow::Open(0))
+        );
+        assert_eq!(
+            history_panel_row(6, 4, 3, false),
+            Some(HistoryPanelRow::Delete(0))
+        );
+        assert_eq!(
+            history_panel_row(12, 4, 3, false),
+            Some(HistoryPanelRow::Delete(3))
+        );
+        assert_eq!(history_panel_row(13, 4, 3, false), None);
+        // Saringan aktif: bagian Lanjut baca tidak
+        // tampil walau continue_count terisi, hasil
+        // langsung sesudah Hapus saringan.
+        assert_eq!(
+            history_panel_row(1, 2, 3, true),
+            Some(HistoryPanelRow::ClearFilter)
+        );
+        assert_eq!(
+            history_panel_row(2, 2, 3, true),
+            Some(HistoryPanelRow::Open(0))
+        );
+        // Riwayat kosong: tidak ada judul bagian yang
+        // membingungkan, langsung baris kosong jujur.
+        assert_eq!(
+            history_panel_row(1, 0, 0, false),
+            Some(HistoryPanelRow::Empty)
+        );
+        assert_eq!(history_panel_row(2, 0, 0, false), None);
     }
 
     #[test]
