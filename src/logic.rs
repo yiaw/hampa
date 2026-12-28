@@ -3590,11 +3590,63 @@ pub fn validate_favicon_bytes(bytes: &[u8]) -> Option<FaviconFormat> {
     }
 }
 
-/// Kunci cache favicon: profil + origin persis (site_origin).
-/// Pemisah NUL tidak mungkin muncul di nama profil maupun
-/// origin, jadi kunci dua profil tidak pernah bertabrakan.
+/// Origin ternormalisasi buat kunci cache favicon:
+/// `skema://host:port-efektif` (masukan Pangu). Port bawaan
+/// skema ditulis eksplisit (https 443, http 80), jadi
+/// `https://a.test`, `https://a.test:443`, dan URL penuh
+/// `https://a.test/halaman` satu kunci yang sama, sedangkan
+/// skema, host, atau port non-bawaan yang beda tetap entri
+/// beda. Host huruf kecil dan titik ekor dibuang lewat
+/// site_origin; userinfo tidak pernah masuk kunci. None
+/// buat bukan http/https atau host tidak sah.
+pub fn favicon_origin_key(url: &str) -> Option<String> {
+    let origin = site_origin(url)?;
+    let (scheme, hostport) = origin.split_once("://")?;
+    let has_port = if let Some(rest) = hostport.strip_prefix('[') {
+        // IPv6 berkurung: port hanya sesudah kurung tutup.
+        rest.split_once(']')
+            .map(|(_, after)| after.starts_with(':'))
+            .unwrap_or(false)
+    } else {
+        hostport.contains(':')
+    };
+    if has_port {
+        Some(origin)
+    } else {
+        let port = if scheme == "https" { 443 } else { 80 };
+        Some(format!("{origin}:{port}"))
+    }
+}
+
+/// Kunci cache favicon: profil + origin ternormalisasi
+/// (favicon_origin_key). Pemisah NUL tidak mungkin muncul di
+/// nama profil maupun origin, jadi kunci dua profil tidak
+/// pernah bertabrakan (partisi per profil, masukan Hermod):
+/// saran dan tab hanya membaca kunci profil aktif. Masukan
+/// yang bukan URL/origin http/https sah dipakai apa adanya
+/// sebagai kunci mentah, tidak pernah cocok dengan entri
+/// yang disimpan dari origin sah.
 pub fn favicon_cache_key(profile: &str, origin: &str) -> String {
-    format!("{profile}\0{origin}")
+    let normalized = favicon_origin_key(origin).unwrap_or_else(|| origin.to_string());
+    format!("{profile}\0{normalized}")
+}
+
+/// Favicon buat satu saran alamat: hanya membaca cache
+/// memori profil aktif (peek, urutan LRU tidak berubah
+/// karena mengetik), tanpa unduh/fetch baru dan tanpa
+/// menulis cache. Belum pernah dibuka di sesi ini (atau
+/// sudah terbuang dari cache) berarti None dan pemanggil
+/// menggambar penanda netral di slot yang sama. Tab privat
+/// dan sekali pakai tidak pernah sampai sini: saran sama
+/// sekali ditahan di tab itu, jadi ikon tidak bocor
+/// (masukan Urd).
+pub fn suggestion_favicon(
+    cache: &FaviconCache,
+    profile: &str,
+    url: &str,
+) -> Option<FaviconPixels> {
+    favicon_origin_key(url)?;
+    cache.peek(&favicon_cache_key(profile, url))
 }
 
 /// Cache favicon memori saja, maks 128 entri, LRU. Hanya tab
@@ -3614,6 +3666,17 @@ impl FaviconCache {
         let pixels = entry.1.clone();
         self.entries.push(entry);
         Some(pixels)
+    }
+
+    /// Baca tanpa menyentuh urutan LRU: daftar saran alamat
+    /// membaca cache tiap ketikan dan tidak boleh membuat
+    /// ikon yang cuma disarankan jadi awet mengalahkan ikon
+    /// tab yang benar-benar dibuka.
+    pub fn peek(&self, key: &str) -> Option<FaviconPixels> {
+        self.entries
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, pixels)| pixels.clone())
     }
 
     pub fn put(&mut self, key: String, pixels: FaviconPixels) {
@@ -8326,6 +8389,68 @@ mod tests {
         assert_eq!(cache.get(&favicon_cache_key("Utama", "https://s0.test")).unwrap()[0], 3);
         cache.clear();
         assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn favicon_saran_origin_ternormalisasi_dan_partisi_profil() {
+        let px = |v: u8| std::sync::Arc::new([v; FAVICON_SIZE * FAVICON_SIZE * 4]);
+        // port efektif eksplisit: bawaan ditulis, non-bawaan tetap
+        assert_eq!(
+            favicon_origin_key("https://A.Test/halaman?x=1").as_deref(),
+            Some("https://a.test:443")
+        );
+        assert_eq!(
+            favicon_origin_key("https://a.test:443/").as_deref(),
+            Some("https://a.test:443")
+        );
+        assert_eq!(
+            favicon_origin_key("http://a.test").as_deref(),
+            Some("http://a.test:80")
+        );
+        assert_eq!(
+            favicon_origin_key("https://a.test:8443/x").as_deref(),
+            Some("https://a.test:8443")
+        );
+        assert_eq!(
+            favicon_origin_key("https://[2001:DB8::1]/x").as_deref(),
+            Some("https://[2001:db8::1]:443")
+        );
+        assert_eq!(
+            favicon_origin_key("http://[::1]:8080/x").as_deref(),
+            Some("http://[::1]:8080")
+        );
+        assert_eq!(favicon_origin_key(HOME_URL), None);
+        assert_eq!(favicon_origin_key("javascript:alert(1)"), None);
+        assert_eq!(favicon_origin_key("https://"), None);
+
+        let mut cache = FaviconCache::default();
+        // tab normal menyimpan dari origin site_origin (tanpa
+        // port bawaan); saran membaca dari URL penuh berport
+        // bawaan eksplisit: harus ketemu entri yang sama.
+        cache.put(favicon_cache_key("Utama", "https://a.test"), px(7));
+        assert_eq!(
+            suggestion_favicon(&cache, "Utama", "https://a.test:443/halaman")
+                .map(|p| p[0]),
+            Some(7)
+        );
+        // skema/port beda dan profil lain tidak ikut terbaca
+        assert!(suggestion_favicon(&cache, "Utama", "http://a.test/").is_none());
+        assert!(suggestion_favicon(&cache, "Utama", "https://a.test:8443/").is_none());
+        assert!(suggestion_favicon(&cache, "Kerja", "https://a.test/").is_none());
+        // belum dibuka sesi ini / bukan http(s): penanda netral
+        assert!(suggestion_favicon(&cache, "Utama", "https://belum.test/").is_none());
+        assert!(suggestion_favicon(&cache, "Utama", HOME_URL).is_none());
+
+        // peek saran tidak menyentuh LRU: entri tertua yang
+        // cuma disarankan tetap yang pertama terbuang.
+        let mut cache = FaviconCache::default();
+        for i in 0..FAVICON_CACHE_MAX {
+            cache.put(favicon_cache_key("Utama", &format!("https://s{i}.test")), px(1));
+        }
+        assert!(suggestion_favicon(&cache, "Utama", "https://s0.test/").is_some());
+        cache.put(favicon_cache_key("Utama", "https://baru.test"), px(2));
+        assert!(suggestion_favicon(&cache, "Utama", "https://s0.test/").is_none());
+        assert!(suggestion_favicon(&cache, "Utama", "https://s1.test/").is_some());
     }
 
     #[test]

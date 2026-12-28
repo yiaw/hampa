@@ -20,6 +20,7 @@ use windows_sys::Win32::System::Memory::{
 };
 use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
 use windows_sys::Win32::System::SystemInformation::GetLocalTime;
+use windows_sys::Win32::UI::Controls::{DRAWITEMSTRUCT, ODS_SELECTED};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetFocus, GetKeyState, SetFocus, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
 };
@@ -137,6 +138,19 @@ pub struct TabSnap {
     pub collapsed_count: Option<usize>,
 }
 
+/// Satu saran alamat siap gambar: judul, url, ter-bookmark,
+/// dan favicon 16x16 dari cache memori profil aktif bila
+/// situsnya sudah dibuka sesi ini. None berarti penanda
+/// netral garis abu-abu di slot ikon yang sama (bookmark
+/// buat bookmark, jam buat riwayat), bukan unduhan baru.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SuggestionSnap {
+    pub title: String,
+    pub url: String,
+    pub bookmarked: bool,
+    pub favicon: Option<hampa::logic::FaviconPixels>,
+}
+
 #[derive(Clone)]
 pub struct Snap {
     pub tabs: Vec<TabSnap>,
@@ -154,10 +168,11 @@ pub struct Snap {
     pub panel_rows: Vec<(String, String)>,
     pub downloads_active: usize,
     pub scale: f64,
-    /// Saran alamat (judul, url, ter-bookmark) maks 8 dari
-    /// bookmark+riwayat profil aktif, dihitung main. Kosong
-    /// di tab privat/sekali pakai dan mode cari/ganti nama.
-    pub suggestions: Vec<(String, String, bool)>,
+    /// Saran alamat maks 8 dari bookmark+riwayat profil
+    /// aktif, dihitung main sekalian favicon cache-nya.
+    /// Kosong di tab privat/sekali pakai dan mode
+    /// cari/ganti nama.
+    pub suggestions: Vec<SuggestionSnap>,
     /// Keadaan menu "Tambah ke daftar bacaan" tab aktif:
     /// "ok", "private", "sekali", "home", atau "invalid".
     /// Selain ok item menu nonaktif berlabel alasannya,
@@ -1054,6 +1069,120 @@ fn suggestion_label(title: &str, url: &str, bookmarked: bool) -> String {
     }
 }
 
+/// Penanda netral saran yang faviconnya belum ada di cache
+/// sesi ini: garis abu-abu (muted) di slot ikon tetap yang
+/// sama dengan favicon, jadi teks tidak pernah bergeser
+/// saat ikon asli muncul (masukan Bixia/Sif). Bookmark
+/// berbentuk pita bookmark, riwayat berbentuk jam, supaya
+/// penanda tidak menyiratkan situs riwayat ter-bookmark.
+/// Digambar GDI dari nol: nol unduhan, nol berkas ikon.
+unsafe fn draw_suggestion_neutral(hdc: HDC, icon: &RECT, bookmarked: bool, color: COLORREF, scale: f64) {
+    let pen = CreatePen(PS_SOLID, s(scale, 1).max(1), color);
+    let old_pen = SelectObject(hdc, pen as _);
+    let old_brush = SelectObject(hdc, GetStockObject(NULL_BRUSH) as _);
+    if bookmarked {
+        let l = icon.left + s(scale, 3);
+        let r = icon.right - s(scale, 3);
+        let t = icon.top + s(scale, 1);
+        let b = icon.bottom - s(scale, 1);
+        let mid_x = (l + r) / 2;
+        let notch_y = b - s(scale, 4);
+        let pts = [
+            windows_sys::Win32::Foundation::POINT { x: l, y: t },
+            windows_sys::Win32::Foundation::POINT { x: r, y: t },
+            windows_sys::Win32::Foundation::POINT { x: r, y: b },
+            windows_sys::Win32::Foundation::POINT { x: mid_x, y: notch_y },
+            windows_sys::Win32::Foundation::POINT { x: l, y: b },
+        ];
+        Polygon(hdc, pts.as_ptr(), pts.len() as i32);
+    } else {
+        let inset = s(scale, 1);
+        Ellipse(
+            hdc,
+            icon.left + inset,
+            icon.top + inset,
+            icon.right - inset,
+            icon.bottom - inset,
+        );
+        let cx = (icon.left + icon.right) / 2;
+        let cy = (icon.top + icon.bottom) / 2;
+        MoveToEx(hdc, cx, cy, std::ptr::null_mut());
+        LineTo(hdc, cx, icon.top + s(scale, 4));
+        MoveToEx(hdc, cx, cy, std::ptr::null_mut());
+        LineTo(hdc, icon.right - s(scale, 4), cy + s(scale, 2));
+    }
+    SelectObject(hdc, old_brush);
+    SelectObject(hdc, old_pen);
+    DeleteObject(pen as _);
+}
+
+/// Gambar satu baris saran (owner-draw LISTBOX): latar,
+/// slot ikon tetap 16x16 logis sejak awal, lalu label.
+/// Ikon adalah snapshot Arc dari cache saat daftar dibuat;
+/// panah hanya memindahkan sorotan lewat LB_SETCURSEL dan
+/// menggambar ulang baris terdampak, daftar dan ikon tidak
+/// dibangun/dicari ulang (masukan Daikoku/Sif).
+unsafe fn draw_suggestion_item(dis: *const DRAWITEMSTRUCT) {
+    if dis.is_null() {
+        return;
+    }
+    let dis = &*dis;
+    let got = SHARED.with(|cell| {
+        cell.borrow().as_ref().and_then(|sh| {
+            if dis.hwndItem != sh.list {
+                return None;
+            }
+            Some((
+                sh.snap.suggestions.get(dis.itemID as usize).cloned(),
+                sh.snap.scale,
+                sh.snap.dark,
+                sh.font,
+            ))
+        })
+    });
+    let Some((suggestion, scale, dark, font)) = got else { return };
+    let p = palette(dark);
+    let selected = dis.itemState & ODS_SELECTED != 0;
+    let (bg, fg) = if selected {
+        (GetSysColor(COLOR_HIGHLIGHT), GetSysColor(COLOR_HIGHLIGHTTEXT))
+    } else {
+        (p.field, p.fg)
+    };
+    fill(dis.hDC, &dis.rcItem, bg);
+    let Some(suggestion) = suggestion else { return };
+    let icon_size = s(scale, 16);
+    let icon = RECT {
+        left: dis.rcItem.left + s(scale, 8),
+        top: (dis.rcItem.top + dis.rcItem.bottom - icon_size) / 2,
+        right: dis.rcItem.left + s(scale, 8) + icon_size,
+        bottom: (dis.rcItem.top + dis.rcItem.bottom - icon_size) / 2 + icon_size,
+    };
+    match &suggestion.favicon {
+        Some(pixels) => draw_favicon(dis.hDC, &icon, pixels),
+        None => draw_suggestion_neutral(
+            dis.hDC,
+            &icon,
+            suggestion.bookmarked,
+            if selected { fg } else { p.muted },
+            scale,
+        ),
+    }
+    SelectObject(dis.hDC, font as _);
+    let label = suggestion_label(&suggestion.title, &suggestion.url, suggestion.bookmarked);
+    let text_rect = RECT {
+        left: icon.right + s(scale, 8),
+        right: dis.rcItem.right - s(scale, 8),
+        ..dis.rcItem
+    };
+    text(
+        dis.hDC,
+        &text_rect,
+        &label,
+        fg,
+        DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
+    );
+}
+
 /// Posisikan daftar saran tepat di bawah kolom alamat,
 /// selebar kolomnya, tinggi per item diskala. show=true
 /// menampilkannya tanpa mengambil fokus; show=false hanya
@@ -1660,6 +1789,12 @@ fn shortcut_for(vk: u32) -> Option<&'static str> {
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let old = SHARED.with(|cell| cell.borrow().as_ref().map(|sh| sh.old_proc).unwrap_or(0));
     match msg {
+        WM_DRAWITEM => {
+            // Baris daftar saran owner-draw; helper hanya
+            // menggambar bila hwndItem memang daftar saran.
+            draw_suggestion_item(lparam as *const DRAWITEMSTRUCT);
+            1
+        }
         WM_PAINT => {
             SHARED.with(|cell| {
                 if let Some(sh) = cell.borrow().as_ref() {
@@ -1954,7 +2089,7 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
                         };
                         sh.suggest_sel = sel;
                         let preview = match sel {
-                            Some(i) => sh.snap.suggestions[i].1.clone(),
+                            Some(i) => sh.snap.suggestions[i].url.clone(),
                             None => sh.suggest_query.clone(),
                         };
                         Some((sel, preview))
@@ -2033,7 +2168,7 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
                         }
                         sh.suggest_sel
                             .and_then(|i| sh.snap.suggestions.get(i))
-                            .map(|s| (sh.list, s.1.clone()))
+                            .map(|s| (sh.list, s.url.clone()))
                     })
                 });
                 if let Some((list, url)) = chosen {
@@ -2243,7 +2378,7 @@ unsafe extern "system" fn list_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
                 let url = SHARED.with(|cell| {
                     cell.borrow()
                         .as_ref()
-                        .and_then(|sh| sh.snap.suggestions.get(i).map(|s| s.1.clone()))
+                        .and_then(|sh| sh.snap.suggestions.get(i).map(|s| s.url.clone()))
                 });
                 if let Some(url) = url {
                     hide_suggestions(true);
@@ -2313,7 +2448,8 @@ pub fn install(hwnd_isize: isize, scale: f64, wake: Box<dyn Fn()>) {
             WS_EX_NOACTIVATE,
             wide("LISTBOX").as_ptr(),
             wide("").as_ptr(),
-            WS_POPUP | WS_BORDER | LBS_NOTIFY as u32 | LBS_NOINTEGRALHEIGHT as u32,
+            WS_POPUP | WS_BORDER | LBS_NOTIFY as u32 | LBS_NOINTEGRALHEIGHT as u32
+                | LBS_OWNERDRAWFIXED as u32 | LBS_HASSTRINGS as u32,
             0,
             0,
             10,
@@ -2459,8 +2595,12 @@ pub fn sync(hwnd_isize: isize, snap: Snap) {
             }
             if changed && !list.is_null() {
                 SendMessageW(list, LB_RESETCONTENT, 0, 0);
-                for (title, url, bookmarked) in &suggestions {
-                    let label = suggestion_label(title, url, *bookmarked);
+                for suggestion in &suggestions {
+                    let label = suggestion_label(
+                        &suggestion.title,
+                        &suggestion.url,
+                        suggestion.bookmarked,
+                    );
                     SendMessageW(list, LB_ADDSTRING, 0, wide(&label).as_ptr() as LPARAM);
                 }
                 SendMessageW(list, LB_SETCURSEL, usize::MAX, 0);

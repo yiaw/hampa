@@ -18,7 +18,7 @@ fn main() {
 
 #[cfg(windows)]
 mod app {
-    use crate::native::{self, Action, Panel, Snap, TabSnap, CHROME_H};
+    use crate::native::{self, Action, Panel, Snap, SuggestionSnap, TabSnap, CHROME_H};
     use hampa::logic::*;
     use hampa::store::*;
     use serde_json::Value;
@@ -1466,10 +1466,11 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
         /// yang sama berjangkar ke anak terakhir supaya
         /// urutan kliknya terjaga (Khonsu). Memori saja.
         last_new_window_child: Option<(u64, u64)>,
-        /// Saran alamat terakhir (judul, url, ter-bookmark)
-        /// buat tab `suggestions_tab`; kosong di tab privat/
+        /// Saran alamat terakhir buat tab `suggestions_tab`,
+        /// sekalian favicon snapshot cache profil aktif
+        /// (None = penanda netral); kosong di tab privat/
         /// sekali pakai, sesudah navigasi, dan ganti tab.
-        suggestions: Vec<(String, String, bool)>,
+        suggestions: Vec<SuggestionSnap>,
         suggestions_tab: Option<u64>,
         /// Kueri panel cari tab + peta baris tampil ke indeks
         /// tab asli (dan id-nya buat cek baris basi) dari
@@ -4740,15 +4741,31 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 .skip(history_skip)
                 .map(|h| (h.title.as_str(), h.url.as_str(), h.at_unix))
                 .collect();
-            self.suggestions = address_suggestions(
+            // Ikon ditempel sekali saat daftar dihitung,
+            // hanya dari cache memori profil aktif (peek,
+            // tanpa unduh/fetch dan tanpa menyentuh LRU);
+            // belum dibuka sesi ini berarti None dan native
+            // menggambar penanda netral di slot yang sama.
+            // Tab privat/sekali pakai sudah tertahan di atas,
+            // jadi ikon cache tidak pernah bocor ke sana.
+            let found = address_suggestions(
                 text,
                 &bookmarks,
                 &history,
                 MAX_ADDRESS_SUGGESTIONS,
-            )
-            .into_iter()
-            .map(|s| (s.title, s.url, s.bookmarked))
-            .collect();
+            );
+            let mut suggestions = Vec::with_capacity(found.len());
+            for s in found {
+                let favicon =
+                    suggestion_favicon(&self.favicon_cache, &self.profile, &s.url);
+                suggestions.push(SuggestionSnap {
+                    title: s.title,
+                    url: s.url,
+                    bookmarked: s.bookmarked,
+                    favicon,
+                });
+            }
+            self.suggestions = suggestions;
             self.suggestions_tab = Some(tab_id);
         }
 
@@ -9148,6 +9165,18 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 }
                 if let Some((key, pixels)) = cache_put {
                     app.favicon_cache.put(key, pixels);
+                    // Saran yang lagi tampil ikut dapat ikon
+                    // aslinya tanpa mengetik ulang; maksimal 8
+                    // baris, peek cache profil aktif saja.
+                    for suggestion in &mut app.suggestions {
+                        if suggestion.favicon.is_none() {
+                            suggestion.favicon = suggestion_favicon(
+                                &app.favicon_cache,
+                                &app.profile,
+                                &suggestion.url,
+                            );
+                        }
+                    }
                 }
             }
             UserEvent::NewWindow(url, kind, source_id) => {
