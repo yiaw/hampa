@@ -977,6 +977,204 @@ pub fn resolve_history_index(
     entries.iter().position(|e| *e == (title, url, at_unix))
 }
 
+/// Batas kata kunci saring daftar bacaan: 200 karakter
+/// pertama yang dipakai, sama seperti saring bookmark
+/// dan riwayat.
+pub const MAX_READING_SEARCH_QUERY_CHARS: usize = 200;
+
+/// Pilihan status saringan panel Daftar bacaan, memori
+/// panel saja: tidak pernah disimpan ke disk/settings,
+/// dibersihkan bareng kata kunci saat panel ditutup/
+/// diganti, profil diganti, atau Esc keluar saringan.
+/// Urutan tampilnya di bawah baris cari: Semua, Belum
+/// dibaca, Sudah dibaca (masukan Baldur).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ReadingStatusFilter {
+    #[default]
+    All,
+    Unread,
+    Read,
+}
+
+impl ReadingStatusFilter {
+    /// Semua pilihan, urutan tampilnya di panel.
+    pub const ALL: [Self; 3] = [Self::All, Self::Unread, Self::Read];
+
+    pub fn label(self, en: bool) -> &'static str {
+        match (self, en) {
+            (Self::All, false) => "Semua",
+            (Self::All, true) => "All",
+            (Self::Unread, false) => "Belum dibaca",
+            (Self::Unread, true) => "Unread",
+            (Self::Read, false) => "Sudah dibaca",
+            (Self::Read, true) => "Read",
+        }
+    }
+
+    /// Apakah entri berstatus `read` lolos pilihan ini.
+    pub fn matches(self, read: bool) -> bool {
+        match self {
+            Self::All => true,
+            Self::Unread => !read,
+            Self::Read => read,
+        }
+    }
+}
+
+/// Saring daftar bacaan profil aktif menurut kata kunci
+/// dan status, di memori saja: tiap kata (pisah spasi)
+/// harus muncul di judul, host, atau alamat entri yang
+/// sama, kata boleh cocok di bidang berbeda, aturan
+/// lipat kapital dan diakritik Latin sama persis dengan
+/// saring bookmark/riwayat (masukan Freya). Entri judul
+/// kosong tetap ketemu lewat host dan alamatnya
+/// (masukan Eir; tampilannya host+path lewat
+/// history_display_title). Kata kunci kosong/spasi saja
+/// menampilkan semua entri yang lolos status. Entri
+/// masukan urutan tersimpan terbaru dulu dan hasil
+/// mempertahankan urutan itu; urutan tersimpan tidak
+/// pernah diubah. Yang dikembalikan indeks entri asli,
+/// jadi baris hasil selalu menunjuk entri yang terlihat
+/// itu. Kata kunci dipotong 200 karakter pertama
+/// sebelum ditokenkan. Daftar bacaan memang tidak
+/// pernah berisi tab privat/sekali pakai, jadi keduanya
+/// tidak ikut saringan ini.
+pub fn filter_reading_list(
+    entries: &[(&str, &str, bool)],
+    query: &str,
+    status: ReadingStatusFilter,
+) -> Vec<usize> {
+    let capped: String = query
+        .chars()
+        .take(MAX_READING_SEARCH_QUERY_CHARS)
+        .collect();
+    let tokens: Vec<String> = capped
+        .split_whitespace()
+        .map(fold_bookmark_search_text)
+        .filter(|t| !t.is_empty())
+        .collect();
+    let mut out: Vec<usize> = Vec::new();
+    for (i, (title, url, read)) in entries.iter().enumerate() {
+        if !status.matches(*read) {
+            continue;
+        }
+        if tokens.is_empty() {
+            out.push(i);
+            continue;
+        }
+        let title_fold = fold_bookmark_search_text(title);
+        let host_fold = host_of(url)
+            .map(|h| fold_bookmark_search_text(&h))
+            .unwrap_or_default();
+        let url_fold = fold_bookmark_search_text(url);
+        if tokens.iter().all(|t| {
+            title_fold.contains(t.as_str())
+                || host_fold.contains(t.as_str())
+                || url_fold.contains(t.as_str())
+        }) {
+            out.push(i);
+        }
+    }
+    out
+}
+
+/// Arti satu baris panel Daftar bacaan: baris 0 selalu
+/// "Cari daftar bacaan", tiga baris berikutnya pilihan
+/// status Semua/Belum dibaca/Sudah dibaca, baris
+/// berikutnya "Hapus saringan" hanya selama saringan
+/// aktif (kata kunci bukan kosong/spasi saja atau
+/// status bukan Semua), lalu tiga baris per hasil
+/// (buka, tandai sudah/belum dibaca, hapus) atau satu
+/// baris kosong bila tidak ada hasil. Posisi di
+/// Open/Mark/Remove adalah posisi hasil tersaring;
+/// pemanggil memetakannya ke indeks entri asli lewat
+/// peta render yang sama.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadingPanelRow {
+    Search,
+    StatusOption(ReadingStatusFilter),
+    ClearFilter,
+    Empty,
+    Open(usize),
+    Mark(usize),
+    Remove(usize),
+}
+
+/// Petakan nomor baris panel Daftar bacaan ke artinya.
+/// `matched` jumlah hasil tersaring, `filter_active`
+/// kata kunci bukan kosong/spasi saja atau status
+/// bukan Semua. Baris di luar daftar None, kliknya
+/// tidak melakukan apa-apa.
+pub fn reading_panel_row(
+    row: usize,
+    matched: usize,
+    filter_active: bool,
+) -> Option<ReadingPanelRow> {
+    if row == 0 {
+        return Some(ReadingPanelRow::Search);
+    }
+    let mut rest = row - 1;
+    if rest < ReadingStatusFilter::ALL.len() {
+        return Some(ReadingPanelRow::StatusOption(
+            ReadingStatusFilter::ALL[rest],
+        ));
+    }
+    rest -= ReadingStatusFilter::ALL.len();
+    if filter_active {
+        if rest == 0 {
+            return Some(ReadingPanelRow::ClearFilter);
+        }
+        rest -= 1;
+    }
+    if matched == 0 {
+        return (rest == 0).then_some(ReadingPanelRow::Empty);
+    }
+    let pos = rest / 3;
+    if pos >= matched {
+        return None;
+    }
+    Some(match rest % 3 {
+        0 => ReadingPanelRow::Open(pos),
+        1 => ReadingPanelRow::Mark(pos),
+        _ => ReadingPanelRow::Remove(pos),
+    })
+}
+
+/// Tunjuk entri daftar bacaan asli dari baris hasil
+/// tersaring: indeks render terakhir dipakai hanya bila
+/// judul, alamat, waktu tambah, dan status dibacanya
+/// masih persis entri yang terlihat itu; daftar
+/// bergeser di antara render dan klik dicari empatan
+/// persisnya dan hanya diterima bila tunggal, pola
+/// hapus bookmark (masukan Khonsu). Jadi membuka,
+/// menandai, atau menghapus hasil saringan tidak
+/// pernah mengenai entri lain diam-diam, termasuk
+/// entri yang statusnya sudah berubah sesudah render.
+/// Tidak ketemu atau ganda: None, pemanggil tidak
+/// melakukan apa-apa dan daftar disegarkan render
+/// berikutnya.
+pub fn resolve_reading_index(
+    entries: &[(&str, &str, u64, bool)],
+    index: usize,
+    title: &str,
+    url: &str,
+    added_unix: u64,
+    read: bool,
+) -> Option<usize> {
+    if entries.get(index) == Some(&(title, url, added_unix, read)) {
+        return Some(index);
+    }
+    let mut found = entries
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| **e == (title, url, added_unix, read))
+        .map(|(i, _)| i);
+    match (found.next(), found.next()) {
+        (Some(i), None) => Some(i),
+        _ => None,
+    }
+}
+
 /// Angka hitungan panel dengan pemisah ribuan: titik
 /// buat Indonesia (1.483), koma buat Inggris (1,483).
 pub fn format_grouped_count(n: usize, en: bool) -> String {
@@ -7417,6 +7615,197 @@ mod tests {
             Some(HistoryPanelRow::Empty)
         );
         assert_eq!(history_panel_row(3, 0, 0, true), None);
+    }
+
+    #[test]
+    fn saring_daftar_bacaan_kata_dan_status() {
+        // Urutan tersimpan terbaru dulu; status campuran.
+        let entries = [
+            ("Café Pagi", "https://kopi.example/menu", false),
+            ("Resep Rendang", "https://dapur.example/rendang", true),
+            ("Cafe\u{301} Senja", "https://senja.example/", true),
+            ("Berita Kopi", "https://kabar.example/kopi", false),
+        ];
+        use ReadingStatusFilter::{All, Read, Unread};
+        // Kapital dan diakritik Latin diabaikan, gabungan
+        // maupun terurai, urutan tersimpan dipertahankan.
+        for query in ["cafe", "CAFE", "café", "Cafe\u{301}"] {
+            assert_eq!(filter_reading_list(&entries, query, All), vec![0, 2], "{query}");
+        }
+        // Status menyaring hasil kata yang sama.
+        assert_eq!(filter_reading_list(&entries, "cafe", Unread), vec![0]);
+        assert_eq!(filter_reading_list(&entries, "cafe", Read), vec![2]);
+        // Kata kosong/spasi saja tampil semua sesuai status.
+        for query in ["", "   \t "] {
+            assert_eq!(filter_reading_list(&entries, query, All), vec![0, 1, 2, 3]);
+            assert_eq!(filter_reading_list(&entries, query, Unread), vec![0, 3]);
+            assert_eq!(filter_reading_list(&entries, query, Read), vec![1, 2]);
+        }
+        // Semua kata harus cocok di entri yang sama, kata
+        // boleh di bidang berbeda (judul + host/alamat).
+        assert_eq!(filter_reading_list(&entries, "berita kabar", All), vec![3]);
+        assert_eq!(filter_reading_list(&entries, "kopi menu", All), vec![0]);
+        assert!(filter_reading_list(&entries, "resep kabar", All).is_empty());
+        assert!(filter_reading_list(&entries, "kopi tidakada", All).is_empty());
+        // Host saja cocok walau judul tidak mengandungnya,
+        // tapi status tetap berlaku di atasnya.
+        assert_eq!(filter_reading_list(&entries, "dapur.example", All), vec![1]);
+        assert!(filter_reading_list(&entries, "dapur.example", Unread).is_empty());
+        // Label pilihan status dua bahasa, urutan tampil.
+        assert_eq!(ReadingStatusFilter::ALL, [All, Unread, Read]);
+        assert_eq!(All.label(false), "Semua");
+        assert_eq!(Unread.label(false), "Belum dibaca");
+        assert_eq!(Read.label(false), "Sudah dibaca");
+        assert_eq!(All.label(true), "All");
+        assert_eq!(Unread.label(true), "Unread");
+        assert_eq!(Read.label(true), "Read");
+        // Kata kunci lewat 200 karakter dipotong, bukan
+        // membuat saringan gagal total.
+        let panjang = format!("berita{}", " ".repeat(300));
+        assert_eq!(filter_reading_list(&entries, &panjang, All), vec![3]);
+    }
+
+    #[test]
+    fn saring_daftar_bacaan_judul_kosong() {
+        let entries = [
+            ("", "https://contoh.id/artikel/kopi?x=1", false),
+            ("   ", "https://lain.example/", true),
+            ("Judul Ada", "https://ada.example/", false),
+        ];
+        use ReadingStatusFilter::{All, Read, Unread};
+        // Judul kosong dicari lewat host/path alamatnya
+        // dan tampil host+path tanpa skema/query.
+        assert_eq!(filter_reading_list(&entries, "contoh artikel", All), vec![0]);
+        assert_eq!(filter_reading_list(&entries, "lain", Read), vec![1]);
+        assert!(filter_reading_list(&entries, "lain", Unread).is_empty());
+        assert_eq!(
+            history_display_title("", "https://contoh.id/artikel/kopi?x=1"),
+            "contoh.id/artikel/kopi"
+        );
+        // Daftar kosong tetap kosong apa pun saringannya.
+        assert!(filter_reading_list(&[], "kopi", All).is_empty());
+        assert!(filter_reading_list(&[], "", Unread).is_empty());
+    }
+
+    #[test]
+    fn baris_panel_daftar_bacaan_dengan_cari_dan_status() {
+        use ReadingStatusFilter::{All, Read, Unread};
+        // Tanpa saringan: cari, tiga pilihan status, lalu
+        // buka/tandai/hapus per hasil.
+        assert_eq!(
+            reading_panel_row(0, 2, false),
+            Some(ReadingPanelRow::Search)
+        );
+        assert_eq!(
+            reading_panel_row(1, 2, false),
+            Some(ReadingPanelRow::StatusOption(All))
+        );
+        assert_eq!(
+            reading_panel_row(2, 2, false),
+            Some(ReadingPanelRow::StatusOption(Unread))
+        );
+        assert_eq!(
+            reading_panel_row(3, 2, false),
+            Some(ReadingPanelRow::StatusOption(Read))
+        );
+        assert_eq!(
+            reading_panel_row(4, 2, false),
+            Some(ReadingPanelRow::Open(0))
+        );
+        assert_eq!(
+            reading_panel_row(5, 2, false),
+            Some(ReadingPanelRow::Mark(0))
+        );
+        assert_eq!(
+            reading_panel_row(6, 2, false),
+            Some(ReadingPanelRow::Remove(0))
+        );
+        assert_eq!(
+            reading_panel_row(9, 2, false),
+            Some(ReadingPanelRow::Remove(1))
+        );
+        assert_eq!(reading_panel_row(10, 2, false), None);
+        // Saringan aktif: Hapus saringan menggeser hasil.
+        assert_eq!(
+            reading_panel_row(4, 2, true),
+            Some(ReadingPanelRow::ClearFilter)
+        );
+        assert_eq!(
+            reading_panel_row(5, 2, true),
+            Some(ReadingPanelRow::Open(0))
+        );
+        assert_eq!(
+            reading_panel_row(10, 2, true),
+            Some(ReadingPanelRow::Remove(1))
+        );
+        assert_eq!(reading_panel_row(11, 2, true), None);
+        // Kosong: satu baris kosong sesudah pilihan status
+        // (dan Hapus saringan bila saringan aktif), pilihan
+        // status tetap bisa diklik buat keluar dari kosong.
+        assert_eq!(
+            reading_panel_row(4, 0, false),
+            Some(ReadingPanelRow::Empty)
+        );
+        assert_eq!(reading_panel_row(5, 0, false), None);
+        assert_eq!(
+            reading_panel_row(5, 0, true),
+            Some(ReadingPanelRow::Empty)
+        );
+        assert_eq!(reading_panel_row(6, 0, true), None);
+    }
+
+    #[test]
+    fn hasil_saring_menunjuk_daftar_bacaan_asli() {
+        let entries = [
+            ("Satu", "https://satu.example/", 10, false),
+            ("Dua Kopi", "https://dua.example/", 20, true),
+            ("Tiga", "https://tiga.example/", 30, false),
+        ];
+        // Indeks render yang masih persis dipakai apa adanya.
+        assert_eq!(
+            resolve_reading_index(&entries, 1, "Dua Kopi", "https://dua.example/", 20, true),
+            Some(1)
+        );
+        // Daftar bergeser sesudah render: empatan persis
+        // judul/alamat/waktu/status tetap ketemu di tempat
+        // barunya; indeks lama yang menunjuk entri lain
+        // tidak dipakai.
+        let bergeser = [
+            ("Baru", "https://baru.example/", 40, false),
+            ("Satu", "https://satu.example/", 10, false),
+            ("Dua Kopi", "https://dua.example/", 20, true),
+        ];
+        assert_eq!(
+            resolve_reading_index(&bergeser, 0, "Satu", "https://satu.example/", 10, false),
+            Some(1)
+        );
+        // Status berubah sesudah render adalah entri yang
+        // tidak lagi persis yang terlihat: tidak menebak.
+        assert_eq!(
+            resolve_reading_index(&bergeser, 2, "Dua Kopi", "https://dua.example/", 20, false),
+            None
+        );
+        // Waktu tambah beda juga bukan entri yang sama.
+        assert_eq!(
+            resolve_reading_index(&bergeser, 1, "Satu", "https://satu.example/", 99, false),
+            None
+        );
+        // Empatan persis yang ganda dan sudah bergeser
+        // ditolak, bukan ditebak salah satu.
+        let ganda = [
+            ("Sama", "https://sama.example/", 50, false),
+            ("Sama", "https://sama.example/", 50, false),
+        ];
+        assert_eq!(
+            resolve_reading_index(&ganda, 5, "Sama", "https://sama.example/", 50, false),
+            None
+        );
+        // Tapi indeks render yang masih menunjuk salah
+        // satunya persis tetap sah.
+        assert_eq!(
+            resolve_reading_index(&ganda, 1, "Sama", "https://sama.example/", 50, false),
+            Some(1)
+        );
     }
 
     #[test]

@@ -3,7 +3,7 @@ use crate::logic::{
     bookmark_dedupe_key, clean_untrusted_text, export_bookmarks_html, export_history_html,
     host_of,
     parse_bookmark_import, parse_settings, reading_list_url_ok, resolve_bookmark_index,
-    resolve_history_index, validate_bookmark_edit,
+    resolve_history_index, resolve_reading_index, validate_bookmark_edit,
     BookmarkEditError, Settings, MAX_READING_ENTRIES, MAX_READING_TITLE_CHARS,
 };
 use serde::{Deserialize, Serialize};
@@ -394,8 +394,8 @@ impl Store {
     pub fn save_history(&self) -> bool {
         write_json(&self.dir.join("history.json"), &self.history)
     }
-    pub fn save_reading_list(&self) {
-        write_json(&self.dir.join("reading-list.json"), &self.reading_list);
+    pub fn save_reading_list(&self) -> bool {
+        write_json(&self.dir.join("reading-list.json"), &self.reading_list)
     }
     pub fn save_session(&mut self) {
         self.save_session_at(now_unix(), false);
@@ -764,6 +764,77 @@ impl Store {
         entry.read = read;
         if !self.dir.as_os_str().is_empty() {
             self.save_reading_list();
+        }
+        true
+    }
+
+    /// Tandai tepat satu entri daftar bacaan yang
+    /// terlihat di panel (hasil saringan termasuk):
+    /// indeks render dipakai hanya bila judul, alamat,
+    /// waktu tambah, dan statusnya masih persis entri
+    /// itu; daftar bergeser dicari empatan persisnya
+    /// dan hanya diterima bila tunggal, pola hapus
+    /// bookmark. Target yang sudah hilang/berubah
+    /// berarti false tanpa mengubah apa pun. Sukses
+    /// hanya diklaim sesudah berkas daftar bacaan
+    /// profil ini tertulis: gagal menulis memulihkan
+    /// status di memori dan mengembalikan false.
+    pub fn set_reading_read_exact(
+        &mut self,
+        index: usize,
+        title: &str,
+        url: &str,
+        added_unix: u64,
+        read: bool,
+        new_read: bool,
+    ) -> bool {
+        let refs: Vec<(&str, &str, u64, bool)> = self
+            .reading_list
+            .iter()
+            .map(|e| (e.title.as_str(), e.url.as_str(), e.added_unix, e.read))
+            .collect();
+        let Some(pos) =
+            resolve_reading_index(&refs, index, title, url, added_unix, read)
+        else {
+            return false;
+        };
+        self.reading_list[pos].read = new_read;
+        if !self.dir.as_os_str().is_empty() && !self.save_reading_list() {
+            self.reading_list[pos].read = read;
+            return false;
+        }
+        true
+    }
+
+    /// Hapus tepat satu entri daftar bacaan yang
+    /// terlihat di panel (hasil saringan termasuk),
+    /// identitas persis yang sama dengan
+    /// set_reading_read_exact: daftar bergeser tidak
+    /// menghapus entri lain, target hilang/berubah
+    /// berarti false tanpa mengubah apa pun, dan gagal
+    /// menulis memulihkan entri di memori.
+    pub fn remove_reading_exact(
+        &mut self,
+        index: usize,
+        title: &str,
+        url: &str,
+        added_unix: u64,
+        read: bool,
+    ) -> bool {
+        let refs: Vec<(&str, &str, u64, bool)> = self
+            .reading_list
+            .iter()
+            .map(|e| (e.title.as_str(), e.url.as_str(), e.added_unix, e.read))
+            .collect();
+        let Some(pos) =
+            resolve_reading_index(&refs, index, title, url, added_unix, read)
+        else {
+            return false;
+        };
+        let removed = self.reading_list.remove(pos);
+        if !self.dir.as_os_str().is_empty() && !self.save_reading_list() {
+            self.reading_list.insert(pos, removed);
+            return false;
         }
         true
     }
@@ -1241,6 +1312,60 @@ mod tests {
             AddReading::Added
         );
         assert_eq!(s.reading_list.len(), 3);
+    }
+
+    #[test]
+    fn daftar_bacaan_tandai_hapus_persis_hasil_saringan() {
+        let mut s = Store::default();
+        assert_eq!(s.add_reading("Satu Kopi", "https://satu.example/a", 10), AddReading::Added);
+        assert_eq!(s.add_reading("Dua", "https://dua.example/b", 20), AddReading::Added);
+        assert_eq!(s.add_reading("Tiga Kopi", "https://tiga.example/c", 30), AddReading::Added);
+        // Urutan tersimpan terbaru dulu: Tiga, Dua, Satu.
+        // Indeks render basi (0 menunjuk Tiga) dengan
+        // identitas Satu: yang ditandai Satu persis,
+        // bukan entri di posisi render lama.
+        assert!(s.set_reading_read_exact(
+            0,
+            "Satu Kopi",
+            "https://satu.example/a",
+            10,
+            false,
+            true,
+        ));
+        assert!(s.reading_list[2].read);
+        assert!(!s.reading_list[0].read);
+        // Status yang sudah berubah tidak cocok lagi:
+        // klik basi tidak membalik status diam-diam.
+        assert!(!s.set_reading_read_exact(
+            2,
+            "Satu Kopi",
+            "https://satu.example/a",
+            10,
+            false,
+            false,
+        ));
+        assert!(s.reading_list[2].read);
+        // Hapus persis: identitas Dua dari indeks basi
+        // hanya menghilangkan Dua, sisanya utuh urutannya.
+        assert!(s.remove_reading_exact(
+            0,
+            "Dua",
+            "https://dua.example/b",
+            20,
+            false,
+        ));
+        assert_eq!(s.reading_list.len(), 2);
+        assert_eq!(s.reading_list[0].title, "Tiga Kopi");
+        assert_eq!(s.reading_list[1].title, "Satu Kopi");
+        // Target sudah hilang: false, tidak ada yang berubah.
+        assert!(!s.remove_reading_exact(
+            0,
+            "Dua",
+            "https://dua.example/b",
+            20,
+            false,
+        ));
+        assert_eq!(s.reading_list.len(), 2);
     }
 
     #[test]

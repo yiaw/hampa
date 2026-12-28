@@ -1591,6 +1591,22 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
         /// riwayat dan dihitung ulang tiap render panel.
         history_continue_indices: Vec<usize>,
         history_continue_keys: Vec<(String, String, u64)>,
+        /// Saring daftar bacaan panel Daftar bacaan:
+        /// kata kunci, pilihan status Semua/Belum
+        /// dibaca/Sudah dibaca, apakah kolom alamat
+        /// sedang jadi kolom cari, dan peta posisi hasil
+        /// render terakhir ke indeks entri asli + empatan
+        /// judul/alamat/waktu/status yang terlihat buat
+        /// cek baris basi. Memori panel saja: tidak
+        /// pernah masuk disk/log/sesi/saran alamat,
+        /// dibersihkan saat panel ditutup/diganti, profil
+        /// diganti, dan Esc keluar saringan (masukan
+        /// Bragi). Saringan tetap berlaku sesudah Enter.
+        reading_search_query: String,
+        reading_search_active: bool,
+        reading_status_filter: ReadingStatusFilter,
+        reading_search_indices: Vec<usize>,
+        reading_search_keys: Vec<(String, String, u64, bool)>,
         /// Konfirmasi hapus satu entri riwayat yang
         /// sedang dipersenjatai: (indeks asli, judul,
         /// alamat, waktu) entri yang terlihat. Klik
@@ -3323,6 +3339,15 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             native::end_history_search();
         }
 
+        fn clear_reading_search(&mut self) {
+            self.reading_search_query.clear();
+            self.reading_search_active = false;
+            self.reading_status_filter = ReadingStatusFilter::All;
+            self.reading_search_indices.clear();
+            self.reading_search_keys.clear();
+            native::end_reading_search();
+        }
+
         fn clear_reader(&mut self) {
             self.reader_doc = None;
             self.reader_tab = None;
@@ -3349,6 +3374,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 self.clear_tab_search();
                 self.clear_bookmark_search();
                 self.clear_history_search();
+                self.clear_reading_search();
             }
             if self.panel == Panel::Reader && panel != Panel::Reader {
                 self.clear_reader();
@@ -3389,6 +3415,15 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 // memori; tidak pernah dibawa antar panel.
                 self.clear_history_search();
             }
+            if self.panel != panel
+                && (self.panel == Panel::ReadingList || panel == Panel::ReadingList)
+            {
+                // Masuk panel Daftar bacaan mulai tanpa
+                // saringan kata kunci/status, keluar panel
+                // saringan dibersihkan dari memori; tidak
+                // pernah dibawa antar panel/profil.
+                self.clear_reading_search();
+            }
             self.panel = panel;
         }
 
@@ -3407,6 +3442,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             self.clear_tab_search();
             self.clear_bookmark_search();
             self.clear_history_search();
+            self.clear_reading_search();
             self.clear_suggestions();
             let Some(tab) = self.tabs.get(self.active) else {
                 self.reader_unavailable = true;
@@ -3490,6 +3526,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             self.clear_tab_search();
             self.clear_bookmark_search();
             self.clear_history_search();
+            self.clear_reading_search();
             self.clear_suggestions();
             self.clear_reader();
             let Some(tab) = self.tabs.get(self.active) else {
@@ -3622,6 +3659,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             self.clear_tab_search();
             self.clear_bookmark_search();
             self.clear_history_search();
+            self.clear_reading_search();
             self.clear_suggestions();
             self.clear_reader();
             self.clear_site_info();
@@ -3785,6 +3823,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             self.clear_tab_search();
             self.clear_bookmark_search();
             self.clear_history_search();
+            self.clear_reading_search();
             self.clear_suggestions();
             self.clear_reader();
             self.clear_site_info();
@@ -3792,11 +3831,43 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             native::focus_main(self.hwnd);
         }
 
-        /// Klik baris panel daftar bacaan. Baris 0 info;
-        /// sesudahnya tiga baris per entri: judul membuka
-        /// di tab aktif (URL divalidasi ulang, status
-        /// dibaca TIDAK berubah otomatis), lalu tandai
-        /// sudah/belum dibaca manual, lalu hapus entri.
+        /// Apakah saringan daftar bacaan sedang aktif:
+        /// kata kunci bukan kosong/spasi saja atau status
+        /// bukan Semua.
+        fn reading_filter_active(&self) -> bool {
+            !self.reading_search_query.trim().is_empty()
+                || self.reading_status_filter != ReadingStatusFilter::All
+        }
+
+        /// Klik baris panel daftar bacaan: baris 0 "Cari
+        /// daftar bacaan" mengubah kolom alamat jadi
+        /// kolom cari (ketikan menyaring langsung, Enter
+        /// selesai, Esc keluar saringan), tiga baris
+        /// berikutnya pilihan status Semua/Belum dibaca/
+        /// Sudah dibaca di bawahnya (masukan Baldur),
+        /// baris "Hapus saringan" selama saringan aktif,
+        /// lalu tiga baris per hasil (judul membuka di
+        /// tab aktif, tandai sudah/belum dibaca manual,
+        /// hapus entri). Tanpa shortcut baru, nol
+        /// proses/renderer/fetch baru: saringan hanya
+        /// daftar bacaan profil aktif di memori, dan tab
+        /// privat/sekali pakai memang tidak pernah masuk
+        /// daftar itu. Baris hasil dipetakan ke indeks
+        /// entri asli render terakhir dan empatan
+        /// judul/alamat/waktu/statusnya dicek, jadi
+        /// membuka, menandai, atau menghapus hasil
+        /// tersaring selalu mengenai entri yang terlihat
+        /// itu walau daftar bergeser (masukan Khonsu);
+        /// target hilang/berubah tidak melakukan apa-apa
+        /// selain daftar disegarkan render berikutnya,
+        /// gagal simpan jujur gagal. Membuka tidak pernah
+        /// mengubah status dibaca dan alamat divalidasi
+        /// ulang sebelum navigasi. Klik pilihan status,
+        /// tandai, dan hapus selama kolom cari memegang
+        /// kolom alamat mengembalikan fokus ke kolom itu
+        /// tanpa mengubah kata kuncinya (masukan Hathor);
+        /// sesudah Enter selesai mengetik klik panel
+        /// tidak merebut fokus kembali.
         fn click_reading_row(
             &mut self,
             window: &tao::window::Window,
@@ -3804,43 +3875,144 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             w: f64,
             h: f64,
         ) {
-            let Some(rest) = row.checked_sub(1) else {
+            let en = self.store.settings.lang == "en";
+            let Some(kind) = reading_panel_row(
+                row,
+                self.reading_search_indices.len(),
+                self.reading_filter_active(),
+            ) else {
                 return;
             };
-            let (index, action) = (rest / 3, rest % 3);
-            let Some(entry) = self.store.reading_list.get(index).cloned() else {
-                return;
-            };
-            match action {
-                0 => {
-                    if reading_list_url_ok(&entry.url) {
-                        // Skema huruf besar (edit tangan) tetap
-                        // dibuka sebagai alamat, bukan pencarian:
-                        // normalisasi kolom alamat hanya mengenal
-                        // http:// dan https:// huruf kecil.
-                        let url = match entry.url.split_once("://") {
-                            Some((scheme, rest)) => {
-                                format!("{}://{rest}", scheme.to_ascii_lowercase())
-                            }
-                            None => entry.url.clone(),
-                        };
-                        self.navigate_active(window, &url, w, h);
-                    } else {
-                        native::show_toast(
-                            self.hwnd,
-                            if self.store.settings.lang == "en" {
-                                "This link cannot be opened"
-                            } else {
-                                "Tautan ini tidak bisa dibuka"
-                            },
-                        );
+            match kind {
+                ReadingPanelRow::Search => {
+                    self.clear_suggestions();
+                    self.reading_search_active = true;
+                    let query = self.reading_search_query.clone();
+                    native::begin_reading_search(&query);
+                }
+                ReadingPanelRow::StatusOption(status) => {
+                    self.clear_suggestions();
+                    self.reading_status_filter = status;
+                    if self.reading_search_active {
+                        native::focus_reading_search();
                     }
                 }
-                1 => {
-                    self.store.set_reading_read(&entry.url, !entry.read);
+                ReadingPanelRow::ClearFilter => {
+                    // Kembali daftar penuh tanpa navigasi
+                    // dan tanpa mengubah daftar bacaan
+                    // apa pun; kata kunci dan status
+                    // dibersihkan dari memori panel.
+                    self.clear_reading_search();
                 }
-                _ => {
-                    self.store.remove_reading(&entry.url);
+                ReadingPanelRow::Empty => {
+                    if self.reading_search_active {
+                        native::focus_reading_search();
+                    }
+                }
+                ReadingPanelRow::Open(pos)
+                | ReadingPanelRow::Mark(pos)
+                | ReadingPanelRow::Remove(pos) => {
+                    let (Some(&index), Some((title, url, added_unix, read))) = (
+                        self.reading_search_indices.get(pos),
+                        self.reading_search_keys.get(pos).cloned(),
+                    ) else {
+                        return;
+                    };
+                    let refs: Vec<(&str, &str, u64, bool)> = self
+                        .store
+                        .reading_list
+                        .iter()
+                        .map(|e| {
+                            (e.title.as_str(), e.url.as_str(), e.added_unix, e.read)
+                        })
+                        .collect();
+                    let Some(index) = resolve_reading_index(
+                        &refs, index, &title, &url, added_unix, read,
+                    ) else {
+                        if self.reading_search_active {
+                            native::focus_reading_search();
+                        }
+                        return;
+                    };
+                    let entry = self.store.reading_list[index].clone();
+                    match kind {
+                        ReadingPanelRow::Open(_) => {
+                            if reading_list_url_ok(&entry.url) {
+                                // Skema huruf besar (edit tangan)
+                                // tetap dibuka sebagai alamat,
+                                // bukan pencarian: normalisasi
+                                // kolom alamat hanya mengenal
+                                // http:// dan https:// huruf
+                                // kecil. Navigasi menutup panel
+                                // dan membersihkan saringan.
+                                let url = match entry.url.split_once("://") {
+                                    Some((scheme, rest)) => format!(
+                                        "{}://{rest}",
+                                        scheme.to_ascii_lowercase()
+                                    ),
+                                    None => entry.url.clone(),
+                                };
+                                self.navigate_active(window, &url, w, h);
+                            } else {
+                                native::show_toast(
+                                    self.hwnd,
+                                    if en {
+                                        "This link cannot be opened"
+                                    } else {
+                                        "Tautan ini tidak bisa dibuka"
+                                    },
+                                );
+                                if self.reading_search_active {
+                                    native::focus_reading_search();
+                                }
+                            }
+                        }
+                        ReadingPanelRow::Mark(_) => {
+                            let ok = self.store.set_reading_read_exact(
+                                index,
+                                &title,
+                                &url,
+                                added_unix,
+                                read,
+                                !read,
+                            );
+                            if !ok {
+                                native::show_toast(
+                                    self.hwnd,
+                                    if en {
+                                        "Failed to update reading list."
+                                    } else {
+                                        "Gagal memperbarui daftar bacaan."
+                                    },
+                                );
+                            }
+                            if self.reading_search_active {
+                                native::focus_reading_search();
+                            }
+                        }
+                        _ => {
+                            let ok = self.store.remove_reading_exact(
+                                index,
+                                &title,
+                                &url,
+                                added_unix,
+                                read,
+                            );
+                            if !ok {
+                                native::show_toast(
+                                    self.hwnd,
+                                    if en {
+                                        "Failed to remove from reading list."
+                                    } else {
+                                        "Gagal menghapus dari daftar bacaan."
+                                    },
+                                );
+                            }
+                            if self.reading_search_active {
+                                native::focus_reading_search();
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -3862,6 +4034,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             self.clear_tab_search();
             self.clear_bookmark_search();
             self.clear_history_search();
+            self.clear_reading_search();
             self.clear_suggestions();
             // Panel tertutup dan halaman tampil lagi sebelum
             // script jalan, biar video yang dipilih memang
@@ -4607,6 +4780,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             self.clear_tab_search();
             self.clear_bookmark_search();
             self.clear_history_search();
+            self.clear_reading_search();
             self.clear_reader();
             self.clear_site_info();
             self.panel = Panel::Tabs;
@@ -4707,6 +4881,20 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 // dipersenjatai.
                 self.history_delete_confirm = None;
                 self.history_export_confirm = false;
+                self.clear_suggestions();
+                return;
+            }
+            // Kolom cari daftar bacaan: ketikan menyaring
+            // panel Daftar bacaan profil aktif di memori
+            // (bareng pilihan statusnya), bukan saran
+            // alamat dan tidak pernah menavigasi/mencari
+            // internet. Kata kunci maks 200 karakter dan
+            // hanya di memori panel.
+            if self.panel == Panel::ReadingList && self.reading_search_active {
+                self.reading_search_query = text
+                    .chars()
+                    .take(MAX_READING_SEARCH_QUERY_CHARS)
+                    .collect();
                 self.clear_suggestions();
                 return;
             }
@@ -4883,6 +5071,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             self.store.bookmark_tabs(&tabs);
             self.clear_bookmark_search();
             self.clear_history_search();
+            self.clear_reading_search();
             self.set_panel(Panel::Bookmarks);
         }
 
@@ -7829,44 +8018,179 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                     (title, rows)
                 }
                 Panel::ReadingList => {
-                    // Terbaru dulu. Baris info, lalu tiga
-                    // baris per entri (buka/tandai/hapus,
-                    // lihat click_reading_row). Judul dan
-                    // URL teks polos: "&" digandakan supaya
-                    // DrawText tidak menjadikannya penanda
-                    // mnemonik, judul sudah terpotong 300
-                    // karakter saat disimpan.
+                    // Terbaru dulu. Baris "Cari daftar
+                    // bacaan", tiga pilihan status di
+                    // bawahnya, baris "Hapus saringan"
+                    // selama saringan aktif, lalu tiga
+                    // baris per hasil (buka/tandai/hapus,
+                    // lihat click_reading_row) atau satu
+                    // baris kosong. Saringan kata kunci +
+                    // status hanya daftar bacaan profil
+                    // aktif di memori: urutan tersimpan
+                    // tidak berubah, hitungan hasil teks
+                    // jujur ("{n} hasil", bukan warna saja,
+                    // masukan Hathor), dan label daftar
+                    // kosong beda dari hasil saringan
+                    // kosong (masukan Eir). Peta posisi
+                    // hasil ke indeks asli + empatan
+                    // judul/alamat/waktu/status disimpan
+                    // buat klik render ini. Judul kosong
+                    // tampil host+path alamatnya. Judul
+                    // panel jadi petunjuk kolom cari selama
+                    // kolom itu jalan. Teks polos: "&"
+                    // digandakan supaya DrawText tidak
+                    // menjadikannya penanda mnemonik.
                     let plain = |t: &str| t.replace('&', "&&");
+                    let title = match (self.reading_search_active, en) {
+                        (true, true) => {
+                            "Search reading list \u{b7} Type a reading title or address \u{b7} Enter Done \u{b7} Esc Clear filter".into()
+                        }
+                        (true, false) => {
+                            "Cari daftar bacaan \u{b7} Ketik judul atau alamat bacaan \u{b7} Enter Selesai \u{b7} Esc Hapus saringan".into()
+                        }
+                        (false, true) => "Reading list".into(),
+                        (false, false) => "Daftar bacaan".into(),
+                    };
+                    let refs: Vec<(&str, &str, bool)> = self
+                        .store
+                        .reading_list
+                        .iter()
+                        .map(|e| (e.title.as_str(), e.url.as_str(), e.read))
+                        .collect();
+                    let matched = filter_reading_list(
+                        &refs,
+                        &self.reading_search_query,
+                        self.reading_status_filter,
+                    );
+                    self.reading_search_indices = matched.clone();
+                    self.reading_search_keys = matched
+                        .iter()
+                        .map(|i| {
+                            let e = &self.store.reading_list[*i];
+                            (e.title.clone(), e.url.clone(), e.added_unix, e.read)
+                        })
+                        .collect();
                     let total = self.store.reading_list.len();
-                    let unread = self.store.reading_list.iter().filter(|e| !e.read).count();
-                    let title = if en { "Reading list" } else { "Daftar bacaan" }.into();
-                    let mut rows: Vec<(String, String)> = vec![(
+                    let unread =
+                        self.store.reading_list.iter().filter(|e| !e.read).count();
+                    let read_count = total - unread;
+                    let filter_active = self.reading_filter_active();
+                    let count = if en {
+                        format!(
+                            "{} {} \u{b7} {total} saved \u{b7} {unread} unread",
+                            matched.len(),
+                            if matched.len() == 1 { "result" } else { "results" }
+                        )
+                    } else {
+                        format!(
+                            "{} hasil \u{b7} {total} tersimpan \u{b7} {unread} belum dibaca",
+                            matched.len()
+                        )
+                    };
+                    let mut rows: Vec<(String, String)> = Vec::new();
+                    rows.push((
                         if en {
-                            format!("{total} saved · {unread} unread")
+                            "Search reading list".into()
                         } else {
-                            format!("{total} tersimpan · {unread} belum dibaca")
+                            "Cari daftar bacaan".into()
                         },
-                        if en {
-                            "Click a title to open it in this tab; mark read manually, opening never marks it".into()
+                        if !self.reading_search_query.trim().is_empty() {
+                            format!(
+                                "\u{201c}{}\u{201d} \u{b7} {count}",
+                                plain(self.reading_search_query.trim())
+                            )
+                        } else if en {
+                            format!("Type a reading title or address \u{b7} {count}")
                         } else {
-                            "Klik judul membuka di tab ini; tandai dibaca manual, membuka tidak menandai".into()
+                            format!("Ketik judul atau alamat bacaan \u{b7} {count}")
                         },
-                    )];
-                    if total == 0 {
+                    ));
+                    for status in ReadingStatusFilter::ALL {
+                        let active = status == self.reading_status_filter;
+                        let n = match status {
+                            ReadingStatusFilter::All => total,
+                            ReadingStatusFilter::Unread => unread,
+                            ReadingStatusFilter::Read => read_count,
+                        };
                         rows.push((
-                            if en {
-                                "Nothing saved yet".into()
+                            format!(
+                                "{} {} \u{b7} {n}",
+                                if active { "\u{25cf}" } else { "\u{25cb}" },
+                                status.label(en)
+                            ),
+                            if active {
+                                if en {
+                                    "Active choice".into()
+                                } else {
+                                    "Pilihan aktif".into()
+                                }
+                            } else if en {
+                                "Click to use".into()
                             } else {
-                                "Belum ada bacaan tersimpan".into()
-                            },
-                            if en {
-                                "Use Add to reading list in the menu on a page".into()
-                            } else {
-                                "Pakai Tambah ke daftar bacaan di menu saat membuka halaman".into()
+                                "Klik buat memakai".into()
                             },
                         ));
                     }
-                    for entry in &self.store.reading_list {
+                    if filter_active {
+                        rows.push((
+                            if en {
+                                "Clear filter".into()
+                            } else {
+                                "Hapus saringan".into()
+                            },
+                            count.clone(),
+                        ));
+                    }
+                    if matched.is_empty() {
+                        rows.push(if total == 0 {
+                            (
+                                if en {
+                                    "Nothing saved yet".into()
+                                } else {
+                                    "Belum ada bacaan tersimpan".into()
+                                },
+                                if en {
+                                    "Use Add to reading list in the menu on a page".into()
+                                } else {
+                                    "Pakai Tambah ke daftar bacaan di menu saat membuka halaman".into()
+                                },
+                            )
+                        } else if !self.reading_search_query.trim().is_empty() {
+                            (
+                                if en {
+                                    format!(
+                                        "No results for \u{201c}{}\u{201d}",
+                                        plain(self.reading_search_query.trim())
+                                    )
+                                } else {
+                                    format!(
+                                        "Tidak ada hasil untuk \u{201c}{}\u{201d}",
+                                        plain(self.reading_search_query.trim())
+                                    )
+                                },
+                                count,
+                            )
+                        } else {
+                            (
+                                if en {
+                                    format!(
+                                        "No results for status {}",
+                                        self.reading_status_filter.label(en)
+                                    )
+                                } else {
+                                    format!(
+                                        "Tidak ada hasil untuk status {}",
+                                        self.reading_status_filter.label(en)
+                                    )
+                                },
+                                count,
+                            )
+                        });
+                    }
+                    for i in &matched {
+                        let entry = &self.store.reading_list[*i];
+                        let display_title =
+                            history_display_title(&entry.title, &entry.url);
                         let status = match (entry.read, en) {
                             (true, true) => "Read",
                             (true, false) => "Sudah dibaca",
@@ -7874,21 +8198,25 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                             (false, false) => "Belum dibaca",
                         };
                         let date = format_unix_date(entry.added_unix as i64)
-                            .map(|d| format!(" · {d}"))
+                            .map(|d| format!(" \u{b7} {d}"))
                             .unwrap_or_default();
                         rows.push((
-                            plain(&entry.title),
-                            plain(&format!("{status}{date} · {}", entry.url)),
+                            plain(&display_title),
+                            plain(&format!("{status}{date} \u{b7} {}", entry.url)),
                         ));
                         rows.push((
                             if entry.read {
-                                if en { "Mark as unread".into() } else { "Tandai belum dibaca".into() }
+                                if en {
+                                    "Mark as unread".into()
+                                } else {
+                                    "Tandai belum dibaca".into()
+                                }
                             } else if en {
                                 "Mark as read".into()
                             } else {
                                 "Tandai sudah dibaca".into()
                             },
-                            plain(&entry.title),
+                            plain(&display_title),
                         ));
                         rows.push((
                             if en {
@@ -7981,12 +8309,13 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
 
         fn cycle_setting(&mut self, row: usize) {
             if row == 8 {
-                // Ganti profil: saringan bookmark dan
-                // riwayat profil lama tidak dibawa (berlaku
+                // Ganti profil: saringan bookmark, riwayat,
+                // dan daftar bacaan profil lama tidak dibawa (berlaku
                 // sesudah restart, kueri memang hanya di
                 // memori).
                 self.clear_bookmark_search();
                 self.clear_history_search();
+                self.clear_reading_search();
             }
             let mut apply_autofill = false;
             let s = &mut self.store.settings;
@@ -8637,6 +8966,11 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             history_search_keys: Vec::new(),
             history_continue_indices: Vec::new(),
             history_continue_keys: Vec::new(),
+            reading_search_query: String::new(),
+            reading_search_active: false,
+            reading_status_filter: ReadingStatusFilter::All,
+            reading_search_indices: Vec::new(),
+            reading_search_keys: Vec::new(),
             history_delete_confirm: None,
             history_export_confirm: false,
             bookmark_delete_confirm: None,
@@ -9071,6 +9405,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                     app.clear_tab_search();
                     app.clear_bookmark_search();
                     app.clear_history_search();
+                    app.clear_reading_search();
                     app.clear_reader();
                     app.clear_site_info();
                     app.panel = Panel::PermissionAsk;
@@ -9514,6 +9849,32 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 _ => app.clear_history_search(),
             }
         }
+        // Sama buat kolom cari daftar bacaan: ketikan,
+        // klik baris panel (cari/pilihan status/hapus
+        // saringan/buka/tandai/hapus hasil), Enter
+        // selesai, dan Esc keluar saringan diteruskan;
+        // Esc jendela utama juga hanya keluar saringan;
+        // aksi lain apa pun membersihkan saringan dulu
+        // baru jalan, jadi kueri tidak pernah tertinggal
+        // jadi alamat.
+        if app.reading_search_active {
+            match &action {
+                Action::AddressEdited(_)
+                | Action::PanelRow(_)
+                | Action::ReadingSearchApply
+                | Action::ReadingSearchCancel => {}
+                Action::Shortcut(a) if a == "stop" => {
+                    app.clear_reading_search();
+                    return;
+                }
+                Action::Navigate(_) => {
+                    app.reading_search_active = false;
+                    native::end_reading_search();
+                    return;
+                }
+                _ => app.clear_reading_search(),
+            }
+        }
         // Konfirmasi ekspor riwayat yang dipersenjatai:
         // Esc hanya membatalkannya (panel dan saringan
         // tetap), klik kedua tombol ekspor meneruskannya
@@ -9615,6 +9976,15 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 native::end_history_search();
             }
             Action::HistorySearchCancel => app.clear_history_search(),
+            Action::ReadingSearchApply => {
+                // Selesai mengetik: saringan kata kunci +
+                // status tetap berlaku, panel tetap
+                // terbuka, kolom alamat kembali ke URL
+                // tab aktif.
+                app.reading_search_active = false;
+                native::end_reading_search();
+            }
+            Action::ReadingSearchCancel => app.clear_reading_search(),
             Action::AddressEdited(text) => app.address_edited(&text),
         }
     }
@@ -9675,6 +10045,16 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             }
             return;
         }
+        // Kolom cari daftar bacaan memegang kolom
+        // alamat: shortcut halaman/menu tidak
+        // merebutnya. Esc hanya keluar saringan, panel
+        // kembali penuh.
+        if app.reading_search_active {
+            if action == "stop" {
+                app.clear_reading_search();
+            }
+            return;
+        }
         // Esc saat konfirmasi ekspor riwayat
         // dipersenjatai hanya membatalkannya; panel dan
         // saringan tetap, tidak ada yang diekspor.
@@ -9703,6 +10083,17 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             && !app.bookmark_search_query.trim().is_empty()
         {
             app.clear_bookmark_search();
+            return;
+        }
+        // Saringan daftar bacaan masih berlaku sesudah
+        // Enter (kata kunci atau status bukan Semua):
+        // satu Esc keluar saringan dulu (panel tetap
+        // terbuka), Esc berikutnya menutup panel.
+        if action == "stop"
+            && app.panel == Panel::ReadingList
+            && app.reading_filter_active()
+        {
+            app.clear_reading_search();
             return;
         }
         if let Some(q) = action.strip_prefix("findq:") {
