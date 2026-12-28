@@ -2536,6 +2536,60 @@ pub fn pinned_partition_order(pinned: &[bool]) -> Vec<usize> {
 /// masuk, dan restart mengosongkannya.
 pub const MAX_CLOSED_TABS: usize = 25;
 
+/// Batas tumpukan grup tertutup yang bisa dipulihkan utuh
+/// (Pangu 28 Des 19.01: maks 10 grup). Sama seperti tab
+/// tertutup: memori sesi saja, tidak ke disk/log/sinkron
+/// (Bastet; beda usul Frigg bertahan restart ditolak demi
+/// privasi dan konsistensi tumpukan tab tertutup), restart
+/// mengosongkannya, tab privat/sekali pakai tidak masuk.
+pub const MAX_CLOSED_GROUPS: usize = 10;
+
+/// Nama grup hasil pulihan: nama asal dipertahankan, kecuali
+/// grup terbuka sudah memakai nama itu, maka akhiran
+/// "(pulihan)"/"(restored)" (Agni) supaya tidak gabung atau
+/// menimpa grup yang masih terbuka. Akhiran berulang bila
+/// nama berakhiran pun sudah dipakai.
+pub fn restored_group_name(existing: &[String], name: &str, en: bool) -> String {
+    if !existing.iter().any(|g| g == name) {
+        return name.to_string();
+    }
+    let suffix = if en { " (restored)" } else { " (pulihan)" };
+    let mut candidate = format!("{name}{suffix}");
+    while existing.iter().any(|g| g == &candidate) {
+        candidate.push_str(suffix);
+    }
+    candidate
+}
+
+/// Label menu pulihkan grup tertutup (Bixia/Fengbo): menu
+/// saja tanpa shortcut baru, menyebut nama grup dan jumlah
+/// tab persis; kosong berarti tidak ada yang bisa
+/// dipulihkan, label jujur dan item nonaktif.
+pub fn restore_closed_group_label(name: &str, count: usize, en: bool) -> String {
+    if count == 0 {
+        return if en {
+            "Restore closed group (none)".into()
+        } else {
+            "Pulihkan grup tertutup (tidak ada)".into()
+        };
+    }
+    if en {
+        format!("Restore closed group \u{201c}{name}\u{201d} ({count} tabs)")
+    } else {
+        format!("Pulihkan grup tertutup \u{201c}{name}\u{201d} ({count} tab)")
+    }
+}
+
+/// Toast sesudah grup dipulihkan (Bixia): nama hasil akhir
+/// dan jumlah tab yang benar-benar dipulihkan.
+pub fn restored_group_toast(name: &str, count: usize, en: bool) -> String {
+    if en {
+        format!("Group \u{201c}{name}\u{201d} restored \u{b7} {count} tab(s)")
+    } else {
+        format!("Grup \u{201c}{name}\u{201d} dipulihkan \u{b7} {count} tab")
+    }
+}
+
 /// Tab yang boleh masuk tumpukan pulih: hanya tab normal bukan
 /// beranda. Privat/sekali pakai ditolak supaya URL-nya tidak
 /// tertinggal di mana pun sesudah ditutup.
@@ -6880,6 +6934,28 @@ mod tests {
         assert_eq!(group_join_index(&groups, 1, "Grup 1"), 2);
         assert_eq!(group_join_index(&groups, 1, "Grup 9"), 1);
         assert_eq!(group_join_index(&groups, 2, "Grup 1"), 2);
+        // pulihkan grup tertutup: nama asal, bentrok akhiran
+        assert_eq!(restored_group_name(&[], "Kerja", false), "Kerja");
+        assert_eq!(
+            restored_group_name(&["Kerja".into()], "Kerja", false),
+            "Kerja (pulihan)"
+        );
+        assert_eq!(
+            restored_group_name(
+                &["Kerja".into(), "Kerja (pulihan)".into()],
+                "Kerja",
+                false
+            ),
+            "Kerja (pulihan) (pulihan)"
+        );
+        assert_eq!(
+            restored_group_name(&["Work".into()], "Work", true),
+            "Work (restored)"
+        );
+        assert!(restore_closed_group_label("", 0, false).contains("tidak ada"));
+        assert!(restore_closed_group_label("Kerja", 3, false).contains("3 tab"));
+        assert!(restored_group_toast("Kerja", 3, true).contains("3 tab(s)"));
+        assert_eq!(MAX_CLOSED_GROUPS, 10);
     }
 
     #[test]

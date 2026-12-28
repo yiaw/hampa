@@ -98,6 +98,16 @@ mod app {
         group: Option<String>,
     }
 
+    /// Grup bernama yang ditutup utuh, buat menu Pulihkan
+    /// grup tertutup. Memori sesi saja seperti ClosedTab:
+    /// tidak ke disk, restart mengosongkan (Bastet/Pangu).
+    struct ClosedGroup {
+        name: String,
+        tabs: Vec<ClosedTab>,
+        index: usize,
+        active_offset: usize,
+    }
+
     /// Satu baris panel Unduhan. State: jalan/jeda/selesai/
     /// gagal. Byte dan can_resume dibaca dari operation
     /// WebView2-nya tiap sync selama jalan/jeda; selesai
@@ -1407,6 +1417,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
         downloads: Vec<Download>,
         download_ops: DownloadOps,
         closed: Vec<ClosedTab>,
+        closed_groups: Vec<ClosedGroup>,
         /// Nama grup tab yang dilipat: anggota selain yang
         /// pertama tersembunyi dari tab bar, tetap hidup/tidur.
         collapsed_groups: Vec<String>,
@@ -2639,8 +2650,46 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 return;
             }
             let fokus_id = fokus.and_then(|i| self.tabs.get(i)).map(|t| t.id);
+            // Tangkap grup utuh sebelum ditutup (urutan kiri ke
+            // kanan, hanya tab yang boleh dipulihkan) supaya
+            // bisa dipulihkan sebagai grup, bukan tab lepas.
+            let mut members: Vec<ClosedTab> = Vec::new();
+            let mut active_offset = 0usize;
+            for (i, t) in self.tabs.iter().enumerate() {
+                if t.group.as_deref() == Some(nama.as_str())
+                    && can_reopen_tab(t.kind.as_str(), &t.url)
+                {
+                    if i == self.active {
+                        active_offset = members.len();
+                    }
+                    members.push(ClosedTab {
+                        title: t.title.clone(),
+                        url: t.url.clone(),
+                        zoom: t.zoom,
+                        index: i,
+                        muted: t.muted,
+                        group: Some(nama.clone()),
+                    });
+                }
+            }
+            let first_index = members.first().map(|m| m.index).unwrap_or(self.active);
+            let closed_before = self.closed.len();
             for index in targets {
                 self.remove_tab_at(index);
+            }
+            // Anggota grup tidak dobel di tumpukan tab lepas:
+            // pulihnya lewat grup utuh saja.
+            self.closed.truncate(closed_before);
+            if !members.is_empty() {
+                self.closed_groups.push(ClosedGroup {
+                    name: nama.clone(),
+                    tabs: members,
+                    index: first_index,
+                    active_offset,
+                });
+                if self.closed_groups.len() > MAX_CLOSED_GROUPS {
+                    self.closed_groups.remove(0);
+                }
             }
             self.prune_collapsed();
             if self.tabs.is_empty() {
@@ -2661,6 +2710,60 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 self.tabs.iter().map(|t| t.group.clone()).collect();
             self.collapsed_groups =
                 sanitize_collapsed_groups(&self.collapsed_groups.clone(), &groups);
+        }
+
+        /// Pulihkan grup tertutup terakhir utuh (menu saja,
+        /// tanpa shortcut baru, Fengbo): tab kembali tidur
+        /// tanpa renderer/proses baru (Daikoku/Agni), hanya
+        /// tab aktif asal yang dibangunkan lewat activate;
+        /// posisi asal sesudah grup pin (Amaterasu), nama
+        /// sama dengan grup terbuka dapat akhiran pulihan
+        /// (Agni), toast nama + jumlah aktual (Bixia).
+        fn restore_closed_group(&mut self, window: &tao::window::Window, w: f64, h: f64) {
+            let Some(closed) = self.closed_groups.pop() else { return };
+            let en = self.store.settings.lang == "en";
+            let existing: Vec<String> = self
+                .tabs
+                .iter()
+                .filter_map(|t| t.group.clone())
+                .collect();
+            let name = restored_group_name(&existing, &closed.name, en);
+            let pinned: Vec<bool> = self.tabs.iter().map(|t| t.pinned).collect();
+            let at = reopen_insert_index(closed.index, self.tabs.len(), &pinned);
+            let count = closed.tabs.len();
+            for (offset, member) in closed.tabs.into_iter().enumerate() {
+                let zoom = self.zoom_for_tab(Kind::Normal, &member.url, member.zoom, true);
+                let id = self.next_id;
+                self.next_id += 1;
+                self.tabs.insert(at + offset, Tab {
+                    id,
+                    kind: Kind::Normal,
+                    title: member.title,
+                    url: member.url,
+                    view: None,
+                    ctx: None,
+                    data_dir: None,
+                    created: now_unix(),
+                    last_active: Instant::now(),
+                    zoom,
+                    skip_history_once: true,
+                    pinned: false,
+                    group: Some(name.clone()),
+                    muted: member.muted,
+                    busy: false,
+                    scroll_y: 0.0,
+                    restore_scroll: false,
+                    favicon: None,
+                    favicon_origin: None,
+                    favicon_watermark: 0,
+                });
+            }
+            self.collapsed_groups.retain(|c| c != &name);
+            let target = (at + closed.active_offset).min(self.tabs.len() - 1);
+            self.close_panel();
+            self.activate(window, target, w, h);
+            self.save_session();
+            native::show_toast(self.hwnd, &restored_group_toast(&name, count, en));
         }
 
         /// Pulihkan tab tertutup terakhir (Ctrl+Shift+T) di
@@ -6906,6 +7009,11 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 pdf_save: self.pdf_save_state_active().to_string(),
                 screenshot_save: self.screenshot_save_state_active().to_string(),
                 open_private: self.open_private_state_active().to_string(),
+                closed_group: self
+                    .closed_groups
+                    .last()
+                    .map(|g| format!("{}\t{}", g.name, g.tabs.len()))
+                    .unwrap_or_default(),
                 suggestions: match active_tab {
                     Some(tab)
                         if tab.kind == Kind::Normal
@@ -7283,6 +7391,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             downloads: Vec::new(),
             download_ops: Default::default(),
             closed: Vec::new(),
+            closed_groups: Vec::new(),
             collapsed_groups: Vec::new(),
             suggestions: Vec::new(),
             suggestions_tab: None,
@@ -8409,6 +8518,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 }
             }
             "reopen" => app.reopen_closed_tab(window, w, h),
+            "restoreGroup" => app.restore_closed_group(window, w, h),
             "closeOthers" => app.close_other_tabs(window, false, w, h),
             "closeRight" => app.close_other_tabs(window, true, w, h),
             "addr" => native::focus_addr(true),

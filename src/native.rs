@@ -190,6 +190,9 @@ pub struct Snap {
     /// item menu nonaktif berlabel alasannya; hanya tab
     /// normal http/https aktif yang boleh.
     pub open_private: String,
+    /// Grup tertutup terakhir yang bisa dipulihkan utuh:
+    /// "nama\tjumlah", kosong bila tidak ada. Memori saja.
+    pub closed_group: String,
 }
 
 impl Default for Snap {
@@ -216,6 +219,7 @@ impl Default for Snap {
             pdf_save: "invalid".to_string(),
             screenshot_save: "invalid".to_string(),
             open_private: "invalid".to_string(),
+            closed_group: String::new(),
         }
     }
 }
@@ -1171,7 +1175,7 @@ fn open_private_label(lang_en: bool, state: &str) -> String {
     }
 }
 
-unsafe fn show_menu(hwnd: HWND, x: i32, y: i32, lang_en: bool, close_others: usize, close_right: usize, group_items: Vec<(String, String)>, reading_add: &str, pdf_save: &str, screenshot_save: &str, open_private: &str) {
+unsafe fn show_menu(hwnd: HWND, x: i32, y: i32, lang_en: bool, close_others: usize, close_right: usize, group_items: Vec<(String, String)>, reading_add: &str, pdf_save: &str, screenshot_save: &str, open_private: &str, closed_group: &str) {
     let menu = CreatePopupMenu();
     // Label tutup massal menyebut jumlah persis yang akan
     // tertutup (Baldur); nol target itemnya tidak ditampilkan.
@@ -1185,12 +1189,23 @@ unsafe fn show_menu(hwnd: HWND, x: i32, y: i32, lang_en: bool, close_others: usi
     } else {
         format!("Tutup {close_right} tab di kanan")
     };
+    let (cg_name, cg_count) = closed_group
+        .rsplit_once('\t')
+        .map(|(n, c)| (n, c.parse::<usize>().unwrap_or(0)))
+        .unwrap_or(("", 0));
+    let restore_group_item = (
+        hampa::logic::restore_closed_group_label(cg_name, cg_count, lang_en),
+        "restoreGroup".to_string(),
+        209u32,
+        cg_count > 0,
+    );
     let mut items: Vec<(String, String, u32, bool)> = if lang_en {
         vec![
             ("New single-use tab\tCtrl+Shift+E".into(), "newSekaliPakai".into(), 1, true),
             ("New private tab\tCtrl+Shift+N".into(), "newPriv".into(), 2, true),
             (open_private_label(lang_en, open_private), "openPrivate".into(), 208, open_private == "ok"),
             ("Reopen closed tab\tCtrl+Shift+T".into(), "reopen".into(), 14, true),
+            restore_group_item.clone(),
             ("Bookmarks\tCtrl+Shift+O".into(), "bookmarks".into(), 3, true),
             ("Bookmark all tabs\tCtrl+Shift+D".into(), "bookmarkAll".into(), 16, true),
             ("History\tCtrl+H".into(), "history".into(), 4, true),
@@ -1231,6 +1246,7 @@ unsafe fn show_menu(hwnd: HWND, x: i32, y: i32, lang_en: bool, close_others: usi
             ("Tab privat baru\tCtrl+Shift+N".into(), "newPriv".into(), 2, true),
             (open_private_label(lang_en, open_private), "openPrivate".into(), 208, open_private == "ok"),
             ("Pulihkan tab tertutup\tCtrl+Shift+T".into(), "reopen".into(), 14, true),
+            restore_group_item,
             ("Bookmark\tCtrl+Shift+O".into(), "bookmarks".into(), 3, true),
             ("Bookmark semua tab\tCtrl+Shift+D".into(), "bookmarkAll".into(), 16, true),
             ("Riwayat\tCtrl+H".into(), "history".into(), 4, true),
@@ -1451,7 +1467,7 @@ unsafe fn on_click(hwnd: HWND, x: i32, y: i32) {
                                     ));
                                 }
                             }
-                            show_menu(hwnd, r.left, r.bottom, snap.lang_en, count(false), count(true), group_items, &snap.reading_add, &snap.pdf_save, &snap.screenshot_save, &snap.open_private)
+                            show_menu(hwnd, r.left, r.bottom, snap.lang_en, count(false), count(true), group_items, &snap.reading_add, &snap.pdf_save, &snap.screenshot_save, &snap.open_private, &snap.closed_group)
                         }
                     }
                     _ => {}
