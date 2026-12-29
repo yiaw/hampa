@@ -308,6 +308,14 @@ pub struct Snap {
     pub copy_all_markdown_links: String,
     /// Isi panel QR selama Panel::QrAddress terbuka.
     pub qr_panel: Option<QrSnap>,
+    /// Penanda tetap bilah alamat tab aktif bila nama
+    /// pengguna alamatnya menyerupai domain: teks
+    /// singkat menyebut host sebenarnya, kosong bila
+    /// tidak ada. Dihitung main di memori dari URL
+    /// tab aktif tiap sync, jenis tab apa pun
+    /// termasuk privat, sekali pakai, dan tidur;
+    /// tidak pernah disimpan. Tanpa shortcut baru.
+    pub address_warning: String,
 }
 
 impl Default for Snap {
@@ -346,6 +354,7 @@ impl Default for Snap {
             copy_markdown_link: "invalid".to_string(),
             copy_all_markdown_links: "empty".to_string(),
             qr_panel: None,
+            address_warning: String::new(),
         }
     }
 }
@@ -499,13 +508,48 @@ fn toolbar_rects(w: i32, scale: f64) -> [RECT; 8] {
     rects
 }
 
-fn edit_rect(w: i32, scale: f64) -> RECT {
+/// Lebar chip penanda nama pengguna mirip domain di
+/// kiri kolom alamat. Nol bila tidak ada penanda;
+/// jendela sempit chip menyusut dan akhirnya hilang
+/// supaya kolom alamat tetap bisa dipakai, rincian
+/// info situs tetap menyebut host sebenarnya.
+fn address_warning_width(w: i32, scale: f64, warning: &str) -> i32 {
+    if warning.is_empty() {
+        return 0;
+    }
+    let base = base_edit_rect(w, scale);
+    let avail = base.right - base.left;
+    let desired = s(
+        scale,
+        (warning.chars().count() as i32 * 7 + 20).clamp(130, 270),
+    );
+    let chip = desired.min((avail - s(scale, 140)).max(0));
+    if chip < s(scale, 70) {
+        0
+    } else {
+        chip
+    }
+}
+
+fn base_edit_rect(w: i32, scale: f64) -> RECT {
     let rects = toolbar_rects(w, scale);
     RECT {
         left: rects[3].right + s(scale, 8),
         top: s(scale, 49),
         right: rects[4].left - s(scale, 4),
         bottom: s(scale, 79),
+    }
+}
+
+/// Rect kolom alamat EDIT: digeser kanan selebar chip
+/// penanda selama penanda tampil, jadi penanda tetap
+/// terlihat di bilah alamat dan tidak tertutup EDIT.
+fn edit_rect(w: i32, scale: f64, warning: &str) -> RECT {
+    let base = base_edit_rect(w, scale);
+    let chip = address_warning_width(w, scale, warning);
+    RECT {
+        left: base.left + if chip > 0 { chip + s(scale, 4) } else { 0 },
+        ..base
     }
 }
 
@@ -799,9 +843,36 @@ unsafe fn paint(hwnd: HWND, sh: &Shared) {
         }
         text(mem, &rects[i], g, p.fg, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
     }
-    let er = edit_rect(w, scale);
+    let er = base_edit_rect(w, scale);
     let pill = RECT { left: er.left - s(scale, 6), top: s(scale, 46), right: er.right + s(scale, 2), bottom: s(scale, 82) };
     round_card(mem, &pill, p.field, p.line);
+    // Penanda nama pengguna mirip domain: chip amber
+    // tetap di kiri bilah alamat selama tab aktif,
+    // kolom EDIT digeser kanan selebar chip ini
+    // (edit_rect), jadi penanda tidak tertutup teks
+    // alamat dan tidak hilang sesaat seperti toast.
+    let chip_w = address_warning_width(w, scale, &snap.address_warning);
+    if chip_w > 0 {
+        let chip = RECT {
+            left: er.left,
+            top: s(scale, 50),
+            right: er.left + chip_w,
+            bottom: s(scale, 78),
+        };
+        round_card(mem, &chip, rgb(146, 64, 14), rgb(217, 119, 6));
+        let chip_text = RECT {
+            left: chip.left + s(scale, 8),
+            right: chip.right - s(scale, 6),
+            ..chip
+        };
+        text(
+            mem,
+            &chip_text,
+            &snap.address_warning,
+            rgb(255, 244, 214),
+            DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
+        );
+    }
     text(
         mem,
         &rects[4],
@@ -1388,10 +1459,15 @@ unsafe fn draw_suggestion_item(dis: *const DRAWITEMSTRUCT) {
 unsafe fn layout_suggestions(hwnd: HWND, show: bool) {
     let got = SHARED.with(|cell| {
         cell.borrow().as_ref().map(|sh| {
-            (sh.list, sh.snap.scale, sh.snap.suggestions.len())
+            (
+                sh.list,
+                sh.snap.scale,
+                sh.snap.suggestions.len(),
+                sh.snap.address_warning.clone(),
+            )
         })
     });
-    let Some((list, scale, count)) = got else { return };
+    let Some((list, scale, count, warning)) = got else { return };
     if list.is_null() || count == 0 {
         return;
     }
@@ -1401,7 +1477,7 @@ unsafe fn layout_suggestions(hwnd: HWND, show: bool) {
     }
     let mut client: RECT = std::mem::zeroed();
     GetClientRect(hwnd, &mut client);
-    let er = edit_rect(client.right, scale);
+    let er = edit_rect(client.right, scale, &warning);
     let mut pt = windows_sys::Win32::Foundation::POINT {
         x: er.left,
         y: er.bottom + s(scale, 2),
@@ -2727,12 +2803,14 @@ unsafe fn layout_edit(hwnd: HWND) {
     // Ambil nilai dulu, lepas borrow: MoveWindow memicu pesan
     // reentrant ke edit_proc/wnd_proc yang ikut meminjam SHARED.
     let got = SHARED.with(|cell| {
-        cell.borrow().as_ref().map(|sh| (sh.edit, sh.snap.scale))
+        cell.borrow().as_ref().map(|sh| {
+            (sh.edit, sh.snap.scale, sh.snap.address_warning.clone())
+        })
     });
-    if let Some((edit, scale)) = got {
+    if let Some((edit, scale, warning)) = got {
         let mut client: RECT = std::mem::zeroed();
         GetClientRect(hwnd, &mut client);
-        let r = edit_rect(client.right, scale);
+        let r = edit_rect(client.right, scale, &warning);
         MoveWindow(edit, r.left, r.top, (r.right - r.left).max(40), r.bottom - r.top, 1);
         // Daftar saran yang lagi tampil ikut kolom alamat
         // saat jendela berubah ukuran.
@@ -2762,7 +2840,7 @@ pub fn install(hwnd_isize: isize, scale: f64, wake: Box<dyn Fn()>) {
         );
         let mut client: RECT = std::mem::zeroed();
         GetClientRect(hwnd, &mut client);
-        let r = edit_rect(client.right, scale);
+        let r = edit_rect(client.right, scale, "");
         let edit = CreateWindowExW(
             0,
             wide("EDIT").as_ptr(),

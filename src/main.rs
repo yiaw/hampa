@@ -8932,6 +8932,16 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                             },
                         ));
                     }
+                    // Rincian penanda bilah alamat: nama
+                    // pengguna mirip domain dijelaskan di
+                    // sini, host sebenarnya disebut, nama
+                    // pengguna dan kata sandi tidak ikut.
+                    if let Some(host) = deceptive_username_host(&url) {
+                        rows.push((
+                            deceptive_username_warning_label(&host, en),
+                            deceptive_username_detail_label(&host, en),
+                        ));
+                    }
                     match security {
                         SiteSecurity::Encrypted => rows.push((
                             if en {
@@ -9820,6 +9830,21 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                     .closed_groups
                     .last()
                     .map(|g| format!("{}\t{}", g.name, g.tabs.len()))
+                    .unwrap_or_default(),
+                // Penanda nama pengguna mirip domain
+                // dihitung di memori dari URL tab aktif
+                // tiap sync, jenis tab apa pun termasuk
+                // privat, sekali pakai, dan tidur yang
+                // sedang aktif (skadi); tidak disimpan
+                // dan data lama tidak diubah (pangu).
+                address_warning: active_tab
+                    .and_then(|t| deceptive_username_host(&t.url))
+                    .map(|host| {
+                        deceptive_username_warning_label(
+                            &host,
+                            self.store.settings.lang == "en",
+                        )
+                    })
                     .unwrap_or_default(),
                 suggestions: match active_tab {
                     Some(tab)

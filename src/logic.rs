@@ -2354,6 +2354,180 @@ fn display_username(userinfo: &str) -> Option<&str> {
     (!name.is_empty()).then_some(name)
 }
 
+/// Decode persen satu kali buat klasifikasi nama
+/// pengguna: %2E jadi titik, %40 jadi '@', dan
+/// seterusnya, jadi bentuk tersamar tidak lolos hanya
+/// karena encoding-nya (freya). Urutan persen rusak
+/// dibiarkan apa adanya. Hasil hanya dipakai menilai
+/// bentuk, tidak pernah ditampilkan atau disimpan.
+fn percent_decode_once(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && (bytes[i + 1] as char).is_ascii_hexdigit()
+            && (bytes[i + 2] as char).is_ascii_hexdigit()
+        {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
+            if let Ok(value) = u8::from_str_radix(hex, 16) {
+                out.push(value);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Bentuk domain buat nama pengguna yang sudah
+/// di-decode: mengandung titik, minimal dua label
+/// sah, dan label terakhir menyerupai TLD (minimal
+/// dua huruf, atau xn--), atau seluruhnya alamat
+/// IPv4. Skema, '@', port, dan path hasil decode
+/// dipotong dulu, jadi "https://bank.example",
+/// "bank.example@login", dan "bank.example:443"
+/// tetap dinilai dari bagian mirip host-nya. Nama
+/// satu kata tanpa titik tidak pernah memicu.
+fn username_looks_like_domain(decoded: &str) -> bool {
+    let mut candidate = decoded.trim();
+    if let Some((_, rest)) = candidate.split_once("://") {
+        candidate = rest;
+    }
+    candidate = candidate
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("");
+    if let Some((before_at, _)) = candidate.rsplit_once('@') {
+        candidate = before_at;
+    }
+    candidate = candidate.split(':').next().unwrap_or("");
+    let candidate = candidate
+        .trim()
+        .trim_end_matches(['.', '\u{3002}', '\u{ff0e}', '\u{ff61}']);
+    if candidate.chars().count() > 253
+        || !candidate.contains(['.', '\u{3002}', '\u{ff0e}', '\u{ff61}'])
+    {
+        return false;
+    }
+    let labels: Vec<&str> = candidate
+        .split(['.', '\u{3002}', '\u{ff0e}', '\u{ff61}'])
+        .collect();
+    if labels.len() < 2
+        || labels.iter().any(|label| {
+            label.is_empty()
+                || label.chars().count() > 63
+                || label.starts_with(['-', '_'])
+                || label.ends_with(['-', '_'])
+                || !label
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_'))
+        })
+    {
+        return false;
+    }
+    // Alamat IPv4 sebagai nama pengguna juga mirip
+    // host, bukan nama orang.
+    if labels.len() == 4
+        && labels
+            .iter()
+            .all(|label| label.parse::<u8>().is_ok())
+    {
+        return true;
+    }
+    let tld = labels[labels.len() - 1];
+    tld.chars().count() >= 2
+        && tld.chars().any(|c| c.is_alphabetic())
+        && !tld.chars().all(|c| c.is_ascii_digit())
+}
+
+/// Host sebenarnya bila nama pengguna alamat ini
+/// menyerupai domain tepercaya, misalnya
+/// "https://bank.example@jahat.example" yang host
+/// aslinya jahat.example. Authority diparse apa
+/// adanya (hermod): '@' terakhir sebelum path
+/// adalah pemisah userinfo, nama pengguna adalah
+/// bagian userinfo sebelum ':' pertama, jadi '@'
+/// atau ':' di path/query/fragment dan bentuk mirip
+/// domain di kata sandi tidak memicu. Nama pengguna
+/// dinilai sesudah decode persen satu kali (freya).
+/// Klasifikasi dihitung di memori saat tampil saja
+/// (pangu, skadi): data lama tidak diubah, hasil
+/// tidak disimpan, dan berlaku tab jenis apa pun
+/// termasuk privat, sekali pakai, dan tab tidur
+/// yang sedang aktif. Hanya http/https (termasuk
+/// view-source: yang membungkusnya); nol proses,
+/// renderer, unduhan, atau fetch baru (surtur),
+/// ini murni membaca URL shell native yang sudah
+/// ada. Yang dikembalikan hanya host sebenarnya,
+/// tidak pernah nama pengguna atau kata sandi.
+pub fn deceptive_username_host(url: &str) -> Option<String> {
+    let u = url.trim();
+    if let Some(inner) = strip_prefix_ci(u, "view-source:") {
+        return deceptive_username_host(inner);
+    }
+    let (scheme, rest) = u.split_once("://")?;
+    if !(scheme.eq_ignore_ascii_case("http")
+        || scheme.eq_ignore_ascii_case("https"))
+    {
+        return None;
+    }
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, _) = rest.split_at(authority_end);
+    let (userinfo, hostport) = authority.rsplit_once('@')?;
+    let username = display_username(userinfo)?;
+    if !username_looks_like_domain(&percent_decode_once(username)) {
+        return None;
+    }
+    let host = if let Some(after_bracket) = hostport.strip_prefix('[') {
+        let end = after_bracket.find(']')?;
+        format!("[{}]", &after_bracket[..end])
+    } else {
+        hostport.split(':').next().unwrap_or("").to_string()
+    };
+    let host = clean_untrusted_text(&host, 128);
+    (!host.is_empty()).then_some(host)
+}
+
+/// Label penanda tetap di bilah alamat selama tab
+/// aktif (forseti): teks singkat menyebut host
+/// sebenarnya (sif), tanpa nama pengguna penuh dan
+/// tanpa kata sandi. Host sangat panjang dipotong
+/// dengan elipsis jujur di penanda ini; rincian
+/// info situs menyebutnya lebih utuh.
+pub fn deceptive_username_warning_label(host: &str, en: bool) -> String {
+    let shown: String = if host.chars().count() > 40 {
+        format!("{}\u{2026}", host.chars().take(39).collect::<String>())
+    } else {
+        host.to_string()
+    };
+    if en {
+        format!("\u{26a0} Real host: {shown}")
+    } else {
+        format!("\u{26a0} Host asli: {shown}")
+    }
+}
+
+/// Rincian penanda yang sama di panel info situs
+/// (forseti): menjelaskan bagian sebelum '@' adalah
+/// nama pengguna, bukan situs yang dibuka, dan
+/// menyebut host sebenarnya. Nama pengguna dan kata
+/// sandi tidak pernah ikut teks ini (sif).
+pub fn deceptive_username_detail_label(host: &str, en: bool) -> String {
+    if en {
+        format!(
+            "The name before @ looks like a site name, but it is only a user name. The real host is {host}."
+        )
+    } else {
+        format!(
+            "Nama sebelum @ terlihat seperti nama situs, padahal itu hanya nama pengguna. Host aslinya {host}."
+        )
+    }
+}
+
 /// Skema berbentuk sah: huruf dulu, lalu huruf/angka
 /// dan '+' '-' '.'.
 fn scheme_shape_ok(scheme: &str) -> bool {
@@ -10035,6 +10209,97 @@ mod tests {
         assert!(address_suggestions("sandi", &[], &[("Judul", tersimpan, 1)], 5).is_empty());
         // Nama pengguna tetap bisa dicari.
         assert_eq!(filter_history(&[("Judul", tersimpan)], "nama").total, 1);
+    }
+
+    #[test]
+    fn peringatan_nama_pengguna_mirip_domain() {
+        // Pemicu: nama pengguna bertitik mirip domain,
+        // host sebenarnya yang dikembalikan (freya,
+        // sif). Berlaku http dan https.
+        for (url, host) in [
+            ("https://bank.example@jahat.example/", "jahat.example"),
+            ("http://www.bank.co.id@jahat.example/login", "jahat.example"),
+            ("https://bank.example:sandi@jahat.example/", "jahat.example"),
+            // Kata sandi ber-'@': '@' terakhir pemisah
+            // userinfo (hermod).
+            ("https://bank.example:sa@ndi@jahat.example/", "jahat.example"),
+            // Persen-encoded di-decode dulu: titik, '@',
+            // dan skema tersamar tetap memicu (freya).
+            ("https://bank%2Eexample@jahat.example/", "jahat.example"),
+            ("https://bank.example%40login@jahat.example/", "jahat.example"),
+            (
+                "https://https%3A%2F%2Fbank.example@jahat.example/",
+                "jahat.example",
+            ),
+            ("https://bank.example%3A443@jahat.example/", "jahat.example"),
+            // Titik unicode dan titik akhir tetap domain.
+            ("https://bank\u{3002}example@jahat.example/", "jahat.example"),
+            ("https://bank.example.@jahat.example/", "jahat.example"),
+            // Nama mirip IP dan host asli IP/IPv6/port.
+            ("https://192.168.1.1@jahat.example/", "jahat.example"),
+            ("https://bank.example@127.0.0.1:8080/", "127.0.0.1"),
+            ("https://bank.example@[2001:db8::1]:8443/", "[2001:db8::1]"),
+            (
+                "view-source:https://bank.example@jahat.example/",
+                "jahat.example",
+            ),
+        ] {
+            assert_eq!(
+                deceptive_username_host(url).as_deref(),
+                Some(host),
+                "{url}"
+            );
+        }
+        // Tidak memicu: nama biasa tanpa titik, bentuk
+        // bukan domain, dan '@'/':' di luar userinfo.
+        for url in [
+            "https://nama@jahat.example/",
+            "https://nama:sandi@jahat.example/",
+            // Mirip domain hanya di kata sandi: bukan
+            // nama pengguna, tidak memicu dan tidak
+            // ditampilkan.
+            "https://nama:bank.example@jahat.example/",
+            "https://jahat.example/@bank.example",
+            "https://jahat.example/?u=bank.example@x",
+            "https://jahat.example/#bank.example@x",
+            "https://jahat.example/",
+            "https://@jahat.example/",
+            "https://:sandi@jahat.example/",
+            // Label kosong, TLD satu huruf, label
+            // berawalan/berakhiran tanda hubung.
+            "https://bank..example@jahat.example/",
+            "https://bank.e@jahat.example/",
+            "https://-bank.example@jahat.example/",
+            "https://bank-.example@jahat.example/",
+            // Skema bukan web dan host kosong.
+            "ftp://bank.example@jahat.example/",
+            "mailto:bank.example@jahat.example",
+            "https://bank.example@/x",
+            "hampa://beranda",
+            "about:blank",
+            "",
+        ] {
+            assert_eq!(deceptive_username_host(url), None, "{url}");
+        }
+        // Teks penanda dan rincian menyebut host asli
+        // saja: nama pengguna penuh dan kata sandi
+        // tidak pernah ikut (sif, forseti).
+        let label = deceptive_username_warning_label("jahat.example", true);
+        assert_eq!(label, "\u{26a0} Real host: jahat.example");
+        let detail = deceptive_username_detail_label("jahat.example", true);
+        assert!(detail.contains("jahat.example"), "{detail}");
+        assert!(!detail.contains("bank.example"), "{detail}");
+        assert!(!detail.contains("sandi"), "{detail}");
+        assert!(
+            deceptive_username_warning_label("jahat.example", false)
+                .contains("jahat.example")
+        );
+        // Host sangat panjang dipotong elipsis di
+        // penanda bilah alamat, bukan diam-diam utuh.
+        let panjang = "a".repeat(60);
+        let label = deceptive_username_warning_label(&panjang, true);
+        assert!(label.ends_with('\u{2026}'), "{label}");
+        assert!(label.chars().count() < 60, "{label}");
     }
 
     #[test]
