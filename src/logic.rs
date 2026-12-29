@@ -3266,6 +3266,142 @@ pub fn copy_title_address_state(url: &str) -> &'static str {
     }
 }
 
+/// Host video/sosial yang dikenal memakai parameter `si`
+/// dan `feature` sebagai penanda berbagi/pelacak (freya):
+/// hanya di host ini (termasuk subdomainnya) kedua nama
+/// itu dibuang. Di host lain `si`/`feature` bisa berarti
+/// isi halaman yang sah, jadi dipertahankan.
+const CLEAN_ADDRESS_SHARE_HOSTS: &[&str] = &[
+    "youtube.com",
+    "youtu.be",
+    "instagram.com",
+    "facebook.com",
+    "fb.watch",
+    "x.com",
+    "twitter.com",
+    "tiktok.com",
+    "spotify.com",
+    "twitch.tv",
+    "vimeo.com",
+    "soundcloud.com",
+];
+
+/// Host mentah dari URL http/https: sesudah "://", sebelum
+/// '/', '?', atau '#', tanpa userinfo dan port, huruf
+/// kecil, titik ujung dibuang. None bila bukan http/https
+/// atau host kosong. String mentah saja, tanpa decode.
+fn clean_address_host(url: &str) -> Option<String> {
+    let rest = url
+        .strip_prefix("http://")
+        .or_else(|| url.strip_prefix("https://"))?;
+    let authority = rest
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or("");
+    // IPv6 literal [..]:port: host di dalam kurung.
+    let host = if let Some(end) = host_port.find(']') {
+        &host_port[..=end]
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    (!host.is_empty()).then_some(host)
+}
+
+/// Nama parameter ini penanda pelacak yang dibuang menu
+/// "Salin alamat bersih"? utm_* dan nama klik iklan/sosial
+/// yang dikenal dibuang di semua host; si/feature hanya
+/// di host video/sosial dikenal. Perbandingan nama persis
+/// string mentah sebelum '=' pertama, huruf besar/kecil
+/// diabaikan, tanpa decode persen (hermod): nama ter-encode
+/// seperti utm%5Fsource tidak dikenali dan dipertahankan.
+fn is_tracking_param(name: &str, share_host: bool) -> bool {
+    let name = name.to_ascii_lowercase();
+    name.starts_with("utm_")
+        || matches!(
+            name.as_str(),
+            "fbclid" | "gclid" | "msclkid" | "mc_eid" | "igshid"
+        )
+        || (share_host && matches!(name.as_str(), "si" | "feature"))
+}
+
+/// Alamat bersih buat menu "Salin alamat bersih": URL
+/// http/https tab aktif tanpa parameter pelacak, beserta
+/// jumlah parameter yang dibuang. Kerja di string mentah
+/// (hermod): query dipisah '&', nama dikenali sebelum '='
+/// pertama, segmen lain dipertahankan persis urutan dan
+/// encoding-nya (persen, plus, nilai kosong, nama
+/// berulang, segmen kosong), tidak pernah decode-encode
+/// ulang. Fragment dipertahankan persis termasuk rute
+/// "#/..." (fengbo); URL tanpa parameter disalin apa
+/// adanya tanpa menambah '?', dan bila semua parameter
+/// dibuang tidak ada '?' tersisa. Selain http/https
+/// (beranda, file:, data:, blob:, mailto:, internal lain)
+/// hasilnya None, clipboard lama tidak ditimpa (forseti).
+/// Murni memori: pemanggil hanya menulis hasil sekali ke
+/// clipboard sistem, tanpa jejak disk/log (skadi).
+pub fn clean_address(url: &str) -> Option<(String, usize)> {
+    let host = clean_address_host(url)?;
+    let share_host = CLEAN_ADDRESS_SHARE_HOSTS
+        .iter()
+        .any(|known| host == *known || host.ends_with(&format!(".{known}")));
+    let (before_fragment, fragment) = match url.find('#') {
+        Some(i) => (&url[..i], &url[i..]),
+        None => (url, ""),
+    };
+    let Some(q) = before_fragment.find('?') else {
+        return Some((url.to_string(), 0));
+    };
+    let (base, query) = (&before_fragment[..q], &before_fragment[q + 1..]);
+    let mut kept: Vec<&str> = Vec::new();
+    let mut removed = 0usize;
+    for segment in query.split('&') {
+        let name = segment.split('=').next().unwrap_or("");
+        if is_tracking_param(name, share_host) {
+            removed += 1;
+        } else {
+            kept.push(segment);
+        }
+    }
+    if removed == 0 {
+        return Some((url.to_string(), 0));
+    }
+    if kept.is_empty() {
+        Some((format!("{base}{fragment}"), removed))
+    } else {
+        Some((format!("{base}?{}{fragment}", kept.join("&")), removed))
+    }
+}
+
+/// Keadaan menu "Salin alamat bersih" tab aktif: "ok"
+/// hanya http/https, "home" buat beranda native,
+/// "invalid" buat file:/data:/blob:/mailto:/internal lain.
+/// Selain ok item menu nonaktif berlabel alasannya.
+pub fn clean_address_state(url: &str) -> &'static str {
+    if url == HOME_URL {
+        "home"
+    } else if clean_address_host(url).is_some() {
+        "ok"
+    } else {
+        "invalid"
+    }
+}
+
+/// Toast sesudah menyalin alamat bersih (frigg): menyebut
+/// jumlah parameter pelacak yang dibuang, atau jujur
+/// bilang tidak ada yang dibuang bila alamat sudah bersih.
+pub fn clean_address_toast(removed: usize, en: bool) -> String {
+    match (en, removed) {
+        (true, 0) => "Address copied, no tracking parameters".into(),
+        (false, 0) => "Alamat tersalin, tidak ada parameter pelacak".into(),
+        (true, 1) => "Clean address copied, 1 tracking parameter removed".into(),
+        (false, 1) => "Alamat bersih tersalin, 1 parameter pelacak dibuang".into(),
+        (true, n) => format!("Clean address copied, {n} tracking parameters removed"),
+        (false, n) => format!("Alamat bersih tersalin, {n} parameter pelacak dibuang"),
+    }
+}
+
 /// Tujuan kursor lompat per kata di editor teks (Alt+Left/
 /// Alt+Right di kolom alamat/ganti nama grup/cari): kiri ke
 /// awal kata sebelumnya, kanan ke awal kata berikutnya. Kata
@@ -9255,6 +9391,119 @@ mod tests {
         assert_eq!(copy_title_address_state("about:blank"), "invalid");
         assert_eq!(copy_title_address_state("data:text/html,halo"), "invalid");
         assert_eq!(copy_title_address_state("javascript:alert(1)"), "invalid");
+    }
+    #[test]
+    fn salin_alamat_bersih_buang_pelacak_saja() {
+        // tanpa parameter: disalin apa adanya, tanpa '?'
+        // tambahan, fragment rute dipertahankan persis
+        assert_eq!(
+            clean_address("https://contoh.id/artikel#/bab/2"),
+            Some(("https://contoh.id/artikel#/bab/2".to_string(), 0))
+        );
+        // pelacak dikenal dibuang di host mana pun, parameter
+        // lain + urutan dipertahankan, fragment tetap
+        assert_eq!(
+            clean_address(
+                "https://contoh.id/a?utm_source=x&id=7&fbclid=abc&gclid=d&msclkid=e&mc_eid=f&igshid=g&utm_medium=sosial#komentar"
+            ),
+            Some(("https://contoh.id/a?id=7#komentar".to_string(), 7))
+        );
+        // semua parameter pelacak habis: tidak menyisakan '?'
+        assert_eq!(
+            clean_address("https://contoh.id/a?utm_campaign=promo&fbclid=abc"),
+            Some(("https://contoh.id/a".to_string(), 2))
+        );
+        assert_eq!(
+            clean_address("https://contoh.id/a?utm_campaign=promo#atas"),
+            Some(("https://contoh.id/a#atas".to_string(), 1))
+        );
+        // nama pelacak huruf besar tetap dikenali
+        assert_eq!(
+            clean_address("https://contoh.id/a?UTM_SOURCE=x&Fbclid=y&b=1"),
+            Some(("https://contoh.id/a?b=1".to_string(), 2))
+        );
+        // parameter kosong, tanpa '=', berulang, dan segmen
+        // kosong dipertahankan persis; hanya pelacak yang pergi
+        assert_eq!(
+            clean_address("https://contoh.id/a?b=&c&b=2&&utm_term=x&d="),
+            Some(("https://contoh.id/a?b=&c&b=2&&d=".to_string(), 1))
+        );
+        // encoding persen/plus mentah tidak di-decode-encode
+        // ulang, termasuk '=' di dalam nilai dan nama ter-encode
+        assert_eq!(
+            clean_address("https://contoh.id/cari?q=kopi+susu%20gula&next=%2Fa%3Fb%3Dc&utm_source=x"),
+            Some((
+                "https://contoh.id/cari?q=kopi+susu%20gula&next=%2Fa%3Fb%3Dc".to_string(),
+                1
+            ))
+        );
+        assert_eq!(
+            clean_address("https://contoh.id/a?utm%5Fsource=x&b=1"),
+            Some(("https://contoh.id/a?utm%5Fsource=x&b=1".to_string(), 0))
+        );
+        // '?' dan '&' di dalam fragment bukan query
+        assert_eq!(
+            clean_address("https://contoh.id/app#/rute?utm_source=x&b=1"),
+            Some(("https://contoh.id/app#/rute?utm_source=x&b=1".to_string(), 0))
+        );
+    }
+    #[test]
+    fn salin_alamat_bersih_si_feature_hanya_host_dikenal() {
+        // host video/sosial dikenal (termasuk subdomain dan
+        // port/userinfo): si/feature dibuang, v dipertahankan
+        assert_eq!(
+            clean_address("https://www.youtube.com/watch?v=abc&si=xyz&feature=share"),
+            Some(("https://www.youtube.com/watch?v=abc".to_string(), 2))
+        );
+        assert_eq!(
+            clean_address("https://youtu.be/abc?si=xyz"),
+            Some(("https://youtu.be/abc".to_string(), 1))
+        );
+        assert_eq!(
+            clean_address("https://user@music.youtube.com:8443/watch?v=abc&si=xyz"),
+            Some(("https://user@music.youtube.com:8443/watch?v=abc".to_string(), 1))
+        );
+        // host biasa: si/feature bisa isi sah, dipertahankan
+        assert_eq!(
+            clean_address("https://contoh.id/a?si=kelas&feature=baru"),
+            Some(("https://contoh.id/a?si=kelas&feature=baru".to_string(), 0))
+        );
+        // host mirip tapi bukan subdomain dikenal: dipertahankan
+        assert_eq!(
+            clean_address("https://youtube.com.evil.example/watch?si=xyz"),
+            Some(("https://youtube.com.evil.example/watch?si=xyz".to_string(), 0))
+        );
+        assert_eq!(
+            clean_address("https://notyoutube.com/watch?si=xyz"),
+            Some(("https://notyoutube.com/watch?si=xyz".to_string(), 0))
+        );
+    }
+    #[test]
+    fn salin_alamat_bersih_hanya_http_https() {
+        for url in [
+            HOME_URL,
+            "about:blank",
+            "file:///C:/dokumen/a.html?utm_source=x",
+            "data:text/html,halo",
+            "blob:https://contoh.id/abc",
+            "mailto:halo@contoh.id",
+            "javascript:alert(1)",
+            "https://",
+            "https:///tanpa-host",
+            "",
+        ] {
+            assert_eq!(clean_address(url), None, "{url}");
+        }
+        assert_eq!(clean_address_state("https://contoh.id/"), "ok");
+        assert_eq!(clean_address_state("http://localhost:8080/x"), "ok");
+        assert_eq!(clean_address_state(HOME_URL), "home");
+        assert_eq!(clean_address_state("file:///C:/a.html"), "invalid");
+        assert_eq!(clean_address_state("about:blank"), "invalid");
+        // toast menyebut jumlah yang dibuang, dua bahasa
+        assert!(clean_address_toast(0, false).contains("tidak ada"));
+        assert!(clean_address_toast(3, false).contains('3'));
+        assert!(clean_address_toast(1, true).contains("1 tracking parameter removed"));
+        assert!(clean_address_toast(2, true).contains("2 tracking parameters removed"));
     }
     #[test]
     fn salin_judul_dibersihkan_tanpa_mengubah_alamat() {

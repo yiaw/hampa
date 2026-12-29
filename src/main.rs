@@ -2595,6 +2595,67 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             }
         }
 
+        /// Keadaan menu "Salin alamat bersih" tab aktif
+        /// buat label menu: dari alamat tab di memori, jadi
+        /// tab tidur http/https tetap ok tanpa dibangunkan.
+        fn copy_clean_address_state_active(&self) -> &'static str {
+            match self.tabs.get(self.active) {
+                Some(tab) => clean_address_state(&tab.url),
+                None => "invalid",
+            }
+        }
+
+        /// Salin alamat bersih tab aktif (menu saja, tanpa
+        /// shortcut): URL committed http/https tanpa
+        /// parameter pelacak (logic::clean_address, string
+        /// mentah, parameter lain/urutan/encoding/fragment
+        /// dipertahankan) ke clipboard Windows lewat jalur
+        /// in-process yang sama dengan salin alamat. Tab
+        /// tidur memakai URL tersimpannya tanpa dibangunkan,
+        /// nol proses/renderer/fetch baru. Tab privat dan
+        /// sekali pakai boleh menyalin atas klik eksplisit
+        /// ini; hasil hanya diproses di memori lalu ditulis
+        /// sekali ke clipboard sistem, tidak dicatat ke
+        /// riwayat, sesi, log, atau disk apa pun (skadi).
+        /// Beranda dan alamat bukan http/https tidak
+        /// menyalin apa-apa (item menu nonaktif beralasan),
+        /// clipboard lama tidak ditimpa. Toast menyebut
+        /// jumlah parameter pelacak yang dibuang (frigg);
+        /// kegagalan clipboard dilaporkan jujur tanpa
+        /// memuat alamatnya.
+        fn copy_clean_address_active(&self) {
+            let en = self.store.settings.lang == "en";
+            let Some(tab) = self.tabs.get(self.active) else { return };
+            let candidate = tab
+                .view
+                .as_ref()
+                .and_then(|view| view.url().ok())
+                .unwrap_or_else(|| tab.url.clone());
+            let Some((clean, removed)) = clean_address(&candidate) else {
+                native::show_toast(
+                    self.hwnd,
+                    if en {
+                        "Failed to copy clean address"
+                    } else {
+                        "Gagal menyalin alamat bersih"
+                    },
+                );
+                return;
+            };
+            if native::copy_to_clipboard(self.hwnd, &clean) {
+                native::show_toast(self.hwnd, &clean_address_toast(removed, en));
+            } else {
+                native::show_toast(
+                    self.hwnd,
+                    if en {
+                        "Failed to copy clean address"
+                    } else {
+                        "Gagal menyalin alamat bersih"
+                    },
+                );
+            }
+        }
+
         /// Tempel dan jalan (Ctrl+Shift+V/menu, Athena/Baldur/
         /// Surtur): baca teks clipboard Windows, klasifikasikan
         /// persis address bar, buka tab baru tepat sesudah tab
@@ -8928,6 +8989,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 screenshot_save: self.screenshot_save_state_active().to_string(),
                 open_private: self.open_private_state_active().to_string(),
                 copy_title_address: self.copy_title_address_state_active().to_string(),
+                copy_clean_address: self.copy_clean_address_state_active().to_string(),
                 reader_menu: self.reader_menu_state_active().to_string(),
                 pip_menu: self.pip_menu_state_active().to_string(),
                 site_info_menu: self.site_info_menu_state_active().to_string(),
@@ -10589,6 +10651,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             "forward" => app.history_nav_active(false),
             "copyAddress" => app.copy_address_active(),
             "copyTitleAddress" => app.copy_title_address_active(),
+            "copyCleanAddress" => app.copy_clean_address_active(),
             "pasteGo" => app.paste_go_active(window, w, h),
             "viewSource" => app.view_source_active(window, w, h),
             "reload" => app.reload_active(false),

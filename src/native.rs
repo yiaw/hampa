@@ -238,6 +238,11 @@ pub struct Snap {
     /// menu nonaktif berlabel alasannya; tab tidur dan
     /// tab privat/sekali pakai yang alamatnya sah tetap ok.
     pub copy_title_address: String,
+    /// Keadaan menu "Salin alamat bersih" tab aktif:
+    /// "ok", "home", atau "invalid"
+    /// (logic::clean_address_state). Selain ok item menu
+    /// nonaktif berlabel alasannya; hanya http/https.
+    pub copy_clean_address: String,
     /// Keadaan menu mode baca tab aktif: "ok", "home",
     /// "sleeping", atau "invalid"
     /// (logic::reader_menu_state). Selain ok item menu
@@ -286,6 +291,7 @@ impl Default for Snap {
             open_private: "invalid".to_string(),
             closed_group: String::new(),
             copy_title_address: "invalid".to_string(),
+            copy_clean_address: "invalid".to_string(),
             reader_menu: "invalid".to_string(),
             pip_menu: "invalid".to_string(),
             site_info_menu: "invalid".to_string(),
@@ -1390,6 +1396,21 @@ fn copy_title_address_label(lang_en: bool, state: &str) -> String {
     }
 }
 
+/// Label menu salin alamat bersih: polos bila alamat
+/// tab aktif http/https, beralasan jujur (dan nonaktif)
+/// bila beranda atau alamat bukan http/https. Tanpa
+/// shortcut keyboard, menu saja.
+fn copy_clean_address_label(lang_en: bool, state: &str) -> String {
+    match (lang_en, state) {
+        (true, "home") => "Copy clean address (home page has no web address)".into(),
+        (false, "home") => "Salin alamat bersih (beranda tidak punya alamat web)".into(),
+        (true, "ok") => "Copy clean address".into(),
+        (false, "ok") => "Salin alamat bersih".into(),
+        (true, _) => "Copy clean address (only web addresses can be cleaned)".into(),
+        (false, _) => "Salin alamat bersih (hanya alamat web yang bisa dibersihkan)".into(),
+    }
+}
+
 /// Label menu mode baca: polos bila tab aktif boleh,
 /// beralasan jujur (dan nonaktif) di beranda native, tab
 /// tidur, atau halaman yang tidak bisa dibaca. Tanpa
@@ -1411,7 +1432,7 @@ fn reader_label(lang_en: bool, state: &str) -> String {
     }
 }
 
-unsafe fn show_menu(hwnd: HWND, x: i32, y: i32, lang_en: bool, close_others: usize, close_right: usize, group_items: Vec<(String, String)>, reading_add: &str, pdf_save: &str, screenshot_save: &str, open_private: &str, closed_group: &str, copy_title_address: &str, reader_menu: &str, pip_menu: &str, site_info_menu: &str) {
+unsafe fn show_menu(hwnd: HWND, x: i32, y: i32, lang_en: bool, close_others: usize, close_right: usize, group_items: Vec<(String, String)>, reading_add: &str, pdf_save: &str, screenshot_save: &str, open_private: &str, closed_group: &str, copy_title_address: &str, copy_clean_address: &str, reader_menu: &str, pip_menu: &str, site_info_menu: &str) {
     let menu = CreatePopupMenu();
     // Label tutup massal menyebut jumlah persis yang akan
     // tertutup (Baldur); nol target itemnya tidak ditampilkan.
@@ -1462,6 +1483,7 @@ unsafe fn show_menu(hwnd: HWND, x: i32, y: i32, lang_en: bool, close_others: usi
             ("Stop loading\tEsc".into(), "stop".into(), 25, true),
             ("Copy address\tCtrl+Shift+C".into(), "copyAddress".into(), 26, true),
             (copy_title_address_label(lang_en, copy_title_address), "copyTitleAddress".into(), 210, copy_title_address == "ok"),
+            (copy_clean_address_label(lang_en, copy_clean_address), "copyCleanAddress".into(), 211, copy_clean_address == "ok"),
             ("Paste and go\tCtrl+Shift+V".into(), "pasteGo".into(), 29, true),
             ("View source\tCtrl+U".into(), "viewSource".into(), 20, true),
             ("Mute tab\tCtrl+M".into(), "mute".into(), 17, true),
@@ -1504,6 +1526,7 @@ unsafe fn show_menu(hwnd: HWND, x: i32, y: i32, lang_en: bool, close_others: usi
             ("Hentikan muatan\tEsc".into(), "stop".into(), 25, true),
             ("Salin alamat\tCtrl+Shift+C".into(), "copyAddress".into(), 26, true),
             (copy_title_address_label(lang_en, copy_title_address), "copyTitleAddress".into(), 210, copy_title_address == "ok"),
+            (copy_clean_address_label(lang_en, copy_clean_address), "copyCleanAddress".into(), 211, copy_clean_address == "ok"),
             ("Tempel dan jalan\tCtrl+Shift+V".into(), "pasteGo".into(), 29, true),
             ("Lihat sumber\tCtrl+U".into(), "viewSource".into(), 20, true),
             ("Bisukan tab\tCtrl+M".into(), "mute".into(), 17, true),
@@ -1527,7 +1550,8 @@ unsafe fn show_menu(hwnd: HWND, x: i32, y: i32, lang_en: bool, close_others: usi
     // situs, 203 izin situs, 204 tambah daftar bacaan,
     // 205 daftar bacaan, 206 simpan PDF, 207 tangkapan
     // layar PNG, 208 buka di tab privat, 209 pulihkan grup
-    // tertutup, dan 210 salin judul dan alamat jauh di atas
+    // tertutup, 210 salin judul dan alamat, dan 211 salin
+    // alamat bersih jauh di atas
     // jangkauan grup dinamis).
     for (i, (label, action)) in group_items.into_iter().enumerate() {
         items.push((label, action, 31 + i as u32, true));
@@ -1705,7 +1729,7 @@ unsafe fn on_click(hwnd: HWND, x: i32, y: i32) {
                                     ));
                                 }
                             }
-                            show_menu(hwnd, r.left, r.bottom, snap.lang_en, count(false), count(true), group_items, &snap.reading_add, &snap.pdf_save, &snap.screenshot_save, &snap.open_private, &snap.closed_group, &snap.copy_title_address, &snap.reader_menu, &snap.pip_menu, &snap.site_info_menu)
+                            show_menu(hwnd, r.left, r.bottom, snap.lang_en, count(false), count(true), group_items, &snap.reading_add, &snap.pdf_save, &snap.screenshot_save, &snap.open_private, &snap.closed_group, &snap.copy_title_address, &snap.copy_clean_address, &snap.reader_menu, &snap.pip_menu, &snap.site_info_menu)
                         }
                     }
                     _ => {}
