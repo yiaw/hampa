@@ -1539,6 +1539,17 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
         site_info_confirm_delete: bool,
         site_info_delete_row: Option<usize>,
         site_info_seq: u64,
+        /// Jenis tab pemilik panel Info situs: tab
+        /// privat/Sekali Pakai boleh melihat keamanan
+        /// situsnya, tapi izin tersimpan profil normal
+        /// tidak ditampilkan/diubah dari tab itu.
+        /// Peta baris izin render terakhir ke jenisnya
+        /// dan baris cabut semua, buat klik cabut
+        /// langsung tanpa konfirmasi. Memori saja,
+        /// dibersihkan bareng panelnya.
+        site_info_kind: Kind,
+        site_info_perm_rows: Vec<(usize, SitePermissionKind)>,
+        site_info_revoke_all_row: Option<usize>,
         /// Error sertifikat terakhir per (id tab, host)
         /// dari host; dibuang saat tab navigasi ke host
         /// lain atau ditutup. Memori saja.
@@ -3522,6 +3533,9 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             self.site_info_keys.clear();
             self.site_info_confirm_delete = false;
             self.site_info_delete_row = None;
+            self.site_info_kind = Kind::Normal;
+            self.site_info_perm_rows.clear();
+            self.site_info_revoke_all_row = None;
         }
 
         /// Kode error sertifikat host buat tab+host ini,
@@ -3532,6 +3546,18 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 .iter()
                 .find(|(tab_id, h, _)| *tab_id == id && *h == host)
                 .map(|(_, _, code)| *code)
+        }
+
+        /// Keadaan menu Info situs tab aktif buat label
+        /// nonaktif beralasan di menu tiga titik: beranda
+        /// dan tab tidur tidak pernah dibangunkan/dibuatkan
+        /// WebView2 hanya karena menu dibuka. Tab privat
+        /// dan Sekali Pakai halaman web tetap "ok".
+        fn site_info_menu_state_active(&self) -> &'static str {
+            match self.tabs.get(self.active) {
+                Some(tab) => site_info_menu_state(&tab.url, tab.view.is_some()),
+                None => "invalid",
+            }
         }
 
         /// Buka info keamanan situs dari menu (tanpa
@@ -3555,9 +3581,10 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 self.panel = Panel::SiteInfo;
                 return;
             };
-            let (id, url) = (tab.id, tab.url.clone());
+            let (id, url, kind) = (tab.id, tab.url.clone(), tab.kind);
             self.site_info_tab = Some(id);
             self.site_info_url = url.clone();
+            self.site_info_kind = kind;
             self.panel = Panel::SiteInfo;
             native::focus_main(self.hwnd);
             if url == HOME_URL || tab.view.is_none() || site_origin(&url).is_none() {
@@ -3584,13 +3611,59 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             }
         }
 
-        /// Klik baris panel info keamanan: hanya baris
-        /// hapus cookie yang bertindak, dua klik (klik
-        /// pertama meminta konfirmasi menyebut logout,
-        /// klik kedua menghapus lewat CookieManager host
-        /// lalu memuat ulang daftar dari host). Baris
-        /// lain tidak navigasi dan tidak menyalin apa pun.
+        /// Klik baris panel Info situs. Baris izin origin
+        /// aktif dan baris cabut semua mencabut langsung
+        /// tanpa konfirmasi (aksi privasi, berlaku
+        /// permintaan berikutnya; sesi kamera/mikrofon
+        /// yang sedang jalan berhenti sesudah halaman
+        /// dimuat ulang, host tidak bisa menghentikannya
+        /// dari sini). Hanya tab normal pemilik panel
+        /// yang URL-nya masih sama persis yang boleh
+        /// mencabut: tab privat/Sekali Pakai tidak pernah
+        /// menyentuh izin profil, baris basi tidak
+        /// bertindak. Baris hapus cookie tetap dua klik
+        /// (klik pertama meminta konfirmasi menyebut
+        /// logout, klik kedua menghapus lewat
+        /// CookieManager host lalu memuat ulang daftar).
+        /// Baris lain tidak navigasi dan tidak menyalin
+        /// apa pun.
         fn click_site_info_row(&mut self, row: usize) {
+            let perm_kind = self
+                .site_info_perm_rows
+                .iter()
+                .find(|(r, _)| *r == row)
+                .map(|(_, kind)| *kind);
+            if perm_kind.is_some() || self.site_info_revoke_all_row == Some(row) {
+                let current = self.site_info_tab.and_then(|id| {
+                    self.tabs.iter().find(|t| t.id == id)
+                });
+                let Some(tab) = current else { return };
+                if tab.kind != Kind::Normal
+                    || self.site_info_kind != Kind::Normal
+                    || tab.url != self.site_info_url
+                {
+                    return;
+                }
+                let Some(origin) = site_origin(&self.site_info_url) else {
+                    return;
+                };
+                let changed = match perm_kind {
+                    Some(kind) => {
+                        self.store.settings.revoke_site_permission(&origin, kind)
+                    }
+                    None => {
+                        self.store
+                            .settings
+                            .revoke_site_permissions_for_origin(&origin)
+                            > 0
+                    }
+                };
+                if changed {
+                    self.store.save_settings();
+                    self.sync_permission_decisions();
+                }
+                return;
+            }
             if self.site_info_delete_row != Some(row)
                 || self.site_info_state != SiteInfoState::Ready
                 || self.site_info_total == 0
@@ -7921,19 +7994,27 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                     (title, rows)
                 }
                 Panel::SiteInfo => {
-                    // Status koneksi + cookie situs aktif
-                    // dari host saja. Nilai cookie tidak
-                    // pernah tampil; detail sertifikat yang
-                    // tidak terbaca host disebut tidak
-                    // tersedia, tidak dikarang. Klik hanya
-                    // baris hapus cookie (dua klik).
+                    // Keamanan koneksi + izin tersimpan
+                    // origin aktif + cookie situs aktif,
+                    // dari data host/settings profil saja:
+                    // nol proses/renderer/fetch baru. Nilai
+                    // cookie tidak pernah tampil; detail
+                    // sertifikat yang tidak terbaca host
+                    // disebut tidak tersedia, tidak
+                    // dikarang. Klik baris izin/cabut semua
+                    // mencabut langsung; hapus cookie dua
+                    // klik. Tab privat/Sekali Pakai hanya
+                    // melihat keamanan + catatan sesi, izin
+                    // profil normal tidak ditampilkan.
                     let title = if en {
-                        "Site security info"
+                        "Site information"
                     } else {
-                        "Info keamanan situs"
+                        "Info situs"
                     }
                     .into();
                     self.site_info_delete_row = None;
+                    self.site_info_perm_rows.clear();
+                    self.site_info_revoke_all_row = None;
                     let url = self.site_info_url.clone();
                     let cert_error = self
                         .site_info_tab
@@ -7943,7 +8024,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                     let mut rows: Vec<(String, String)> = Vec::new();
                     rows.push((
                         site_security_label(security, en),
-                        origin.clone().unwrap_or_default(),
+                        site_security_detail_label(security, en).into(),
                     ));
                     if let Some(origin) = &origin {
                         let (scheme, authority) =
@@ -7997,6 +8078,74 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                             String::new(),
                         )),
                         SiteSecurity::NotAvailable => {}
+                    }
+                    if origin.is_some() {
+                        let session_note =
+                            site_info_session_permissions_label(
+                                self.site_info_kind.as_str(),
+                                en,
+                            );
+                        rows.push((
+                            if en {
+                                "Saved permissions for this site".into()
+                            } else {
+                                "Izin tersimpan untuk situs ini".into()
+                            },
+                            if session_note.is_some() {
+                                String::new()
+                            } else if en {
+                                "Click a row to revoke it right away; it applies from the next request, and a camera or microphone session already running stops after the page reloads".into()
+                            } else {
+                                "Klik baris untuk mencabut langsung; berlaku permintaan berikutnya, sesi kamera atau mikrofon yang sedang jalan berhenti sesudah halaman dimuat ulang".into()
+                            },
+                        ));
+                        if let Some(note) = session_note {
+                            rows.push((note.into(), String::new()));
+                        } else {
+                            let saved = self
+                                .store
+                                .settings
+                                .site_permissions_for_origin(&url);
+                            if saved.is_empty() {
+                                rows.push((
+                                    site_info_permissions_empty_label(en).into(),
+                                    if en {
+                                        "This site will ask first".into()
+                                    } else {
+                                        "Situs ini akan bertanya dulu".into()
+                                    },
+                                ));
+                            } else {
+                                for (kind, allowed) in &saved {
+                                    self.site_info_perm_rows
+                                        .push((rows.len(), *kind));
+                                    rows.push((
+                                        kind.label(en),
+                                        format!(
+                                            "{} \u{b7} {}",
+                                            site_permission_decision_label(
+                                                *allowed, en
+                                            ),
+                                            if en {
+                                                "click to revoke"
+                                            } else {
+                                                "klik untuk cabut"
+                                            }
+                                        ),
+                                    ));
+                                }
+                                self.site_info_revoke_all_row =
+                                    Some(rows.len());
+                                rows.push((
+                                    site_info_revoke_all_label(saved.len(), en),
+                                    if en {
+                                        "Applies right away from the next request".into()
+                                    } else {
+                                        "Langsung berlaku permintaan berikutnya".into()
+                                    },
+                                ));
+                            }
+                        }
                     }
                     match self.site_info_state {
                         SiteInfoState::Loading => rows.push((
@@ -8679,6 +8828,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 copy_title_address: self.copy_title_address_state_active().to_string(),
                 reader_menu: self.reader_menu_state_active().to_string(),
                 pip_menu: self.pip_menu_state_active().to_string(),
+                site_info_menu: self.site_info_menu_state_active().to_string(),
                 closed_group: self
                     .closed_groups
                     .last()
@@ -9094,6 +9244,9 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             site_info_confirm_delete: false,
             site_info_delete_row: None,
             site_info_seq: 0,
+            site_info_kind: Kind::Normal,
+            site_info_perm_rows: Vec::new(),
+            site_info_revoke_all_row: None,
             cert_errors: Vec::new(),
             perm_shared: std::rc::Rc::new(std::cell::RefCell::new(
                 PermissionSharedInner {

@@ -2440,6 +2440,39 @@ pub fn permission_decision_label(allowed: bool, en: bool) -> &'static str {
     }
 }
 
+/// Urutan tetap baris izin panel Info situs: kamera,
+/// mikrofon, lokasi, notifikasi, lalu jenis lain yang
+/// dilaporkan host. Urutan ini tidak mengikuti waktu
+/// keputusan berubah, jadi baris tidak berpindah-pindah
+/// sesudah satu izin dicabut atau disimpan ulang.
+pub const SITE_PERMISSION_ORDER: [SitePermissionKind; 12] = [
+    SitePermissionKind::Camera,
+    SitePermissionKind::Microphone,
+    SitePermissionKind::Geolocation,
+    SitePermissionKind::Notifications,
+    SitePermissionKind::ClipboardRead,
+    SitePermissionKind::FileReadWrite,
+    SitePermissionKind::OtherSensors,
+    SitePermissionKind::Midi,
+    SitePermissionKind::WindowManagement,
+    SitePermissionKind::Autoplay,
+    SitePermissionKind::LocalFonts,
+    SitePermissionKind::MultipleDownloads,
+];
+
+/// Label pendek keputusan di panel Info situs. Panel
+/// profil (Izin situs) tetap memakai label "selalu"
+/// di atas; di sini barisnya sudah jelas izin situs
+/// aktif yang tersimpan.
+pub fn site_permission_decision_label(allowed: bool, en: bool) -> &'static str {
+    match (allowed, en) {
+        (true, false) => "Diizinkan",
+        (true, true) => "Allowed",
+        (false, false) => "Ditolak",
+        (false, true) => "Denied",
+    }
+}
+
 impl Settings {
     pub fn sanitized(mut self) -> Self {
         self.sekali_pakai_minutes = self.sekali_pakai_minutes.clamp(5, 60);
@@ -2551,6 +2584,72 @@ impl Settings {
             .rev()
             .filter_map(site_permission_entry)
             .collect()
+    }
+
+    /// Keputusan tersimpan buat origin URL ini saja,
+    /// dalam urutan tetap SITE_PERMISSION_ORDER. URL
+    /// dinormalisasi lewat site_origin() yang sama
+    /// dengan kunci simpan izin (skema + host huruf
+    /// kecil + port bukan bawaan, tanpa userinfo/path),
+    /// jadi panel tidak pernah memakai kunci kedua yang
+    /// beda. Subdomain, skema, dan port lain adalah
+    /// origin lain dan tidak ikut. Entri rusak dilewati
+    /// satu-satu; pasangan dobel yang terakhir menang.
+    /// URL bukan http/https: kosong.
+    pub fn site_permissions_for_origin(
+        &self,
+        url: &str,
+    ) -> Vec<(SitePermissionKind, bool)> {
+        let Some(origin) = site_origin(url) else {
+            return Vec::new();
+        };
+        let mut found: Vec<(SitePermissionKind, bool)> = Vec::new();
+        for e in &self.site_permissions {
+            let Some((o, kind, allowed)) = site_permission_entry(e) else {
+                continue;
+            };
+            if o != origin {
+                continue;
+            }
+            if let Some(slot) = found.iter_mut().find(|(k, _)| *k == kind) {
+                slot.1 = allowed;
+            } else {
+                found.push((kind, allowed));
+            }
+        }
+        SITE_PERMISSION_ORDER
+            .iter()
+            .filter_map(|kind| {
+                found
+                    .iter()
+                    .find(|(k, _)| k == kind)
+                    .map(|(_, allowed)| (*kind, *allowed))
+            })
+            .collect()
+    }
+
+    /// Cabut semua keputusan tersimpan origin URL ini
+    /// sekaligus, langsung tanpa konfirmasi di pemanggil:
+    /// mencabut izin adalah aksi privasi yang harus
+    /// segera berlaku buat permintaan berikutnya.
+    /// Origin lain tidak disentuh, entri rusak dilewati
+    /// apa adanya. Mengembalikan jumlah keputusan sah
+    /// yang terhapus; nol berarti tidak ada yang berubah.
+    pub fn revoke_site_permissions_for_origin(&mut self, url: &str) -> usize {
+        let Some(origin) = site_origin(url) else {
+            return 0;
+        };
+        let mut removed = 0usize;
+        self.site_permissions.retain(|e| {
+            match site_permission_entry(e) {
+                Some((o, _, _)) if o == origin => {
+                    removed += 1;
+                    false
+                }
+                _ => true,
+            }
+        });
+        removed
     }
 
     /// Simpan keputusan "selalu" buat origin kanonik +
@@ -5813,6 +5912,131 @@ pub fn site_security_label(security: SiteSecurity, en: bool) -> String {
         (SiteSecurity::NotAvailable, true) => {
             "Security info is not available on this page".into()
         }
+    }
+}
+
+/// Penjelasan jujur di bawah label keamanan panel Info
+/// situs. HTTPS terenkripsi tidak pernah diklaim sebagai
+/// jaminan situsnya jujur; HTTP lokal tetap disebut
+/// tidak terenkripsi; sertifikat bermasalah melarang
+/// data penting secara eksplisit.
+pub fn site_security_detail_label(security: SiteSecurity, en: bool) -> &'static str {
+    match (security, en) {
+        (SiteSecurity::Encrypted, false) => {
+            "Data antara kamu dan situs ini terenkripsi. Ini tidak menjamin situsnya jujur."
+        }
+        (SiteSecurity::Encrypted, true) => {
+            "Data between you and this site is encrypted. This does not guarantee the site is honest."
+        }
+        (SiteSecurity::InsecureHttp, false) => {
+            "Data yang kamu kirim ke situs ini bisa dibaca atau diubah pihak lain di jaringan. Jangan masukkan kata sandi atau data penting."
+        }
+        (SiteSecurity::InsecureHttp, true) => {
+            "Data you send to this site can be read or changed by others on the network. Do not enter passwords or important data."
+        }
+        (SiteSecurity::LocalHttp, false) => {
+            "Alamat lokal atau jaringan pribadi, tetap tidak terenkripsi. Ini bukan jaminan koneksinya aman."
+        }
+        (SiteSecurity::LocalHttp, true) => {
+            "A local or private-network address, still not encrypted. This is not a guarantee the connection is safe."
+        }
+        (SiteSecurity::InvalidCertificate(_), false) => {
+            "Koneksi tidak bisa dipastikan aman. Jangan masukkan kata sandi atau data penting."
+        }
+        (SiteSecurity::InvalidCertificate(_), true) => {
+            "The connection cannot be verified as safe. Do not enter passwords or important data."
+        }
+        (SiteSecurity::NotAvailable, false) => {
+            "Halaman ini tidak punya koneksi situs yang bisa dilaporkan."
+        }
+        (SiteSecurity::NotAvailable, true) => {
+            "This page has no site connection to report."
+        }
+    }
+}
+
+/// Keadaan item menu Info situs tab aktif, pola yang
+/// sama dengan mode baca/PiP: "ok" hanya halaman
+/// http/https yang webview-nya hidup (tab privat dan
+/// Sekali Pakai termasuk, izin profilnya tidak ikut
+/// ditampilkan). Beranda native "home" tidak pernah
+/// membuat WebView2, tab tanpa webview "sleeping"
+/// tidak dibangunkan diam-diam, skema lain "invalid".
+/// Selain ok item menu nonaktif berlabel alasannya.
+pub fn site_info_menu_state(url: &str, has_view: bool) -> &'static str {
+    if url == HOME_URL {
+        return "home";
+    }
+    if !has_view {
+        return "sleeping";
+    }
+    if site_origin(url).is_some() {
+        "ok"
+    } else {
+        "invalid"
+    }
+}
+
+/// Label item menu Info situs: polos bila tab aktif
+/// boleh, beralasan jujur (dan nonaktif) di beranda,
+/// tab tidur, atau halaman lain. Tanpa shortcut.
+pub fn site_info_menu_label(state: &str, en: bool) -> &'static str {
+    match (state, en) {
+        ("home", false) => "Info situs (tidak tersedia di beranda)",
+        ("home", true) => "Site information (not available on the home page)",
+        ("sleeping", false) => {
+            "Info situs (tab tidur \u{2014} aktifkan tab dulu)"
+        }
+        ("sleeping", true) => {
+            "Site information (sleeping tab \u{2014} open the tab first)"
+        }
+        ("ok", false) => "Info situs",
+        ("ok", true) => "Site information",
+        (_, false) => "Info situs (tidak tersedia di halaman ini)",
+        (_, true) => "Site information (not available on this page)",
+    }
+}
+
+/// Catatan izin panel Info situs di tab privat/Sekali
+/// Pakai: panel keamanan boleh dilihat, tapi keputusan
+/// tersimpan profil normal tidak ditampilkan, tidak
+/// diubah, dan jawaban izin tab ini tidak pernah
+/// disimpan ke profil. None buat tab normal.
+pub fn site_info_session_permissions_label(kind: &str, en: bool) -> Option<&'static str> {
+    match (kind, en) {
+        ("private", false) => Some(
+            "Hanya untuk sesi privat ini. Izin tersimpan profil normal tidak ditampilkan atau diubah dari tab ini, dan jawaban izin di tab ini tidak disimpan.",
+        ),
+        ("private", true) => Some(
+            "Only for this private session. The normal profile's saved permissions are not shown or changed from this tab, and permission answers here are not saved.",
+        ),
+        ("sekali-pakai", false) => Some(
+            "Hanya untuk tab sekali pakai ini. Izin tersimpan profil normal tidak ditampilkan atau diubah dari tab ini, dan jawaban izin di tab ini tidak disimpan.",
+        ),
+        ("sekali-pakai", true) => Some(
+            "Only for this single-use tab. The normal profile's saved permissions are not shown or changed from this tab, and permission answers here are not saved.",
+        ),
+        _ => None,
+    }
+}
+
+/// Baris kosong jujur panel Info situs bila origin
+/// aktif belum punya keputusan tersimpan.
+pub fn site_info_permissions_empty_label(en: bool) -> &'static str {
+    if en {
+        "No permissions for this site yet"
+    } else {
+        "Belum ada izin untuk situs ini"
+    }
+}
+
+/// Label baris cabut semua izin origin aktif; kliknya
+/// langsung mencabut tanpa konfirmasi.
+pub fn site_info_revoke_all_label(count: usize, en: bool) -> String {
+    if en {
+        format!("Revoke all permissions for this site ({count})")
+    } else {
+        format!("Cabut semua izin situs ini ({count})")
     }
 }
 
@@ -10906,6 +11130,176 @@ mod tests {
         assert!(s3.set_site_permission("https://a.com", K::Camera, true));
         let balik = parse_settings(&serde_json::to_string(&s3).unwrap());
         assert_eq!(balik.site_permission_peek("https://a.com", K::Camera), Some(true));
+    }
+
+    #[test]
+    fn info_situs_izin_origin_aktif_urutan_tetap_dan_cabut() {
+        use SitePermissionKind as K;
+        let mut s = Settings::default();
+        // Disimpan tidak berurutan; panel tetap urutan
+        // tetap kamera, mikrofon, lokasi, notifikasi.
+        assert!(s.set_site_permission("https://a.com", K::Notifications, false));
+        assert!(s.set_site_permission("https://a.com", K::Geolocation, true));
+        assert!(s.set_site_permission("https://a.com", K::Camera, true));
+        assert!(s.set_site_permission("https://a.com", K::Microphone, false));
+        // Origin lain tidak ikut: subdomain, skema, port.
+        assert!(s.set_site_permission("https://www.a.com", K::Camera, false));
+        assert!(s.set_site_permission("https://a.com:8443", K::Camera, false));
+        assert!(s.set_site_permission("http://localhost:8080", K::Camera, true));
+        // Kunci panel sama dengan kunci simpan: URL penuh
+        // beruserinfo/path/port bawaan menormalisasi ke
+        // origin yang sama, bukan kunci kedua.
+        assert_eq!(
+            s.site_permissions_for_origin(
+                "https://user:rahasia@A.com:443/jalan?x=1#frag"
+            ),
+            vec![
+                (K::Camera, true),
+                (K::Microphone, false),
+                (K::Geolocation, true),
+                (K::Notifications, false),
+            ]
+        );
+        assert_eq!(
+            s.site_permissions_for_origin("https://www.a.com/"),
+            vec![(K::Camera, false)]
+        );
+        assert!(s.site_permissions_for_origin("https://belum.example/").is_empty());
+        assert!(s.site_permissions_for_origin(HOME_URL).is_empty());
+        assert!(s.site_permissions_for_origin("file:///C:/x.html").is_empty());
+        assert_eq!(site_permission_decision_label(true, false), "Diizinkan");
+        assert_eq!(site_permission_decision_label(false, false), "Ditolak");
+        assert_eq!(site_permission_decision_label(true, true), "Allowed");
+        assert_eq!(site_permission_decision_label(false, true), "Denied");
+        assert_eq!(
+            site_info_permissions_empty_label(false),
+            "Belum ada izin untuk situs ini"
+        );
+        assert_eq!(
+            site_info_revoke_all_label(4, false),
+            "Cabut semua izin situs ini (4)"
+        );
+        // Cabut per baris hanya jenis itu.
+        assert!(s.revoke_site_permission("https://a.com", K::Camera));
+        assert_eq!(
+            s.site_permissions_for_origin("https://a.com/"),
+            vec![
+                (K::Microphone, false),
+                (K::Geolocation, true),
+                (K::Notifications, false),
+            ]
+        );
+        // Cabut semua origin ini: origin lain utuh,
+        // cabut kedua tidak mengubah apa-apa.
+        assert_eq!(s.revoke_site_permissions_for_origin("https://a.com:443/x"), 3);
+        assert!(s.site_permissions_for_origin("https://a.com/").is_empty());
+        assert_eq!(s.revoke_site_permissions_for_origin("https://a.com/"), 0);
+        assert_eq!(
+            s.site_permissions_for_origin("https://www.a.com/"),
+            vec![(K::Camera, false)]
+        );
+        assert_eq!(
+            s.site_permissions_for_origin("http://localhost:8080/"),
+            vec![(K::Camera, true)]
+        );
+        assert_eq!(s.revoke_site_permissions_for_origin(HOME_URL), 0);
+    }
+
+    #[test]
+    fn info_situs_izin_data_rusak_dilewati_aman() {
+        use SitePermissionKind as K;
+        // Entri rusak, jenis asing, origin tidak kanonik,
+        // dan keputusan yang gerbangnya menolak dilewati;
+        // entri sah lain tetap tampil, dobel terakhir
+        // menang. Cabut semua hanya menghapus yang sah
+        // milik origin ini.
+        let mut s = parse_settings(
+            r#"{"site_permissions":[
+                ["https://a.com","camera",true],
+                "rusak",
+                ["https://a.com","ngawur",true],
+                ["https://A.com","microphone",true],
+                ["http://a.com","camera",true],
+                ["https://a.com","notifications","ya"],
+                ["https://a.com","camera",false],
+                ["https://lain.example","camera",true]
+            ]}"#,
+        );
+        assert_eq!(
+            s.site_permissions_for_origin("https://a.com/jalan"),
+            vec![(K::Camera, false)]
+        );
+        assert_eq!(s.revoke_site_permissions_for_origin("https://a.com/"), 1);
+        assert!(s.site_permissions_for_origin("https://a.com/").is_empty());
+        assert_eq!(
+            s.site_permissions_for_origin("https://lain.example/"),
+            vec![(K::Camera, true)]
+        );
+        // Mentah belum sanitasi pun aman dibaca panel.
+        let mentah = Settings {
+            site_permissions: vec![
+                serde_json::json!(["https://a.com", "geolocation", true]),
+                serde_json::json!({"bukan": "tripel"}),
+                serde_json::json!(["https://a.com", "camera"]),
+                serde_json::json!([42, "camera", true]),
+            ],
+            ..Settings::default()
+        };
+        assert_eq!(
+            mentah.site_permissions_for_origin("https://a.com/"),
+            vec![(K::Geolocation, true)]
+        );
+    }
+
+    #[test]
+    fn info_situs_menu_dan_label_keamanan_jujur() {
+        // Menu: beranda/tab tidur nonaktif beralasan,
+        // privat/sekali pakai halaman web tetap boleh
+        // lihat (keadaan tidak bergantung jenis tab).
+        assert_eq!(site_info_menu_state(HOME_URL, false), "home");
+        assert_eq!(site_info_menu_state(HOME_URL, true), "home");
+        assert!(site_info_menu_label("home", false).contains("beranda"));
+        assert_eq!(
+            site_info_menu_state("https://contoh.id/a", false),
+            "sleeping"
+        );
+        assert!(site_info_menu_label("sleeping", false).contains("tab tidur"));
+        assert!(site_info_menu_label("sleeping", true).contains("sleeping tab"));
+        assert_eq!(site_info_menu_state("https://contoh.id/a", true), "ok");
+        assert_eq!(site_info_menu_state("http://192.168.1.1/", true), "ok");
+        assert_eq!(site_info_menu_label("ok", false), "Info situs");
+        assert_eq!(site_info_menu_label("ok", true), "Site information");
+        for url in ["about:blank", "data:text/html,halo", "file:///C:/a.html"] {
+            assert_eq!(site_info_menu_state(url, true), "invalid", "{url}");
+        }
+        assert!(site_info_menu_label("invalid", false)
+            .contains("tidak tersedia di halaman ini"));
+        // HTTPS terenkripsi tanpa klaim situs jujur;
+        // HTTP dan sertifikat bermasalah melarang data
+        // penting; lokal tetap tidak terenkripsi.
+        let https = site_security_detail_label(SiteSecurity::Encrypted, false);
+        assert!(https.contains("terenkripsi"));
+        assert!(https.contains("tidak menjamin situsnya jujur"));
+        assert!(site_security_detail_label(SiteSecurity::InsecureHttp, false)
+            .contains("Jangan masukkan kata sandi"));
+        assert!(site_security_detail_label(SiteSecurity::LocalHttp, false)
+            .contains("tetap tidak terenkripsi"));
+        assert!(site_security_detail_label(
+            SiteSecurity::InvalidCertificate(2),
+            false
+        )
+        .contains("tidak bisa dipastikan aman"));
+        // Privat/sekali pakai: izin profil tidak bocor.
+        let privat = site_info_session_permissions_label("private", false)
+            .expect("privat");
+        assert!(privat.contains("Hanya untuk sesi privat ini"));
+        assert!(privat.contains("tidak ditampilkan atau diubah"));
+        assert!(privat.contains("tidak disimpan"));
+        let sekali = site_info_session_permissions_label("sekali-pakai", false)
+            .expect("sekali pakai");
+        assert!(sekali.contains("tab sekali pakai ini"));
+        assert!(sekali.contains("tidak ditampilkan atau diubah"));
+        assert_eq!(site_info_session_permissions_label("normal", false), None);
     }
 
     #[test]
