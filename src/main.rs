@@ -9118,6 +9118,12 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                     // sebenarnya dan nomor barisnya dipetakan
                     // buat klik; peta dibangun dari dokumen
                     // yang sama persis dengan yang dilukis.
+                    // Istilah dt dan definisi dd yang sudah
+                    // divalidasi berkelompok di host lewat
+                    // apa adanya: native melukis dt tebal rata
+                    // kiri dan dd menjorok, tautan/gambar/
+                    // penanda catatan lampirannya baris
+                    // tersendiri sesudahnya seperti blok lain.
                     // Baris tiap blok dicatat buat tujuan
                     // lompatan daftar isi dan catatan.
                     // Catatan kaki/endnote berpasangan:

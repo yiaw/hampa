@@ -431,6 +431,10 @@ struct Shared {
     /// Huruf tautan mode baca 18px bergaris bawah, dibuat
     /// sekali di install.
     font_reader_link: HFONT,
+    /// Huruf istilah daftar definisi mode baca 18px tebal,
+    /// dibuat sekali di install; ketebalannya penanda
+    /// buatan UI yang tidak bisa ditiru isi halaman.
+    font_reader_bold: HFONT,
     /// Some(nama grup lama) selama kolom alamat dipakai
     /// mengedit nama grup; Enter menerapkan, Esc batal.
     rename_mode: Option<String>,
@@ -1070,11 +1074,14 @@ unsafe fn wrapped_text_height(hdc: HDC, width: i32, txt: &str) -> i32 {
 
 /// Indentasi baris mode baca menurut jenisnya: li/
 /// blockquote/tautan/penanda dan isi catatan 18px,
-/// entri daftar isi toc0-toc3
+/// definisi dd 24px (istilah dt rata kiri tebal, jadi
+/// pasangan istilah-definisi jelas dan penandanya buatan
+/// UI), entri daftar isi toc0-toc3
 /// 14px per langkah relatif terdangkal (maks 42px, Frigg),
 /// sisanya rata kiri kolom.
 fn reader_row_indent(kind: &str, scale: f64) -> i32 {
     match kind {
+        "dd" => s(scale, 24),
         "li" | "blockquote" | "a" | "fnref" | "fn" => s(scale, 18),
         "toc1" => s(scale, 14),
         "toc2" => s(scale, 28),
@@ -1128,7 +1135,10 @@ fn reader_active_toc_row(
 /// bawah yang kliknya menggulir ke isi catatannya di
 /// daftar catatan akhir panel (notehead kepalanya), dan
 /// fn isi catatan yang kliknya kembali ke penanda asal
-/// persisnya; entri aktif mengikuti gulir diberi
+/// persisnya, dt istilah daftar definisi tebal rata kiri
+/// dan dd definisinya menjorok 24px (penanda buatan UI,
+/// isi halaman tidak bisa menirunya); entri aktif
+/// mengikuti gulir diberi
 /// garis kiri aksen, bukan cuma beda warna (Hathor).
 /// Tombol Tutup
 /// berlabel jelas, area klik
@@ -1155,7 +1165,16 @@ unsafe fn paint_reader(hdc: HDC, w: i32, h: i32, sh: &Shared, p: &Palette) {
     let mut heights: Vec<i32> = Vec::with_capacity(snap.panel_rows.len());
     for (main, kind) in &snap.panel_rows {
         let big = matches!(kind.as_str(), "title" | "h1");
-        SelectObject(hdc, if big { sh.font_reader_title } else { sh.font_reader } as _);
+        SelectObject(
+            hdc,
+            if big {
+                sh.font_reader_title
+            } else if kind == "dt" {
+                sh.font_reader_bold
+            } else {
+                sh.font_reader
+            } as _,
+        );
         let indent = reader_row_indent(kind, scale);
         heights.push(wrapped_text_height(hdc, col_w - indent, main));
     }
@@ -1196,6 +1215,8 @@ unsafe fn paint_reader(hdc: HDC, w: i32, h: i32, sh: &Shared, p: &Palette) {
                 hdc,
                 if big {
                     sh.font_reader_title
+                } else if kind == "dt" {
+                    sh.font_reader_bold
                 } else if kind == "a" || kind == "fnref" || toc_entry {
                     sh.font_reader_link
                 } else {
@@ -3042,6 +3063,11 @@ pub fn install(hwnd_isize: isize, scale: f64, wake: Box<dyn Fn()>) {
             -s(scale, 18), 0, 0, 0, 400, 0, 1, 0, 0, 0, 0, 5, 0,
             wide("Segoe UI").as_ptr(),
         );
+        // Istilah daftar definisi 18px tebal (700).
+        let font_reader_bold = CreateFontW(
+            -s(scale, 18), 0, 0, 0, 700, 0, 0, 0, 0, 0, 0, 5, 0,
+            wide("Segoe UI").as_ptr(),
+        );
         let mut client: RECT = std::mem::zeroed();
         GetClientRect(hwnd, &mut client);
         let r = edit_rect(client.right, scale, "");
@@ -3108,6 +3134,7 @@ pub fn install(hwnd_isize: isize, scale: f64, wake: Box<dyn Fn()>) {
                 reader_click_rects: RefCell::new(Vec::new()),
                 reader_row_tops: RefCell::new(Vec::new()),
                 font_reader_link,
+                font_reader_bold,
                 rename_mode: None,
                 bookmark_edit: false,
                 bookmark_search: false,

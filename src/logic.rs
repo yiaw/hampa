@@ -8122,9 +8122,10 @@ pub const READER_MAX_LIST_DEPTH: usize = 6;
 /// 200.000 huruf hasil sah dalam UTF-8 plus overhead blok.
 pub const READER_MAX_PAYLOAD_BYTES: usize = 1024 * 1024;
 /// Ambang ketersediaan: artikel dianggap layak dibaca
-/// kalau punya minimal 2 blok paragraf (p, li, atau
-/// blockquote) dan total minimal 400 huruf blok teks
-/// utama (tautan dan alt gambar tidak menghitung). Di
+/// kalau punya minimal 2 blok paragraf (p, li,
+/// blockquote, atau dd definisi) dan total minimal 400
+/// huruf blok teks utama (tautan dan alt gambar tidak
+/// menghitung). Di
 /// bawah itu panel jujur bilang mode baca tidak tersedia
 /// untuk halaman ini, bukan overlay kosong atau potongan
 /// menu/beranda.
@@ -8188,6 +8189,10 @@ pub enum ReaderUnavailable {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReaderBlock {
     /// Jenis blok allowlist: h1-h6, p, li, blockquote, pre,
+    /// dt (istilah daftar definisi, tebal rata kiri) dan
+    /// dd (definisinya, menjorok; pasangan dt/dd hanya
+    /// diakui berkelompok dt diikuti dd, lihat
+    /// normalize_reader_definition_lists),
     /// img (penanda gambar dihilangkan; teks = keterangan
     /// figcaption yang menyatu ke penanda, atau alt bila
     /// keterangan kosong, sudah disanitasi dan dibatasi,
@@ -8602,6 +8607,83 @@ pub fn reader_note_label(number: usize, text: &str, en: bool) -> String {
     }
 }
 
+/// Kelompok daftar definisi yang diakui panel: satu atau
+/// lebih dt berurutan diikuti satu atau lebih dd, urutan
+/// dokumen dipertahankan apa adanya (Pangu), baris
+/// lampiran sesudah istilah/definisi (tautan a, penanda
+/// gambar img, penanda catatan fnref) tidak memutus
+/// kelompoknya. dt baru sesudah dd memulai kelompok
+/// berikutnya. dt tanpa dd sesudahnya dan dd tanpa dt
+/// sebelumnya bukan pasangan istilah-definisi: jenisnya
+/// diturunkan jadi paragraf biasa di host (payload script
+/// tidak dipercaya), teksnya tetap tampil sebagai teks
+/// polos tersanitasi dan tautan lampirannya tetap bisa
+/// diklik, tapi tidak pernah tampil sebagai daftar
+/// definisi. Istilah tebal rata kiri dan definisi
+/// menjorok adalah penanda buatan UI di panel, jadi isi
+/// halaman tidak bisa meniru label/penandanya
+/// (Sif/Forseti). Hidup di memori saja bersama
+/// dokumennya, termasuk tab privat dan Sekali Pakai.
+pub fn normalize_reader_definition_lists(blocks: &mut [ReaderBlock]) {
+    fn lampiran(kind: &str) -> bool {
+        matches!(kind, "a" | "img" | "fnref")
+    }
+    let mut i = 0;
+    while i < blocks.len() {
+        if !matches!(blocks[i].kind.as_str(), "dt" | "dd") {
+            i += 1;
+            continue;
+        }
+        // Satu rentang dt/dd plus lampirannya; blok lain
+        // (termasuk isi catatan fn) memutus rentangnya.
+        let mut j = i;
+        while j < blocks.len()
+            && (matches!(blocks[j].kind.as_str(), "dt" | "dd")
+                || lampiran(&blocks[j].kind))
+        {
+            j += 1;
+        }
+        // Di dalam rentang, kelompok sah = dt+ lalu dd+;
+        // dt sesudah dd membuka kelompok baru. Kelompok
+        // yang tidak lengkap diturunkan jadi p.
+        let mut kelompok: Vec<usize> = Vec::new();
+        let mut ada_dt = false;
+        let mut ada_dd = false;
+        fn tutup(
+            blocks: &mut [ReaderBlock],
+            kelompok: &mut Vec<usize>,
+            ada_dt: bool,
+            ada_dd: bool,
+        ) {
+            if !(ada_dt && ada_dd) {
+                for &idx in kelompok.iter() {
+                    blocks[idx].kind = "p".to_string();
+                }
+            }
+            kelompok.clear();
+        }
+        for idx in i..j {
+            match blocks[idx].kind.as_str() {
+                "dt" => {
+                    if ada_dd {
+                        tutup(blocks, &mut kelompok, ada_dt, ada_dd);
+                        ada_dd = false;
+                    }
+                    ada_dt = true;
+                    kelompok.push(idx);
+                }
+                "dd" => {
+                    ada_dd = true;
+                    kelompok.push(idx);
+                }
+                _ => {}
+            }
+        }
+        tutup(blocks, &mut kelompok, ada_dt, ada_dd);
+        i = j;
+    }
+}
+
 /// Parse + validasi payload IPC mode baca dari halaman.
 /// Ukuran diperiksa sebelum parse. Semua teks disanitasi
 /// dan dibatasi di host (batas script tidak dipercaya):
@@ -8622,7 +8704,11 @@ pub fn reader_note_label(number: usize, text: &str, en: bool) -> String {
 /// membawa `id` yang lolos sanitize_reader_note_id dan
 /// jumlahnya dibatasi; teks label penanda dibuang di host
 /// (label panel buatan UI), pasangan penanda-catatan
-/// dibangun reader_notes dari id itu saja. Alasan tidak
+/// dibangun reader_notes dari id itu saja. Istilah dt dan
+/// definisi dd hanya diakui berkelompok dt diikuti dd
+/// (normalize_reader_definition_lists); yang tidak
+/// berpasangan diturunkan jadi paragraf biasa, teksnya
+/// disanitasi seperti blok teks lain. Alasan tidak
 /// tersedia dan penanda media aktif allowlist boolean/
 /// enum pendek dari script, bukan teks bebas halaman.
 /// Mengembalikan (id tab, token permintaan, dokumen).
@@ -8668,7 +8754,8 @@ pub fn parse_reader_payload(body: &str) -> Option<(u64, u64, ReaderDoc)> {
             if !matches!(
                 kind,
                 "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "p" | "li"
-                    | "blockquote" | "pre" | "img" | "a" | "fnref" | "fn"
+                    | "blockquote" | "pre" | "dt" | "dd" | "img" | "a"
+                    | "fnref" | "fn"
             ) {
                 continue;
             }
@@ -8787,9 +8874,15 @@ pub fn parse_reader_payload(body: &str) -> Option<(u64, u64, ReaderDoc)> {
             // Penanda/isi catatan tidak didedupe dari teks
             // berurutan: penanda kembar dan catatan berteks
             // sama tapi id beda tetap pasangan sendiri.
+            // Istilah/definisi juga tidak: dt dan dd yang
+            // teksnya sama persis, atau beberapa dt/dd
+            // berurutan berteks sama, tetap kelompoknya
+            // sendiri urutan dokumen.
             if kind != "img"
                 && kind != "fnref"
                 && kind != "fn"
+                && kind != "dt"
+                && kind != "dd"
                 && doc.blocks.last().is_some_and(|b| {
                     b.text == text && (kind != "a" || b.url == url)
                 })
@@ -8829,6 +8922,10 @@ pub fn parse_reader_payload(body: &str) -> Option<(u64, u64, ReaderDoc)> {
             });
         }
     }
+    // Kelompok dt/dd divalidasi ulang di host sesudah
+    // semua batas: yang tidak berpasangan jadi paragraf
+    // biasa, bukan daftar definisi.
+    normalize_reader_definition_lists(&mut doc.blocks);
     Some((id, token, doc))
 }
 
@@ -8878,7 +8975,7 @@ pub fn reader_link_label(text: &str, url: &str) -> String {
 
 /// Artikel layak ditampilkan di mode baca menurut ambang:
 /// minimal READER_MIN_PARAGRAPH_BLOCKS blok paragraf
-/// (p/li/blockquote) dan total blok minimal
+/// (p/li/blockquote/dd definisi) dan total blok minimal
 /// READER_MIN_TOTAL_CHARS huruf. Alt penanda gambar dan
 /// teks tautan tidak menghitung, jadi halaman galeri/menu
 /// pendek jujur
@@ -8887,7 +8984,9 @@ pub fn reader_available(doc: &ReaderDoc) -> bool {
     let paragraphs = doc
         .blocks
         .iter()
-        .filter(|b| matches!(b.kind.as_str(), "p" | "li" | "blockquote"))
+        .filter(|b| {
+            matches!(b.kind.as_str(), "p" | "li" | "blockquote" | "dd")
+        })
         .count();
     let total: usize = doc
         .blocks
@@ -9194,7 +9293,24 @@ pub fn reader_result_current(
 /// catatannya (maks 200, tautan internal di dalamnya
 /// dibuang dari teks, tautan http/https-nya tetap jadi
 /// baris a), pasangan dibangun host dari fragment
-/// target, bukan teks label penanda;
+/// target, bukan teks label penanda. Daftar definisi dl
+/// diekstrak sebagai subtree utuh di posisi DOM-nya:
+/// dt/dd langsung atau terbungkus div, urutan dokumen
+/// dipertahankan, beberapa dt berurutan + beberapa dd
+/// satu kelompok; hanya kelompok dt diikuti dd yang jadi
+/// blok dt/dd, istilah/definisi yatim jadi paragraf
+/// biasa. dl bersarang di dalam dt/dd diekstrak sesudah
+/// induknya dan dl di dalam li/blockquote sesudah blok
+/// induknya (teks induk tidak memuat isi dl), jadi tidak
+/// ada isi yang dipanen dobel; dl di dalam
+/// figure/pre/baris tabel tetap rata sebagai teks wadahnya.
+/// Tautan http/https di dt/dd jadi baris a sesudahnya
+/// (skema lain tidak pernah jadi tautan, userinfo
+/// dibuang host), gambar/figure di dt/dd jadi penanda
+/// gambar yang sama tanpa unduhan baru, penanda catatan
+/// di dt/dd ikut sesudahnya. Nol proses/renderer/
+/// unduhan baru dan tanpa shortcut baru; hasilnya memori
+/// saja semua tab termasuk privat/Sekali Pakai.
 /// nav/header/footer/aside/form/dialog/iframe, elemen
 /// tersembunyi, dan blok iklan/berbagi/rekomendasi menurut
 /// class/id dilewati; blok yang mayoritas tautan dibuang;
@@ -9220,7 +9336,7 @@ function visible(el){var n=el;while(n&&n!==document.body){if(n.hidden||n.getAttr
 try{var cs=window.getComputedStyle(el);if(cs.display==='none'||cs.visibility==='hidden')return false;if(el.offsetParent===null&&cs.position!=='fixed')return false;}catch(e){}return true;}
 function inJunk(el,root){var n=el;while(n&&n!==root){var c='';try{c=(n.className&&n.className.baseVal!==undefined?n.className.baseVal:n.className||'')+' '+(n.id||'');}catch(e){}
 if(junk.test(c))return true;n=n.parentElement;}return false;}
-function score(el){var s=0;var ps=el.querySelectorAll('p,li,blockquote');
+function score(el){var s=0;var ps=el.querySelectorAll('p,li,blockquote,dd');
 for(var i=0;i<ps.length;i++){if(++scanned>25000)break;var len=textOf(ps[i],false).length;if(len>=40)s+=Math.min(len,2000);}
 var hs=el.querySelectorAll('h1,h2,h3');s+=hs.length*100;
 var links=el.querySelectorAll('a');var linkText=0;
@@ -9244,12 +9360,16 @@ else if(bestSem)root=bestSem;
 if(!root){send(document.title||'',[],'none',false,false);return;}
 var media=false;var medias=document.querySelectorAll('video,audio');
 for(var m=0;m<medias.length;m++){if(!medias[m].paused&&!medias[m].ended){media=true;break;}}
-var els=root.querySelectorAll('h1,h2,h3,h4,h5,h6,p,li,blockquote,pre,figure,img,figcaption,caption,tr');
+var els=root.querySelectorAll('h1,h2,h3,h4,h5,h6,p,li,blockquote,pre,figure,img,figcaption,caption,tr,dl');
 var linkCount=0;
-function pushLinks(el){if(linkCount>=200)return;var as=el.querySelectorAll('a[href]');var added=0;
+function pushLinks(el,dlScope){if(linkCount>=200)return;var as=el.querySelectorAll('a[href]');var added=0;
 for(var i=0;i<as.length&&added<8&&linkCount<200&&blocks.length<1500;i++){var a=as[i];
 var href='';try{href=a.href||'';}catch(e){}
 if(!/^https?:\/\//i.test(href))continue;
+var aDl=a.closest('dl');
+if(dlScope){if(aDl!==dlScope)continue;
+if(a.closest('figure')&&!el.closest('figure'))continue;}
+else if(aDl&&aDl!==el&&el.contains(aDl))continue;
 if(a.closest(skip)||inJunk(a,root)||!visible(a))continue;
 blocks.push({k:'a',t:textOf(a,false).slice(0,300),u:href.slice(0,2048)});linkCount++;added++;}}
 var blocks=[];var total=0;var paras=0;var prev='';var trunc=false;var title='';
@@ -9286,7 +9406,7 @@ if(noteEls[ni].contains(refAnchors[ri])){refAnchors.splice(ri,1);refFrags.splice
 function pushFnRefs(el){for(var i=0;i<refAnchors.length;i++){
 if(blocks.length>=1500){trunc=true;return;}
 var a=refAnchors[i];if(!el.contains(a))continue;
-var holder=a.closest('p,li,blockquote,h1,h2,h3,h4,h5,h6,figcaption,caption');
+var holder=a.closest('p,li,blockquote,h1,h2,h3,h4,h5,h6,figcaption,caption,dt,dd');
 if(holder&&holder!==el)continue;
 blocks.push({k:'fnref',t:'',id:refFrags[i].slice(0,800)});}}
 var emittedNotes=[];
@@ -9312,10 +9432,105 @@ function ownCaptions(fig){var caps=fig.querySelectorAll('figcaption');var out=[]
 for(var i=0;i<caps.length;i++){var cap=caps[i];if(cap.closest('figure')!==fig)continue;
 if(cap.closest(skip)||inJunk(cap,root)||!visible(cap))continue;
 var ct=textOf(cap,false);if(ct)out.push({el:cap,t:ct});}return out;}
-function blockText(el){if(!el.querySelector('figure,figcaption'))return textOf(el,false);
-var cl=el.cloneNode(true);var rm=cl.querySelectorAll('figure,figcaption');
+function blockText(el){if(!el.querySelector('figure,figcaption,dl'))return textOf(el,false);
+var cl=el.cloneNode(true);var rm=cl.querySelectorAll('figure,figcaption,dl');
 for(var i=0;i<rm.length;i++)rm[i].remove();
 return (cl.textContent||'').replace(/\s+/g,' ').trim();}
+var doneDl=[];
+function emitDlAttachments(el,dl){
+var media=el.querySelectorAll('figure,img');
+for(var i=0;i<media.length;i++){var m=media[i];var mt=m.tagName.toLowerCase();
+if(m.closest('dl')!==dl)continue;
+if(mt==='img'&&m.closest('figure'))continue;
+if(blocks.length>=1500){trunc=true;return false;}
+if(mt==='figure'){var fimgs=ownImgs(m);var fcaps=ownCaptions(m);var fparts=[];
+for(var fi=0;fi<fcaps.length;fi++)fparts.push(fcaps[fi].t);
+var fcap=fparts.join(' ');
+if(fimgs.length===0){if(fcap){var ft=fcap;
+if(ft.length>20000){ft=ft.slice(0,20000);trunc=true;}
+if(total+ft.length>200000){ft=ft.slice(0,200000-total);trunc=true;
+if(ft)blocks.push({k:'p',t:ft});return false;}
+blocks.push({k:'p',t:ft});total+=ft.length;paras++;}
+for(var fl=0;fl<fcaps.length;fl++){pushLinks(fcaps[fl].el,dl);pushFnRefs(fcaps[fl].el);}continue;}
+var falts=[];for(var fa=0;fa<fimgs.length&&falts.length<20;fa++)
+falts.push((fimgs[fa].getAttribute('alt')||'').slice(0,300));
+blocks.push({k:'img',t:falts.length?falts[0]:'',c:fcap.slice(0,2000),n:fimgs.length,alts:falts});
+for(var fl2=0;fl2<fcaps.length;fl2++){pushLinks(fcaps[fl2].el,dl);pushFnRefs(fcaps[fl2].el);}continue;}
+if(!imgOk(m))continue;
+var pic=m.closest('picture');
+if(pic){if(seenPictures.indexOf(pic)>=0)continue;seenPictures.push(pic);}
+blocks.push({k:'img',t:(m.getAttribute('alt')||'').slice(0,300)});}
+pushLinks(el,dl);pushFnRefs(el);
+var nested=el.querySelectorAll('dl');
+for(var d=0;d<nested.length;d++){var nd=nested[d];
+var anc=nd.parentElement;var own=true;
+while(anc&&anc!==el){if(anc.tagName.toLowerCase()==='dl'){own=false;break;}anc=anc.parentElement;}
+if(!own||doneDl.indexOf(nd)>=0)continue;
+if(nd.closest(skip)||inJunk(nd,root)||!visible(nd))continue;
+if(!emitDl(nd))return false;}
+return true;}
+function emitDl(dl){
+doneDl.push(dl);
+var items=[];var kids=dl.children;
+for(var i=0;i<kids.length;i++){var k=kids[i];var kt=k.tagName.toLowerCase();
+if(kt==='dt'||kt==='dd'||kt==='p')items.push(k);
+else if(kt==='div'){var sub=k.children;
+for(var s2=0;s2<sub.length;s2++){var st=sub[s2].tagName.toLowerCase();
+if(st==='dt'||st==='dd'||st==='p')items.push(sub[s2]);}}}
+var entries=[];
+for(var a=0;a<items.length;a++){var it=items[a];
+if(it.closest(skip)||inJunk(it,root)||!visible(it))continue;
+var noteIdx=-1;
+for(var n2=0;n2<noteEls.length;n2++){
+if(noteEls[n2]===it||noteEls[n2].contains(it)){noteIdx=n2;break;}}
+if(noteIdx>=0){entries.push({el:it,kind:'fn',t:'',note:noteIdx});continue;}
+var t=blockText(it);
+if(!t&&!it.querySelector('dl,figure,img'))continue;
+entries.push({el:it,kind:t?it.tagName.toLowerCase():'p',t:t,note:-1});}
+if(entries.length===0){
+var ft2=blockText(dl);
+if(ft2&&ft2!==prev){
+if(blocks.length>=1500){trunc=true;prev='';return false;}
+if(ft2.length>20000){ft2=ft2.slice(0,20000);trunc=true;}
+if(total+ft2.length>200000){ft2=ft2.slice(0,200000-total);trunc=true;
+if(ft2)blocks.push({k:'p',t:ft2});prev='';return false;}
+blocks.push({k:'p',t:ft2});total+=ft2.length;paras++;}
+if(!emitDirectDl(kids)){prev='';return false;}
+prev='';return true;}
+var group=[];var hasDt=false;var hasDd=false;
+function closeGroup(){
+if(!(hasDt&&hasDd)){for(var g=0;g<group.length;g++)group[g].kind='p';}
+group=[];hasDt=false;hasDd=false;}
+for(var e=0;e<entries.length;e++){var en=entries[e];
+if(en.kind==='fn'||en.kind==='p'){closeGroup();continue;}
+if(en.kind==='dt'&&hasDd)closeGroup();
+if(en.kind==='dt')hasDt=true;else hasDd=true;
+group.push(en);}
+closeGroup();
+for(var e2=0;e2<entries.length;e2++){var en2=entries[e2];
+if(en2.kind==='fn'){
+if(!emitNote(noteEls[en2.note],noteFrags[en2.note])){prev='';return false;}
+continue;}
+if(en2.t){
+if(blocks.length>=1500){trunc=true;prev='';return false;}
+var t2=en2.t;
+if(t2.length>20000){t2=t2.slice(0,20000);trunc=true;}
+if(total+t2.length>200000){t2=t2.slice(0,200000-total);trunc=true;
+if(t2)blocks.push({k:en2.kind,t:t2});prev='';return false;}
+blocks.push({k:en2.kind,t:t2});total+=t2.length;
+if(en2.kind==='dd'||en2.kind==='p')paras++;}
+if(!emitDlAttachments(en2.el,dl)){prev='';return false;}}
+if(!emitDirectDl(kids)){prev='';return false;}
+prev='';return true;}
+function emitDirectDl(kids){
+for(var c2=0;c2<kids.length;c2++){var ck=kids[c2];
+var cands=ck.tagName.toLowerCase()==='dl'?[ck]:
+ck.tagName.toLowerCase()==='div'?ck.children:[];
+for(var c3=0;c3<cands.length;c3++){var cd=cands[c3];
+if(cd.tagName.toLowerCase()!=='dl'||doneDl.indexOf(cd)>=0)continue;
+if(cd.closest(skip)||inJunk(cd,root)||!visible(cd))continue;
+if(!emitDl(cd))return false;}}
+return true;}
 for(var j2=0;j2<els.length;j2++){if(++scanned>25000){trunc=true;break;}
 if(blocks.length>=1500){trunc=true;break;}
 var el=els[j2];var tag=el.tagName.toLowerCase();
@@ -9323,6 +9538,15 @@ if(el.closest(skip)||inJunk(el,root))continue;
 var ownerNote=-1;for(var oni=0;oni<noteEls.length;oni++){
 if(noteEls[oni]===el||noteEls[oni].contains(el)){ownerNote=oni;break;}}
 if(ownerNote>=0){if(!emitNote(noteEls[ownerNote],noteFrags[ownerNote]))break;continue;}
+var ancDl=el.parentElement?el.parentElement.closest('dl'):null;
+if(ancDl&&root.contains(ancDl))continue;
+if(tag==='dl'){
+if(el.closest('figure,pre,tr'))continue;
+var danc=el.parentElement;var ddepth=0;
+while(danc&&danc!==root){var dtn=danc.tagName.toLowerCase();
+if(dtn==='ul'||dtn==='ol')ddepth++;danc=danc.parentElement;}
+if(ddepth>6||!visible(el))continue;
+if(!emitDl(el))break;continue;}
 if(tag==='figure'){var fimgs=ownImgs(el);var fcaps=ownCaptions(el);var fparts=[];
 for(var fi=0;fi<fcaps.length;fi++)fparts.push(fcaps[fi].t);
 var fcap=fparts.join(' ');
@@ -16318,7 +16542,7 @@ mod tests {
         assert!(script.contains("var ID=7,TOKEN=42"));
         assert!(script.contains("window.ipc.postMessage"));
         assert!(script.contains("article,main,[role=\"main\"]"));
-        assert!(script.contains("h1,h2,h3,h4,h5,h6,p,li,blockquote,pre,figure,img,figcaption,caption,tr"));
+        assert!(script.contains("h1,h2,h3,h4,h5,h6,p,li,blockquote,pre,figure,img,figcaption,caption,tr,dl"));
         // figure jadi satu penanda di posisi DOM-nya:
         // keterangan menyatu (c), alt per gambar (alts),
         // jumlah gambar (n); img/figcaption di dalam
@@ -16837,6 +17061,142 @@ mod tests {
             "backref|backlink",
             "closest('sup')",
             "noteEls",
+        ] {
+            assert!(script.contains(wajib), "{wajib}");
+        }
+    }
+
+    #[test]
+    fn mode_baca_daftar_definisi_kelompok_dan_urutan() {
+        // Beberapa dt berurutan + beberapa dd satu
+        // kelompok urutan dokumen dipertahankan, kelompok
+        // berikutnya mulai di dt sesudah dd, lampiran
+        // tautan/gambar/penanda catatan sesudah istilah
+        // atau definisi tidak memutus kelompoknya.
+        let body = "{\"cmd\":\"reader\",\"id\":7,\"token\":42,\"title\":\"T\",\"blocks\":[\
+            {\"k\":\"p\",\"t\":\"Pembuka.\"},\
+            {\"k\":\"dt\",\"t\":\"RAM\"},\
+            {\"k\":\"dt\",\"t\":\"Memori\"},\
+            {\"k\":\"a\",\"t\":\"Sumber\",\"u\":\"https://contoh.id/ram\"},\
+            {\"k\":\"dd\",\"t\":\"Memori kerja sementara.\"},\
+            {\"k\":\"img\",\"t\":\"Foto modul\"},\
+            {\"k\":\"dd\",\"t\":\"Isinya hilang saat mati.\"},\
+            {\"k\":\"dt\",\"t\":\"SSD\"},\
+            {\"k\":\"dd\",\"t\":\"Penyimpanan tetap.\"},\
+            {\"k\":\"p\",\"t\":\"Penutup.\"}]}";
+        let (_, _, doc) = parse_reader_payload(body).unwrap();
+        let kinds: Vec<&str> =
+            doc.blocks.iter().map(|b| b.kind.as_str()).collect();
+        assert_eq!(
+            kinds,
+            ["p", "dt", "dt", "a", "dd", "img", "dd", "dt", "dd", "p"]
+        );
+        assert_eq!(doc.blocks[1].text, "RAM");
+        assert_eq!(doc.blocks[4].text, "Memori kerja sementara.");
+        // dt dan dd berteks sama persis tidak didedupe,
+        // pasangan tetap utuh
+        let (_, _, doc) = parse_reader_payload(&reader_payload(&[
+            ("dt", "Sama"),
+            ("dd", "Sama"),
+            ("dt", "Sama"),
+            ("dd", "Sama"),
+        ]))
+        .unwrap();
+        let kinds: Vec<&str> =
+            doc.blocks.iter().map(|b| b.kind.as_str()).collect();
+        assert_eq!(kinds, ["dt", "dd", "dt", "dd"]);
+    }
+
+    #[test]
+    fn mode_baca_daftar_definisi_yatim_jadi_paragraf() {
+        // dl hanya tampil bila dt diikuti dd: dd tanpa dt,
+        // dt tanpa dd (termasuk di ujung dan terputus blok
+        // lain) turun jadi paragraf biasa di host, teksnya
+        // tetap tampil polos, bukan daftar definisi.
+        let (_, _, doc) = parse_reader_payload(&reader_payload(&[
+            ("dd", "Definisi yatim."),
+            ("dt", "Istilah sah"),
+            ("dd", "Definisinya."),
+            ("dt", "Istilah yatim"),
+            ("p", "Pemutus."),
+            ("dt", "Istilah ujung"),
+        ]))
+        .unwrap();
+        let kinds: Vec<&str> =
+            doc.blocks.iter().map(|b| b.kind.as_str()).collect();
+        assert_eq!(kinds, ["p", "dt", "dd", "p", "p", "p"]);
+        assert_eq!(doc.blocks[0].text, "Definisi yatim.");
+        assert_eq!(doc.blocks[3].text, "Istilah yatim");
+        // kelompok sah sesudah dd yatim tetap sah, dan
+        // kelompok dt-dt tanpa dd di tengah turun semua
+        let (_, _, doc) = parse_reader_payload(&reader_payload(&[
+            ("dt", "A"),
+            ("dt", "B"),
+            ("p", "Pemutus."),
+            ("dd", "Yatim."),
+            ("dt", "C"),
+            ("dd", "Definisi C."),
+        ]))
+        .unwrap();
+        let kinds: Vec<&str> =
+            doc.blocks.iter().map(|b| b.kind.as_str()).collect();
+        assert_eq!(kinds, ["p", "p", "p", "p", "dt", "dd"]);
+    }
+
+    #[test]
+    fn mode_baca_daftar_definisi_sanitasi_tautan_dan_ambang() {
+        // Teks istilah/definisi teks biasa tersanitasi
+        // bidi/kontrol seperti blok lain; tautan lampiran
+        // dt/dd host asli userinfo dibuang, skema
+        // berbahaya tidak jadi tautan.
+        let body = "{\"cmd\":\"reader\",\"id\":7,\"token\":42,\"title\":\"T\",\"blocks\":[\
+            {\"k\":\"dt\",\"t\":\"Istilah\\u202e palsu\\u0007\"},\
+            {\"k\":\"a\",\"t\":\"Bank\",\"u\":\"https://bank.example@jahat.example/masuk\"},\
+            {\"k\":\"dd\",\"t\":\"Definisi\\u2066 bersih.\"},\
+            {\"k\":\"a\",\"t\":\"Klik\",\"u\":\"javascript:alert(1)\"},\
+            {\"k\":\"a\",\"t\":\"Sumber\",\"u\":\"https://u:p@sumber.example/x\"}]}";
+        let (_, _, doc) = parse_reader_payload(body).unwrap();
+        let kinds: Vec<&str> =
+            doc.blocks.iter().map(|b| b.kind.as_str()).collect();
+        assert_eq!(kinds, ["dt", "a", "dd", "a"]);
+        assert_eq!(doc.blocks[0].text, "Istilah palsu");
+        assert_eq!(doc.blocks[2].text, "Definisi bersih.");
+        assert_eq!(doc.blocks[1].url, "https://jahat.example/masuk");
+        assert_eq!(
+            reader_link_label(&doc.blocks[1].text, &doc.blocks[1].url),
+            "↗ Bank (jahat.example)"
+        );
+        assert_eq!(doc.blocks[3].url, "https://sumber.example/x");
+        // dd definisi menghitung blok paragraf ambang
+        // ketersediaan, dt istilah tidak
+        let doc = |blocks: Vec<(&str, usize)>| ReaderDoc {
+            blocks: blocks
+                .into_iter()
+                .enumerate()
+                .map(|(i, (kind, n))| ReaderBlock {
+                    kind: kind.into(),
+                    text: format!("{i}") + &"a".repeat(n.saturating_sub(1)),
+                    image_count: 0,
+                    url: String::new(),
+                    note_id: String::new(),
+                })
+                .collect(),
+            ..ReaderDoc::default()
+        };
+        assert!(reader_available(&doc(vec![("dt", 50), ("dd", 200), ("dd", 200)])));
+        assert!(!reader_available(&doc(vec![("dt", 200), ("dt", 200)])));
+        // script ekstraksi: dl subtree utuh, bersarang dan
+        // di li/blockquote tidak dobel, tanpa unduhan baru
+        let script = reader_extract_script(7, 42);
+        for wajib in [
+            "emitDl",
+            "emitDlAttachments",
+            "doneDl",
+            "ancDl",
+            "closest('dl')",
+            "querySelector('figure,figcaption,dl')",
+            "caption,dt,dd",
+            "pushLinks(el,dl)",
         ] {
             assert!(script.contains(wajib), "{wajib}");
         }
