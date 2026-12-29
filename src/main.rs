@@ -2720,6 +2720,82 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             }
         }
 
+        /// Keadaan menu "Salin semua tautan tab sebagai
+        /// Markdown" buat label menu: dari jumlah tab
+        /// normal http/https di memori, jadi tab tersemat,
+        /// tidur, dan grup terlipat ikut terhitung tanpa
+        /// dibangunkan, sedangkan privat/sekali pakai,
+        /// beranda, dan alamat non-web tidak (pangu,
+        /// fengbo, idun).
+        fn copy_all_markdown_links_state(&self) -> &'static str {
+            let eligible = self
+                .tabs
+                .iter()
+                .filter(|tab| all_tabs_markdown_eligible(tab.kind.as_str(), &tab.url))
+                .count();
+            all_tabs_markdown_state(eligible)
+        }
+
+        /// Salin semua tautan tab sebagai Markdown (menu
+        /// saja, tanpa shortcut): daftar "- [judul](alamat
+        /// bersih)" semua tab normal http/https persis
+        /// urutan tampil, termasuk tersemat, tidur, dan
+        /// grup terlipat, lewat jalur clipboard in-process
+        /// yang sama dengan salin tautan Markdown tunggal
+        /// (logic::all_tabs_markdown_text, inti alamat
+        /// bersih yang sama, duplikat dipertahankan).
+        /// Judul dan alamat diambil dari memori tab
+        /// (webview hidup ditanya Source-nya sesudah
+        /// redirect, seperti salin tunggal), tab tidur
+        /// memakai judul dan URL tersimpannya tanpa
+        /// dibangunkan, nol proses/renderer/fetch baru.
+        /// Tab privat dan sekali pakai, beranda, dan
+        /// alamat non-web dilewati seluruhnya; toast hanya
+        /// menyebut jumlah tersalin dan dilewati digabung,
+        /// tanpa judul atau alamat, supaya tab privat
+        /// tidak bocor (pangu, fengbo). Lebih dari 200 tab
+        /// web atau payload lebih dari 512 KiB ditolak
+        /// utuh dan clipboard lama tidak diubah (idun).
+        /// Hasil hanya diproses di memori lalu ditulis
+        /// sekali ke clipboard sistem, tidak dicatat ke
+        /// riwayat, sesi, log, atau disk apa pun;
+        /// kegagalan clipboard dilaporkan jujur tanpa
+        /// jumlah sukses dan tanpa salinan cadangan.
+        fn copy_all_markdown_links(&self) {
+            let en = self.store.settings.lang == "en";
+            let owned: Vec<(&'static str, String, String)> = self
+                .tabs
+                .iter()
+                .map(|tab| {
+                    let candidate = tab
+                        .view
+                        .as_ref()
+                        .and_then(|view| view.url().ok())
+                        .unwrap_or_else(|| tab.url.clone());
+                    (tab.kind.as_str(), tab.title.clone(), candidate)
+                })
+                .collect();
+            let refs: Vec<MarkdownTabRef> = owned
+                .iter()
+                .map(|(kind, title, url)| MarkdownTabRef { kind, title, url })
+                .collect();
+            match all_tabs_markdown_text(&refs) {
+                Ok(hasil) => {
+                    if native::copy_to_clipboard(self.hwnd, &hasil.text) {
+                        native::show_toast(
+                            self.hwnd,
+                            &all_tabs_markdown_toast(hasil.copied, hasil.skipped, en),
+                        );
+                    } else {
+                        native::show_toast(self.hwnd, all_tabs_markdown_failure_toast(en));
+                    }
+                }
+                Err(error) => {
+                    native::show_toast(self.hwnd, &all_tabs_markdown_limit_toast(&error, en));
+                }
+            }
+        }
+
         /// Buang isi panel QR dari memori: matriks dan
         /// alamat bersihnya tidak tinggal sesudah panel
         /// tutup/diganti (hel).
@@ -9155,6 +9231,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 site_info_menu: self.site_info_menu_state_active().to_string(),
                 qr_menu: self.qr_menu_state_active().to_string(),
                 copy_markdown_link: self.copy_markdown_link_state_active().to_string(),
+                copy_all_markdown_links: self.copy_all_markdown_links_state().to_string(),
                 qr_panel: if self.panel == Panel::QrAddress {
                     self.qr_code.clone().map(|code| QrSnap {
                         address: self.qr_address.clone(),
@@ -10851,6 +10928,8 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             "showQrAddress" => app.open_qr_address(),
             // Menu saja, sengaja tanpa shortcut keyboard.
             "copyMarkdownLink" => app.copy_markdown_link_active(),
+            // Menu saja, sengaja tanpa shortcut keyboard.
+            "copyAllMarkdownLinks" => app.copy_all_markdown_links(),
             "pasteGo" => app.paste_go_active(window, w, h),
             "viewSource" => app.view_source_active(window, w, h),
             "reload" => app.reload_active(false),

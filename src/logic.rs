@@ -3182,6 +3182,16 @@ pub const COPY_TITLE_MAX_CHARS: usize = 300;
 /// apa adanya. Hasil kosong berarti tidak ada judul yang
 /// layak disalin.
 pub fn clean_copy_title(title: &str) -> String {
+    clean_copy_title_capped(title, COPY_TITLE_MAX_CHARS)
+}
+
+/// Inti pembersih judul salinan dengan batas char yang
+/// bisa dipilih pemanggil: menu salin tunggal memakai
+/// COPY_TITLE_MAX_CHARS, daftar semua tab memakai batas
+/// lebih pendek supaya payload daftar tetap ramping.
+/// Aturan bersihnya persis sama, hanya batas potongnya
+/// beda.
+fn clean_copy_title_capped(title: &str, max_chars: usize) -> String {
     let mut out = String::new();
     let mut pending_space = false;
     for c in title.chars() {
@@ -3205,14 +3215,14 @@ pub fn clean_copy_title(title: &str) -> String {
         }
         out.push(c);
     }
-    if out.chars().count() <= COPY_TITLE_MAX_CHARS {
+    if out.chars().count() <= max_chars {
         return out;
     }
     // Potong ke batas char, mundur dari tengah rangkaian
     // emoji/tanda gabung supaya tidak membelahnya, lalu
     // akhiri … sebagai tanda jujur judul dipotong.
     let chars: Vec<char> = out.chars().collect();
-    let mut cut = COPY_TITLE_MAX_CHARS - 1;
+    let mut cut = max_chars - 1;
     while cut > 0 {
         let next = chars[cut];
         let prev = chars[cut - 1];
@@ -3501,9 +3511,18 @@ fn markdown_link_destination(address: &str) -> String {
 /// clipboard sistem atas klik eksplisit, tanpa jejak
 /// riwayat, sesi, log, atau disk (surtur).
 pub fn markdown_link_text(title: &str, url: &str) -> Option<String> {
+    markdown_link_text_capped(title, url, COPY_TITLE_MAX_CHARS)
+}
+
+/// Inti tautan Markdown satu tab dengan batas judul yang
+/// bisa dipilih pemanggil: menu tunggal memakai batas
+/// judul salinan biasa, daftar semua tab memakai batas
+/// lebih pendek. Alamat bersih, userinfo, escape, dan
+/// pengganti judul kosong persis sama di keduanya.
+fn markdown_link_text_capped(title: &str, url: &str, title_max_chars: usize) -> Option<String> {
     let (clean, _) = clean_address(url)?;
     let address = strip_address_userinfo(&clean);
-    let title = clean_copy_title(title);
+    let title = clean_copy_title_capped(title, title_max_chars);
     let text = if title.is_empty() {
         clean_address_host(url).unwrap_or_else(|| address.clone())
     } else {
@@ -3562,6 +3581,224 @@ pub fn markdown_link_failure_toast(en: bool) -> &'static str {
         "Failed to copy Markdown link"
     } else {
         "Gagal menyalin tautan Markdown"
+    }
+}
+
+/// Batas menu "Salin semua tautan tab sebagai Markdown":
+/// maks 200 tab web sekali salin, judul per tab maks 160
+/// char sesudah dibersihkan (lebih pendek dari batas 300
+/// menu salin tunggal, supaya daftar panjang tetap
+/// ramping), dan payload Markdown utuh maks 512 KiB.
+/// Melewati batas mana pun penyalinan ditolak utuh, tidak
+/// pernah salinan parsial (idun).
+pub const COPY_ALL_MARKDOWN_MAX_TABS: usize = 200;
+pub const COPY_ALL_MARKDOWN_TITLE_MAX_CHARS: usize = 160;
+pub const COPY_ALL_MARKDOWN_MAX_BYTES: usize = 512 * 1024;
+
+/// Satu tab sebagai masukan daftar Markdown semua tab:
+/// jenis ("normal"/"private"/"sekali-pakai"), judul, dan
+/// alamat committed dari memori tab. Urutan slice adalah
+/// urutan tampil kiri ke kanan, termasuk tab tersemat di
+/// posisinya dan anggota grup terlipat di posisi grupnya;
+/// pemanggil tidak mengurutkan ulang apa pun (bixia,
+/// baldur).
+pub struct MarkdownTabRef<'a> {
+    pub kind: &'a str,
+    pub title: &'a str,
+    pub url: &'a str,
+}
+
+/// Tab ini ikut daftar Markdown semua tab? Hanya tab
+/// normal beralamat http/https berhost (pangu): tab
+/// privat dan sekali pakai dilewati seluruhnya supaya
+/// judul dan alamatnya tidak masuk clipboard, begitu
+/// juga beranda native dan halaman internal/non-web.
+/// Tab tersemat, tidur, dan grup terlipat tidak dibedakan
+/// di sini; yang dinilai hanya jenis dan alamat di
+/// memori, jadi tab tidur tidak perlu dibangunkan.
+pub fn all_tabs_markdown_eligible(kind: &str, url: &str) -> bool {
+    kind == "normal" && clean_address_host(url).is_some()
+}
+
+/// Hasil daftar Markdown semua tab yang siap ditulis
+/// sekali ke clipboard: teks daftar "- [judul](alamat
+/// bersih)" per baris, jumlah tersalin, dan jumlah tab
+/// yang dilewati (digabung tanpa rincian kategori,
+/// supaya keberadaan tab privat tidak bocor; pangu,
+/// fengbo).
+pub struct AllTabsMarkdown {
+    pub text: String,
+    pub copied: usize,
+    pub skipped: usize,
+}
+
+/// Alasan daftar Markdown semua tab tidak dibuat; pada
+/// semua kasus clipboard lama tidak diubah pemanggil.
+#[derive(Debug, PartialEq, Eq)]
+pub enum AllTabsMarkdownError {
+    /// Tidak ada tab web normal yang bisa disalin.
+    NoWebTabs { skipped: usize },
+    /// Tab web normal melewati batas sekali salin.
+    TooManyTabs { eligible: usize, skipped: usize },
+    /// Payload Markdown melewati batas byte.
+    PayloadTooLarge { eligible: usize, skipped: usize },
+}
+
+/// Teks daftar menu "Salin semua tautan tab sebagai
+/// Markdown": satu baris "- [judul](alamat bersih)" per
+/// tab normal http/https, persis urutan tampil masukan.
+/// Alamat bersih dan escape judul memakai inti yang sama
+/// persis dengan menu salin tautan Markdown tunggal
+/// (parameter pelacak dikenal dibuang, userinfo dibuang,
+/// parameter lain/urutan/encoding/fragment dipertahankan;
+/// bastet), hanya batas judulnya 160 char. Alamat sama
+/// yang muncul di beberapa tab dipertahankan semuanya,
+/// tidak dideduplikasi, karena judul dan konteks tabnya
+/// bisa beda (baldur). Judul kosong memakai nama host
+/// seperti menu tunggal (bixia). Tab privat/sekali
+/// pakai, beranda, dan alamat non-web dilewati dan hanya
+/// dihitung jumlahnya. Nol tab web, lebih dari 200 tab
+/// web, atau payload lebih dari 512 KiB menghasilkan
+/// Err dan tidak ada teks parsial (idun, fengbo). Murni
+/// memori: tidak membangunkan tab tidur, tidak membuat
+/// proses/renderer/fetch, pemanggil menulis hasil sekali
+/// ke clipboard lokal (eir).
+pub fn all_tabs_markdown_text(
+    tabs: &[MarkdownTabRef],
+) -> Result<AllTabsMarkdown, AllTabsMarkdownError> {
+    let eligible = tabs
+        .iter()
+        .filter(|tab| all_tabs_markdown_eligible(tab.kind, tab.url))
+        .count();
+    let skipped = tabs.len() - eligible;
+    if eligible == 0 {
+        return Err(AllTabsMarkdownError::NoWebTabs { skipped });
+    }
+    if eligible > COPY_ALL_MARKDOWN_MAX_TABS {
+        return Err(AllTabsMarkdownError::TooManyTabs { eligible, skipped });
+    }
+    let mut lines: Vec<String> = Vec::with_capacity(eligible);
+    let mut bytes = 0usize;
+    for tab in tabs {
+        if !all_tabs_markdown_eligible(tab.kind, tab.url) {
+            continue;
+        }
+        // Layak berarti http/https berhost, jadi inti
+        // tautan tunggal selalu menghasilkan teks.
+        let Some(link) = markdown_link_text_capped(
+            tab.title,
+            tab.url,
+            COPY_ALL_MARKDOWN_TITLE_MAX_CHARS,
+        ) else {
+            continue;
+        };
+        bytes += link.len() + 2 + usize::from(!lines.is_empty());
+        if bytes > COPY_ALL_MARKDOWN_MAX_BYTES {
+            return Err(AllTabsMarkdownError::PayloadTooLarge { eligible, skipped });
+        }
+        lines.push(format!("- {link}"));
+    }
+    Ok(AllTabsMarkdown {
+        copied: lines.len(),
+        skipped,
+        text: lines.join("\n"),
+    })
+}
+
+/// Keadaan menu "Salin semua tautan tab sebagai
+/// Markdown" dari jumlah tab web normal yang layak:
+/// "ok" bila 1..=200, "empty" bila tidak ada tab web
+/// yang bisa disalin, "toomany" bila melewati batas.
+/// Selain ok item menu nonaktif berlabel alasannya,
+/// jadi clipboard tidak tertimpa hasil kosong atau
+/// daftar raksasa (fengbo, idun).
+pub fn all_tabs_markdown_state(eligible: usize) -> &'static str {
+    if eligible == 0 {
+        "empty"
+    } else if eligible > COPY_ALL_MARKDOWN_MAX_TABS {
+        "toomany"
+    } else {
+        "ok"
+    }
+}
+
+/// Label menu salin semua tautan Markdown mengikuti
+/// bahasa UI (fengbo): polos bila boleh, beralasan jujur
+/// (dan nonaktif) bila tidak ada tab web atau tab web
+/// melewati batas. Tanpa shortcut keyboard, menu saja.
+pub fn all_tabs_markdown_label(state: &str, en: bool) -> &'static str {
+    match (en, state) {
+        (true, "ok") => "Copy all tab links as Markdown",
+        (false, "ok") => "Salin semua tautan tab sebagai Markdown",
+        (true, "toomany") => "Copy all tab links as Markdown (maximum 200 tabs)",
+        (false, "toomany") => "Salin semua tautan tab sebagai Markdown (maksimal 200 tab)",
+        (true, _) => "Copy all tab links as Markdown (no web tabs to copy)",
+        (false, _) => {
+            "Salin semua tautan tab sebagai Markdown (tidak ada tab web yang bisa disalin)"
+        }
+    }
+}
+
+/// Toast sesudah menyalin semua tautan Markdown
+/// (fengbo): menyebut jumlah tersalin dan, bila ada,
+/// jumlah dilewati digabung tanpa rincian kategori,
+/// judul, atau alamat, supaya tab privat tidak bocor
+/// (pangu). Bagian dilewati disembunyikan bila nol;
+/// bahasa Inggris memakai bentuk tunggal untuk 1.
+pub fn all_tabs_markdown_toast(copied: usize, skipped: usize, en: bool) -> String {
+    match (en, copied, skipped) {
+        (true, 1, 0) => "1 link copied".into(),
+        (true, 1, s) => format!("1 link copied, {s} skipped"),
+        (true, n, 0) => format!("{n} links copied"),
+        (true, n, s) => format!("{n} links copied, {s} skipped"),
+        (false, n, 0) => format!("{n} tautan tersalin"),
+        (false, n, s) => format!("{n} tautan tersalin, {s} dilewati"),
+    }
+}
+
+/// Toast bila tidak ada tautan yang tersalin (pangu):
+/// clipboard tidak diubah, yang disebut hanya jumlah
+/// tab yang dilewati digabung.
+pub fn all_tabs_markdown_empty_toast(skipped: usize, en: bool) -> String {
+    if en {
+        format!("No links copied, {skipped} skipped")
+    } else {
+        format!("Tidak ada tautan yang disalin, {skipped} tab dilewati")
+    }
+}
+
+/// Toast penolakan batas salin semua tautan (idun):
+/// jujur ditolak utuh, tidak ada salinan parsial dan
+/// clipboard lama tidak diubah.
+pub fn all_tabs_markdown_limit_toast(error: &AllTabsMarkdownError, en: bool) -> String {
+    match (error, en) {
+        (AllTabsMarkdownError::TooManyTabs { eligible, .. }, true) => format!(
+            "Too many web tabs ({eligible}), maximum {COPY_ALL_MARKDOWN_MAX_TABS}; nothing copied"
+        ),
+        (AllTabsMarkdownError::TooManyTabs { eligible, .. }, false) => format!(
+            "Terlalu banyak tab web ({eligible}), maksimal {COPY_ALL_MARKDOWN_MAX_TABS}; tidak ada yang disalin"
+        ),
+        (AllTabsMarkdownError::PayloadTooLarge { .. }, true) => {
+            "Link list is too large (maximum 512 KiB); nothing copied".into()
+        }
+        (AllTabsMarkdownError::PayloadTooLarge { .. }, false) => {
+            "Daftar tautan terlalu besar (maksimal 512 KiB); tidak ada yang disalin".into()
+        }
+        (AllTabsMarkdownError::NoWebTabs { skipped }, _) => {
+            all_tabs_markdown_empty_toast(*skipped, en)
+        }
+    }
+}
+
+/// Toast kegagalan clipboard salin semua tautan: jujur
+/// gagal tanpa menyebut jumlah sukses, judul, atau
+/// alamat, dan tanpa salinan cadangan ke berkas
+/// (fengbo, idun).
+pub fn all_tabs_markdown_failure_toast(en: bool) -> &'static str {
+    if en {
+        "Failed to copy all tab links as Markdown"
+    } else {
+        "Gagal menyalin semua tautan tab sebagai Markdown"
     }
 }
 
@@ -10372,6 +10609,197 @@ mod tests {
         );
         assert!(markdown_link_failure_toast(false).contains("Gagal"));
         assert!(markdown_link_failure_toast(true).contains("Failed"));
+    }
+    #[test]
+    fn salin_semua_tautan_markdown_urutan_dan_duplikat() {
+        fn tab<'a>(kind: &'a str, title: &'a str, url: &'a str) -> MarkdownTabRef<'a> {
+            MarkdownTabRef { kind, title, url }
+        }
+        // urutan masukan adalah urutan tampil (tersemat di
+        // posisinya, grup terlipat di posisi grupnya, tidur
+        // dari memori); hasil persis urutan itu, alamat
+        // sama dipertahankan semua tanpa dedupe (baldur)
+        let tabs = [
+            tab("normal", "Tersemat", "https://contoh.id/tersemat"),
+            tab("normal", "Artikel", "https://contoh.id/a?id=7"),
+            tab("normal", "Artikel salinan", "https://contoh.id/a?id=7"),
+            tab("normal", "Artikel", "https://contoh.id/a?id=7"),
+            tab("normal", "Tidur", "https://contoh.id/tidur"),
+        ];
+        let hasil = all_tabs_markdown_text(&tabs).unwrap();
+        assert_eq!(hasil.copied, 5);
+        assert_eq!(hasil.skipped, 0);
+        assert_eq!(
+            hasil.text,
+            "- [Tersemat](https://contoh.id/tersemat)\n\
+             - [Artikel](https://contoh.id/a?id=7)\n\
+             - [Artikel salinan](https://contoh.id/a?id=7)\n\
+             - [Artikel](https://contoh.id/a?id=7)\n\
+             - [Tidur](https://contoh.id/tidur)"
+        );
+        // satu tab web: toast tanpa bagian dilewati, EN
+        // bentuk tunggal (fengbo)
+        assert_eq!(all_tabs_markdown_toast(1, 0, false), "1 tautan tersalin");
+        assert_eq!(all_tabs_markdown_toast(1, 0, true), "1 link copied");
+        assert_eq!(
+            all_tabs_markdown_toast(12, 3, false),
+            "12 tautan tersalin, 3 dilewati"
+        );
+        assert_eq!(
+            all_tabs_markdown_toast(12, 3, true),
+            "12 links copied, 3 skipped"
+        );
+        assert_eq!(all_tabs_markdown_toast(2, 0, true), "2 links copied");
+    }
+    #[test]
+    fn salin_semua_tautan_markdown_privat_beranda_dilewati() {
+        fn tab<'a>(kind: &'a str, title: &'a str, url: &'a str) -> MarkdownTabRef<'a> {
+            MarkdownTabRef { kind, title, url }
+        }
+        // privat/sekali pakai/beranda/internal dilewati
+        // seluruhnya dan hanya dihitung jumlahnya; judul
+        // dan alamatnya tidak masuk teks (pangu)
+        let tabs = [
+            tab("normal", "Umum", "https://contoh.id/umum"),
+            tab("private", "Judul Privat", "https://rahasia.id/privat"),
+            tab("sekali-pakai", "Judul Sekali", "https://rahasia.id/sekali"),
+            tab("normal", "Beranda", HOME_URL),
+            tab("normal", "Berkas", "file:///C:/dokumen/a.html"),
+            tab("normal", "Kosong", "about:blank"),
+        ];
+        let hasil = all_tabs_markdown_text(&tabs).unwrap();
+        assert_eq!(hasil.copied, 1);
+        assert_eq!(hasil.skipped, 5);
+        assert_eq!(hasil.text, "- [Umum](https://contoh.id/umum)");
+        assert!(!hasil.text.contains("rahasia"));
+        assert!(!hasil.text.contains("Privat"));
+        // semua dilewati: Err, tidak ada teks parsial, dan
+        // toast jujur tanpa rincian kategori (pangu)
+        let semua_privat = [
+            tab("private", "A", "https://contoh.id/a"),
+            tab("normal", "Beranda", HOME_URL),
+        ];
+        assert_eq!(
+            all_tabs_markdown_text(&semua_privat).err(),
+            Some(AllTabsMarkdownError::NoWebTabs { skipped: 2 })
+        );
+        assert_eq!(
+            all_tabs_markdown_empty_toast(2, false),
+            "Tidak ada tautan yang disalin, 2 tab dilewati"
+        );
+        assert_eq!(all_tabs_markdown_state(0), "empty");
+        assert_eq!(
+            all_tabs_markdown_label("empty", false),
+            "Salin semua tautan tab sebagai Markdown (tidak ada tab web yang bisa disalin)"
+        );
+        assert_eq!(
+            all_tabs_markdown_label("empty", true),
+            "Copy all tab links as Markdown (no web tabs to copy)"
+        );
+        assert_eq!(
+            all_tabs_markdown_label("ok", false),
+            "Salin semua tautan tab sebagai Markdown"
+        );
+        assert_eq!(
+            all_tabs_markdown_label("ok", true),
+            "Copy all tab links as Markdown"
+        );
+        assert!(all_tabs_markdown_failure_toast(false).contains("Gagal"));
+        assert!(all_tabs_markdown_failure_toast(true).contains("Failed"));
+    }
+    #[test]
+    fn salin_semua_tautan_markdown_bersih_escape_judul_kosong() {
+        fn tab<'a>(kind: &'a str, title: &'a str, url: &'a str) -> MarkdownTabRef<'a> {
+            MarkdownTabRef { kind, title, url }
+        }
+        // alamat bersih inti yang sama dengan menu tunggal:
+        // pelacak dibuang, userinfo dibuang, parameter
+        // fungsional dan fragment dipertahankan (bastet);
+        // escape judul sama; judul kosong memakai host
+        let tabs = [
+            tab(
+                "normal",
+                "A [penting] \\ selesai\nbaris",
+                "https://pengguna:sandi@contoh.id/a?utm_source=x&id=7&fbclid=abc#komentar",
+            ),
+            tab("normal", "", "https://www.contoh.id/artikel?utm_medium=x"),
+            tab("normal", "Wiki", "https://contoh.id/wiki/Rust_(bahasa)"),
+        ];
+        let hasil = all_tabs_markdown_text(&tabs).unwrap();
+        assert_eq!(
+            hasil.text,
+            "- [A \\[penting\\] \\\\ selesai baris](https://contoh.id/a?id=7#komentar)\n\
+             - [www.contoh.id](https://www.contoh.id/artikel)\n\
+             - [Wiki](<https://contoh.id/wiki/Rust_(bahasa)>)"
+        );
+        // judul sangat panjang dipotong maks 160 char
+        // termasuk … penanda potong (idun), lebih pendek
+        // dari batas 300 menu salin tunggal
+        let judul_panjang = "a".repeat(300);
+        let tabs = [tab("normal", &judul_panjang, "https://contoh.id/")];
+        let hasil = all_tabs_markdown_text(&tabs).unwrap();
+        let teks_tautan = hasil
+            .text
+            .strip_prefix("- [")
+            .and_then(|s| s.split("](").next())
+            .unwrap();
+        assert_eq!(teks_tautan.chars().count(), COPY_ALL_MARKDOWN_TITLE_MAX_CHARS);
+        assert!(teks_tautan.ends_with('…'));
+    }
+    #[test]
+    fn salin_semua_tautan_markdown_batas_200_dan_payload() {
+        // tepat 200 tab web lolos, 201 ditolak utuh tanpa
+        // teks parsial (idun); keadaan menu mengikuti
+        let urls: Vec<String> = (0..201)
+            .map(|i| format!("https://contoh.id/{i}"))
+            .collect();
+        let tabs: Vec<MarkdownTabRef> = urls
+            .iter()
+            .map(|url| MarkdownTabRef {
+                kind: "normal",
+                title: "Tab",
+                url,
+            })
+            .collect();
+        let hasil = all_tabs_markdown_text(&tabs[..200]).unwrap();
+        assert_eq!(hasil.copied, 200);
+        assert_eq!(hasil.text.lines().count(), 200);
+        assert_eq!(all_tabs_markdown_state(200), "ok");
+        assert_eq!(
+            all_tabs_markdown_text(&tabs).err(),
+            Some(AllTabsMarkdownError::TooManyTabs {
+                eligible: 201,
+                skipped: 0
+            })
+        );
+        assert_eq!(all_tabs_markdown_state(201), "toomany");
+        assert!(all_tabs_markdown_label("toomany", false).contains("maksimal 200"));
+        assert!(all_tabs_markdown_label("toomany", true).contains("maximum 200"));
+        let err = AllTabsMarkdownError::TooManyTabs {
+            eligible: 201,
+            skipped: 0,
+        };
+        assert!(all_tabs_markdown_limit_toast(&err, false).contains("tidak ada yang disalin"));
+        // payload melewati 512 KiB walau tabnya di bawah
+        // batas jumlah: ditolak utuh juga (idun)
+        let urls_panjang: Vec<String> = (0..200)
+            .map(|i| format!("https://contoh.id/{i}/{}", "x".repeat(3000)))
+            .collect();
+        let tabs_panjang: Vec<MarkdownTabRef> = urls_panjang
+            .iter()
+            .map(|url| MarkdownTabRef {
+                kind: "normal",
+                title: "Tab",
+                url,
+            })
+            .collect();
+        assert_eq!(
+            all_tabs_markdown_text(&tabs_panjang).err(),
+            Some(AllTabsMarkdownError::PayloadTooLarge {
+                eligible: 200,
+                skipped: 0
+            })
+        );
     }
     #[test]
     fn qr_alamat_bersih_terbatas_saja() {

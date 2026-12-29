@@ -288,6 +288,13 @@ pub struct Snap {
     /// nonaktif berlabel alasannya; hanya http/https, tab
     /// tidur dinilai dari alamat tersimpan tanpa dibangunkan.
     pub copy_markdown_link: String,
+    /// Keadaan menu "Salin semua tautan tab sebagai
+    /// Markdown": "ok", "empty", atau "toomany"
+    /// (logic::all_tabs_markdown_state). Selain ok item
+    /// menu nonaktif berlabel alasannya; hanya tab normal
+    /// http/https yang terhitung, tab tidur dinilai dari
+    /// alamat tersimpan tanpa dibangunkan.
+    pub copy_all_markdown_links: String,
     /// Isi panel QR selama Panel::QrAddress terbuka.
     pub qr_panel: Option<QrSnap>,
 }
@@ -325,6 +332,7 @@ impl Default for Snap {
             site_info_menu: "invalid".to_string(),
             qr_menu: "invalid".to_string(),
             copy_markdown_link: "invalid".to_string(),
+            copy_all_markdown_links: "empty".to_string(),
             qr_panel: None,
         }
     }
@@ -1539,7 +1547,7 @@ fn reader_label(lang_en: bool, state: &str) -> String {
     }
 }
 
-unsafe fn show_menu(hwnd: HWND, x: i32, y: i32, lang_en: bool, close_others: usize, close_right: usize, group_items: Vec<(String, String)>, reading_add: &str, pdf_save: &str, screenshot_save: &str, open_private: &str, closed_group: &str, copy_title_address: &str, copy_clean_address: &str, reader_menu: &str, pip_menu: &str, site_info_menu: &str, qr_menu: &str, copy_markdown_link: &str) {
+unsafe fn show_menu(hwnd: HWND, x: i32, y: i32, lang_en: bool, close_others: usize, close_right: usize, group_items: Vec<(String, String)>, reading_add: &str, pdf_save: &str, screenshot_save: &str, open_private: &str, closed_group: &str, copy_title_address: &str, copy_clean_address: &str, reader_menu: &str, pip_menu: &str, site_info_menu: &str, qr_menu: &str, copy_markdown_link: &str, copy_all_markdown_links: &str) {
     let menu = CreatePopupMenu();
     // Label tutup massal menyebut jumlah persis yang akan
     // tertutup (Baldur); nol target itemnya tidak ditampilkan.
@@ -1593,6 +1601,7 @@ unsafe fn show_menu(hwnd: HWND, x: i32, y: i32, lang_en: bool, close_others: usi
             (copy_clean_address_label(lang_en, copy_clean_address), "copyCleanAddress".into(), 211, copy_clean_address == "ok"),
             (hampa::logic::qr_menu_label(qr_menu, lang_en).into(), "showQrAddress".into(), 212, qr_menu == "ok"),
             (hampa::logic::markdown_link_label(copy_markdown_link, lang_en).into(), "copyMarkdownLink".into(), 213, copy_markdown_link == "ok"),
+            (hampa::logic::all_tabs_markdown_label(copy_all_markdown_links, lang_en).into(), "copyAllMarkdownLinks".into(), 214, copy_all_markdown_links == "ok"),
             ("Paste and go\tCtrl+Shift+V".into(), "pasteGo".into(), 29, true),
             ("View source\tCtrl+U".into(), "viewSource".into(), 20, true),
             ("Mute tab\tCtrl+M".into(), "mute".into(), 17, true),
@@ -1638,6 +1647,7 @@ unsafe fn show_menu(hwnd: HWND, x: i32, y: i32, lang_en: bool, close_others: usi
             (copy_clean_address_label(lang_en, copy_clean_address), "copyCleanAddress".into(), 211, copy_clean_address == "ok"),
             (hampa::logic::qr_menu_label(qr_menu, lang_en).into(), "showQrAddress".into(), 212, qr_menu == "ok"),
             (hampa::logic::markdown_link_label(copy_markdown_link, lang_en).into(), "copyMarkdownLink".into(), 213, copy_markdown_link == "ok"),
+            (hampa::logic::all_tabs_markdown_label(copy_all_markdown_links, lang_en).into(), "copyAllMarkdownLinks".into(), 214, copy_all_markdown_links == "ok"),
             ("Tempel dan jalan\tCtrl+Shift+V".into(), "pasteGo".into(), 29, true),
             ("Lihat sumber\tCtrl+U".into(), "viewSource".into(), 20, true),
             ("Bisukan tab\tCtrl+M".into(), "mute".into(), 17, true),
@@ -1662,8 +1672,10 @@ unsafe fn show_menu(hwnd: HWND, x: i32, y: i32, lang_en: bool, close_others: usi
     // 205 daftar bacaan, 206 simpan PDF, 207 tangkapan
     // layar PNG, 208 buka di tab privat, 209 pulihkan grup
     // tertutup, 210 salin judul dan alamat, 211 salin
-    // alamat bersih, 212 kode QR alamat, dan 213 salin
-    // tautan Markdown jauh di atas jangkauan grup dinamis).
+    // alamat bersih, 212 kode QR alamat, 213 salin
+    // tautan Markdown, dan 214 salin semua tautan tab
+    // sebagai Markdown jauh di atas jangkauan grup
+    // dinamis).
     for (i, (label, action)) in group_items.into_iter().enumerate() {
         items.push((label, action, 31 + i as u32, true));
     }
@@ -1840,7 +1852,7 @@ unsafe fn on_click(hwnd: HWND, x: i32, y: i32) {
                                     ));
                                 }
                             }
-                            show_menu(hwnd, r.left, r.bottom, snap.lang_en, count(false), count(true), group_items, &snap.reading_add, &snap.pdf_save, &snap.screenshot_save, &snap.open_private, &snap.closed_group, &snap.copy_title_address, &snap.copy_clean_address, &snap.reader_menu, &snap.pip_menu, &snap.site_info_menu, &snap.qr_menu, &snap.copy_markdown_link)
+                            show_menu(hwnd, r.left, r.bottom, snap.lang_en, count(false), count(true), group_items, &snap.reading_add, &snap.pdf_save, &snap.screenshot_save, &snap.open_private, &snap.closed_group, &snap.copy_title_address, &snap.copy_clean_address, &snap.reader_menu, &snap.pip_menu, &snap.site_info_menu, &snap.qr_menu, &snap.copy_markdown_link, &snap.copy_all_markdown_links)
                         }
                     }
                     _ => {}
