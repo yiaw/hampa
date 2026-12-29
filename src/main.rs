@@ -18,7 +18,9 @@ fn main() {
 
 #[cfg(windows)]
 mod app {
-    use crate::native::{self, Action, Panel, Snap, SuggestionSnap, TabSnap, CHROME_H};
+    use crate::native::{
+        self, Action, Panel, QrSnap, Snap, SuggestionSnap, TabSnap, CHROME_H,
+    };
     use hampa::logic::*;
     use hampa::store::*;
     use serde_json::Value;
@@ -1558,6 +1560,17 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
         /// dibersihkan saat panel tutup, ganti tab,
         /// navigasi, atau ganti profil.
         site_info_revoked: Vec<SitePermissionKind>,
+        /// Panel QR alamat: tab pemilik, alamat bersih
+        /// yang persis masuk QR, dan matriks modulnya.
+        /// Memori saja selama panel terbuka, dibersihkan
+        /// saat panel ditutup/diganti, ganti tab, tab
+        /// pemilik navigasi ke alamat bersih lain, atau
+        /// tab itu ditutup; tidak pernah masuk riwayat,
+        /// sesi, log, atau disk, termasuk tab privat dan
+        /// Sekali Pakai (hel).
+        qr_tab: Option<u64>,
+        qr_address: String,
+        qr_code: Option<QrCode>,
         /// Error sertifikat terakhir per (id tab, host)
         /// dari host; dibuang saat tab navigasi ke host
         /// lain atau ditutup. Memori saja.
@@ -2656,6 +2669,76 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             }
         }
 
+        /// Buang isi panel QR dari memori: matriks dan
+        /// alamat bersihnya tidak tinggal sesudah panel
+        /// tutup/diganti (hel).
+        fn clear_qr(&mut self) {
+            self.qr_tab = None;
+            self.qr_address.clear();
+            self.qr_code = None;
+        }
+
+        /// Keadaan menu QR tab aktif buat label menu: dari
+        /// alamat tab di memori, jadi tab tidur http/https
+        /// tetap ok tanpa dibangunkan (uzume); privat dan
+        /// sekali pakai boleh (hel).
+        fn qr_menu_state_active(&self) -> &'static str {
+            match self.tabs.get(self.active) {
+                Some(tab) => qr_menu_state(&tab.url, tab.kind.as_str()),
+                None => "invalid",
+            }
+        }
+
+        /// Tampilkan QR alamat tab aktif (menu saja, tanpa
+        /// shortcut): alamat committed http/https dibersihkan
+        /// terbatas (hathor), di-encode lokal offline mode
+        /// byte koreksi error M, lalu panel native kartu
+        /// putih menampilkannya beserta alamat dan
+        /// peringatan pemindaian. Tab tidur memakai URL
+        /// tersimpannya tanpa dibangunkan, nol proses,
+        /// renderer, dan fetch baru. Tab privat dan sekali
+        /// pakai boleh atas klik eksplisit ini; matriks
+        /// hanya bitmap memori selama panel terbuka, tanpa
+        /// jejak disk, riwayat, sesi, atau log (hel).
+        /// Beranda/skema lain tidak membuka panel (item
+        /// menu nonaktif beralasan); alamat terlalu panjang
+        /// ditolak jujur lewat toast, tidak ada QR terpotong
+        /// (pangu).
+        fn open_qr_address(&mut self) {
+            let en = self.store.settings.lang == "en";
+            let Some(tab) = self.tabs.get(self.active) else { return };
+            let (id, candidate) = (
+                tab.id,
+                tab.view
+                    .as_ref()
+                    .and_then(|view| view.url().ok())
+                    .unwrap_or_else(|| tab.url.clone()),
+            );
+            let Some((clean, code)) = qr_encode_address(&candidate) else {
+                let too_long = qr_address(&candidate)
+                    .map(|clean| {
+                        clean.len() > QR_ADDRESS_MAX_BYTES
+                            || qr_encode_bytes(clean.as_bytes()).is_none()
+                    })
+                    .unwrap_or(false);
+                native::show_toast(self.hwnd, qr_failure_toast(too_long, en));
+                return;
+            };
+            self.dismiss_permission_asks();
+            self.clear_tab_search();
+            self.clear_bookmark_search();
+            self.clear_history_search();
+            self.clear_reading_search();
+            self.clear_suggestions();
+            self.clear_reader();
+            self.clear_site_info();
+            self.qr_tab = Some(id);
+            self.qr_address = clean;
+            self.qr_code = Some(code);
+            self.panel = Panel::QrAddress;
+            native::focus_main(self.hwnd);
+        }
+
         /// Tempel dan jalan (Ctrl+Shift+V/menu, Athena/Baldur/
         /// Surtur): baca teks clipboard Windows, klasifikasikan
         /// persis address bar, buka tab baru tepat sesudah tab
@@ -3239,6 +3322,12 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                     self.panel = Panel::None;
                 }
             }
+            if self.qr_tab == Some(tab.id) {
+                self.clear_qr();
+                if self.panel == Panel::QrAddress {
+                    self.panel = Panel::None;
+                }
+            }
             if can_reopen_tab(tab.kind.as_str(), &tab.url) {
                 self.closed.push(ClosedTab {
                     title: tab.title.clone(),
@@ -3473,6 +3562,9 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             if self.panel == Panel::SiteInfo && panel != Panel::SiteInfo {
                 self.clear_site_info();
             }
+            if self.panel == Panel::QrAddress && panel != Panel::QrAddress {
+                self.clear_qr();
+            }
             if panel != Panel::Bookmarks && self.bookmark_edit.is_some() {
                 // Meninggalkan panel Bookmark membatalkan edit
                 // yang belum disimpan; bookmark utuh.
@@ -3541,6 +3633,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             self.dismiss_permission_asks();
             self.clear_reader();
             self.clear_site_info();
+            self.clear_qr();
             self.clear_tab_search();
             self.clear_bookmark_search();
             self.clear_history_search();
@@ -3641,6 +3734,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
         fn open_site_info(&mut self) {
             self.dismiss_permission_asks();
             self.clear_site_info();
+            self.clear_qr();
             self.clear_tab_search();
             self.clear_bookmark_search();
             self.clear_history_search();
@@ -3855,6 +3949,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             self.clear_suggestions();
             self.clear_reader();
             self.clear_site_info();
+            self.clear_qr();
             self.panel = Panel::Permissions;
             native::focus_main(self.hwnd);
         }
@@ -4019,6 +4114,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             self.clear_suggestions();
             self.clear_reader();
             self.clear_site_info();
+            self.clear_qr();
             self.panel = Panel::ReadingList;
             native::focus_main(self.hwnd);
         }
@@ -5011,6 +5107,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             self.clear_reading_search();
             self.clear_reader();
             self.clear_site_info();
+            self.clear_qr();
             self.panel = Panel::Tabs;
             native::begin_tab_search();
         }
@@ -8751,6 +8848,18 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                     ));
                     (title, rows)
                 }
+                Panel::QrAddress => (
+                    // Judul saja: isi panel (kartu QR,
+                    // alamat bersih, peringatan) digambar
+                    // native dari snap.qr_panel, bukan
+                    // baris daftar; klik isi tidak navigasi.
+                    if en {
+                        "QR code for this tab's address".into()
+                    } else {
+                        "Kode QR alamat tab ini".into()
+                    },
+                    Vec::new(),
+                ),
                 Panel::None => (String::new(), Vec::new()),
             }
         }
@@ -8993,6 +9102,15 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 reader_menu: self.reader_menu_state_active().to_string(),
                 pip_menu: self.pip_menu_state_active().to_string(),
                 site_info_menu: self.site_info_menu_state_active().to_string(),
+                qr_menu: self.qr_menu_state_active().to_string(),
+                qr_panel: if self.panel == Panel::QrAddress {
+                    self.qr_code.clone().map(|code| QrSnap {
+                        address: self.qr_address.clone(),
+                        code,
+                    })
+                } else {
+                    None
+                },
                 closed_group: self
                     .closed_groups
                     .last()
@@ -9412,6 +9530,9 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             site_info_perm_rows: Vec::new(),
             site_info_revoke_all_row: None,
             site_info_revoked: Vec::new(),
+            qr_tab: None,
+            qr_address: String::new(),
+            qr_code: None,
             cert_errors: Vec::new(),
             perm_shared: std::rc::Rc::new(std::cell::RefCell::new(
                 PermissionSharedInner {
@@ -9768,6 +9889,25 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 // lama ditolak sekali, halaman peminta
                 // sudah pergi.
                 app.deny_permission_asks_for_tab(id);
+                // Tab pemilik panel QR navigasi ke alamat
+                // bersih lain (redirect halaman sendiri
+                // termasuk): QR lama basi, panel ditutup dan
+                // matriksnya dibuang dari memori, tidak
+                // pernah menampilkan alamat halaman lama.
+                // Navigasi yang alamat bersihnya sama persis
+                // tidak mengganggu.
+                if app.panel == Panel::QrAddress && app.qr_tab == Some(id) {
+                    let sekarang = app
+                        .tabs
+                        .iter()
+                        .find(|t| t.id == id)
+                        .map(|t| t.url.clone())
+                        .unwrap_or_default();
+                    if qr_address(&sekarang).as_deref() != Some(app.qr_address.as_str()) {
+                        app.clear_qr();
+                        app.panel = Panel::None;
+                    }
+                }
                 // Tab panel info keamanan navigasi ke URL
                 // lain: data cookie lama dibersihkan dan
                 // panel jujur tidak tersedia sampai dibuka
@@ -9881,6 +10021,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                     app.clear_reading_search();
                     app.clear_reader();
                     app.clear_site_info();
+                    app.clear_qr();
                     app.panel = Panel::PermissionAsk;
                     native::focus_main(app.hwnd);
                 }
@@ -10416,6 +10557,8 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 Panel::Tabs => app.click_tab_search_row(window, i, w, h),
                 // Klik isi mode baca tidak navigasi.
                 Panel::Reader => {}
+                // Klik isi panel QR tidak navigasi.
+                Panel::QrAddress => {}
                 Panel::SiteInfo => app.click_site_info_row(i),
                 Panel::Permissions => app.click_permission_row(i),
                 Panel::PermissionAsk => app.click_permission_ask_row(i),
@@ -10652,6 +10795,8 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             "copyAddress" => app.copy_address_active(),
             "copyTitleAddress" => app.copy_title_address_active(),
             "copyCleanAddress" => app.copy_clean_address_active(),
+            // Menu saja, sengaja tanpa shortcut keyboard.
+            "showQrAddress" => app.open_qr_address(),
             "pasteGo" => app.paste_go_active(window, w, h),
             "viewSource" => app.view_source_active(window, w, h),
             "reload" => app.reload_active(false),

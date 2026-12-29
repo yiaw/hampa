@@ -61,6 +61,11 @@ pub enum Panel {
     /// dibaca/belum, hapus). Native overlay, nol
     /// renderer baru.
     ReadingList,
+    /// Kode QR alamat tab aktif: overlay native kartu
+    /// putih QR hitam + alamat bersih + peringatan
+    /// pemindaian. Klik isi tidak navigasi; bitmap hanya
+    /// di memori selama panel terbuka.
+    QrAddress,
 }
 
 #[derive(Clone, Debug)]
@@ -171,6 +176,15 @@ pub struct SuggestionSnap {
     pub favicon: Option<hampa::logic::FaviconPixels>,
 }
 
+/// Isi panel QR siap gambar: alamat bersih yang persis
+/// masuk QR dan matriks modulnya. Hanya ada selama panel
+/// QR terbuka; sesudah tutup tidak ada jejak di mana pun.
+#[derive(Clone)]
+pub struct QrSnap {
+    pub address: String,
+    pub code: hampa::logic::QrCode,
+}
+
 #[derive(Clone)]
 pub struct Snap {
     pub tabs: Vec<TabSnap>,
@@ -262,6 +276,14 @@ pub struct Snap {
     /// nonaktif berlabel alasannya; beranda tidak
     /// membuat WebView2 dan tab tidur tidak dibangunkan.
     pub site_info_menu: String,
+    /// Keadaan menu QR alamat tab aktif: "ok", "home",
+    /// "toolong", atau "invalid" (logic::qr_menu_state).
+    /// Selain ok item menu nonaktif berlabel alasannya;
+    /// tab tidur dinilai dari alamat tersimpan tanpa
+    /// dibangunkan, privat/sekali pakai boleh.
+    pub qr_menu: String,
+    /// Isi panel QR selama Panel::QrAddress terbuka.
+    pub qr_panel: Option<QrSnap>,
 }
 
 impl Default for Snap {
@@ -295,6 +317,8 @@ impl Default for Snap {
             reader_menu: "invalid".to_string(),
             pip_menu: "invalid".to_string(),
             site_info_menu: "invalid".to_string(),
+            qr_menu: "invalid".to_string(),
+            qr_panel: None,
         }
     }
 }
@@ -986,12 +1010,88 @@ unsafe fn paint_reader(hdc: HDC, w: i32, h: i32, sh: &Shared, p: &Palette) {
     SelectObject(hdc, sh.font as _);
 }
 
+/// Lukisan panel QR: kartu putih selalu (termasuk tema
+/// gelap) berisi modul hitam persis, quiet zone 4 modul
+/// di semua sisi, tanpa logo/warna aksen (eir). Ukuran
+/// modul bilangan bulat terbesar yang muat sesudah alamat
+/// bersih lengkap (membungkus, tidak dipotong) dan
+/// peringatan pemindaian di bawahnya. Nol proses,
+/// renderer, dan fetch baru; matriks dari memori panel.
+unsafe fn paint_qr(hdc: HDC, w: i32, h: i32, sh: &Shared, p: &Palette) {
+    let snap = &sh.snap;
+    let scale = snap.scale;
+    let area = RECT { left: 0, top: CHROME_H, right: w, bottom: h };
+    fill(hdc, &area, p.bg2);
+    let title_r = RECT { left: s(scale, 24), top: CHROME_H + s(scale, 12), right: w - s(scale, 80), bottom: CHROME_H + s(scale, 48) };
+    text(hdc, &title_r, &snap.panel_title, p.fg, DT_SINGLELINE | DT_VCENTER);
+    let close_r = RECT { left: w - s(scale, 64), top: CHROME_H + s(scale, 12), right: w - s(scale, 24), bottom: CHROME_H + s(scale, 48) };
+    text(hdc, &close_r, "×", p.muted, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
+    let Some(qr) = &snap.qr_panel else {
+        let r = RECT { left: s(scale, 24), top: CHROME_H + s(scale, 70), right: w - s(scale, 24), bottom: CHROME_H + s(scale, 110) };
+        text(hdc, &r, if snap.lang_en { "Empty" } else { "Kosong" }, p.muted, DT_SINGLELINE | DT_VCENTER);
+        return;
+    };
+    let warning = hampa::logic::qr_panel_warning(snap.lang_en);
+    let text_w = s(scale, 720).min(w - s(scale, 48)).max(s(scale, 120));
+    let addr_h = wrapped_text_height(hdc, text_w, &qr.address);
+    let warn_h = wrapped_text_height(hdc, text_w, warning);
+    let top = CHROME_H + s(scale, 56);
+    let gap = s(scale, 12);
+    let avail_h = h - top - gap - addr_h - gap - warn_h - s(scale, 16);
+    let avail_w = w - s(scale, 48);
+    // Modul utuh saja: skala pecahan mengaburkan tepi dan
+    // menyulitkan pemindaian.
+    let total = (qr.code.size + 8) as i32;
+    let module = (avail_w.min(avail_h) / total).max(1);
+    let card = module * total;
+    let x0 = (w - card) / 2;
+    let y0 = top;
+    let card_r = RECT { left: x0, top: y0, right: x0 + card, bottom: y0 + card };
+    fill(hdc, &card_r, rgb(255, 255, 255));
+    // Satu brush hitam buat semua modul gelap, dibuang
+    // sesudah lukisan; tidak ada bitmap yang disimpan.
+    let brush = CreateSolidBrush(rgb(0, 0, 0));
+    for y in 0..qr.code.size {
+        for x in 0..qr.code.size {
+            if qr.code.is_dark(x, y) {
+                let r = RECT {
+                    left: x0 + (x as i32 + 4) * module,
+                    top: y0 + (y as i32 + 4) * module,
+                    right: x0 + (x as i32 + 5) * module,
+                    bottom: y0 + (y as i32 + 5) * module,
+                };
+                FillRect(hdc, &r, brush);
+            }
+        }
+    }
+    DeleteObject(brush as _);
+    let text_x = (w - text_w) / 2;
+    let addr_r = RECT {
+        left: text_x,
+        top: y0 + card + gap,
+        right: text_x + text_w,
+        bottom: y0 + card + gap + addr_h,
+    };
+    text(hdc, &addr_r, &qr.address, p.fg, DT_WORDBREAK | DT_NOPREFIX);
+    let warn_r = RECT {
+        left: text_x,
+        top: addr_r.bottom + gap,
+        right: text_x + text_w,
+        bottom: addr_r.bottom + gap + warn_h,
+    };
+    text(hdc, &warn_r, warning, p.muted, DT_WORDBREAK | DT_NOPREFIX);
+}
+
 unsafe fn paint_panel(hdc: HDC, w: i32, h: i32, sh: &Shared, p: &Palette) {
     let snap = &sh.snap;
     let scroll = sh.panel_scroll;
     let hover = sh.hover;
     if snap.panel == Panel::Reader {
         paint_reader(hdc, w, h, sh, p);
+        return;
+    }
+    if snap.panel == Panel::QrAddress {
+        paint_qr(hdc, w, h, sh, p);
         return;
     }
     let scale = snap.scale;
@@ -1432,7 +1532,7 @@ fn reader_label(lang_en: bool, state: &str) -> String {
     }
 }
 
-unsafe fn show_menu(hwnd: HWND, x: i32, y: i32, lang_en: bool, close_others: usize, close_right: usize, group_items: Vec<(String, String)>, reading_add: &str, pdf_save: &str, screenshot_save: &str, open_private: &str, closed_group: &str, copy_title_address: &str, copy_clean_address: &str, reader_menu: &str, pip_menu: &str, site_info_menu: &str) {
+unsafe fn show_menu(hwnd: HWND, x: i32, y: i32, lang_en: bool, close_others: usize, close_right: usize, group_items: Vec<(String, String)>, reading_add: &str, pdf_save: &str, screenshot_save: &str, open_private: &str, closed_group: &str, copy_title_address: &str, copy_clean_address: &str, reader_menu: &str, pip_menu: &str, site_info_menu: &str, qr_menu: &str) {
     let menu = CreatePopupMenu();
     // Label tutup massal menyebut jumlah persis yang akan
     // tertutup (Baldur); nol target itemnya tidak ditampilkan.
@@ -1484,6 +1584,7 @@ unsafe fn show_menu(hwnd: HWND, x: i32, y: i32, lang_en: bool, close_others: usi
             ("Copy address\tCtrl+Shift+C".into(), "copyAddress".into(), 26, true),
             (copy_title_address_label(lang_en, copy_title_address), "copyTitleAddress".into(), 210, copy_title_address == "ok"),
             (copy_clean_address_label(lang_en, copy_clean_address), "copyCleanAddress".into(), 211, copy_clean_address == "ok"),
+            (hampa::logic::qr_menu_label(qr_menu, lang_en).into(), "showQrAddress".into(), 212, qr_menu == "ok"),
             ("Paste and go\tCtrl+Shift+V".into(), "pasteGo".into(), 29, true),
             ("View source\tCtrl+U".into(), "viewSource".into(), 20, true),
             ("Mute tab\tCtrl+M".into(), "mute".into(), 17, true),
@@ -1527,6 +1628,7 @@ unsafe fn show_menu(hwnd: HWND, x: i32, y: i32, lang_en: bool, close_others: usi
             ("Salin alamat\tCtrl+Shift+C".into(), "copyAddress".into(), 26, true),
             (copy_title_address_label(lang_en, copy_title_address), "copyTitleAddress".into(), 210, copy_title_address == "ok"),
             (copy_clean_address_label(lang_en, copy_clean_address), "copyCleanAddress".into(), 211, copy_clean_address == "ok"),
+            (hampa::logic::qr_menu_label(qr_menu, lang_en).into(), "showQrAddress".into(), 212, qr_menu == "ok"),
             ("Tempel dan jalan\tCtrl+Shift+V".into(), "pasteGo".into(), 29, true),
             ("Lihat sumber\tCtrl+U".into(), "viewSource".into(), 20, true),
             ("Bisukan tab\tCtrl+M".into(), "mute".into(), 17, true),
@@ -1550,8 +1652,8 @@ unsafe fn show_menu(hwnd: HWND, x: i32, y: i32, lang_en: bool, close_others: usi
     // situs, 203 izin situs, 204 tambah daftar bacaan,
     // 205 daftar bacaan, 206 simpan PDF, 207 tangkapan
     // layar PNG, 208 buka di tab privat, 209 pulihkan grup
-    // tertutup, 210 salin judul dan alamat, dan 211 salin
-    // alamat bersih jauh di atas
+    // tertutup, 210 salin judul dan alamat, 211 salin
+    // alamat bersih, dan 212 kode QR alamat jauh di atas
     // jangkauan grup dinamis).
     for (i, (label, action)) in group_items.into_iter().enumerate() {
         items.push((label, action, 31 + i as u32, true));
@@ -1729,7 +1831,7 @@ unsafe fn on_click(hwnd: HWND, x: i32, y: i32) {
                                     ));
                                 }
                             }
-                            show_menu(hwnd, r.left, r.bottom, snap.lang_en, count(false), count(true), group_items, &snap.reading_add, &snap.pdf_save, &snap.screenshot_save, &snap.open_private, &snap.closed_group, &snap.copy_title_address, &snap.copy_clean_address, &snap.reader_menu, &snap.pip_menu, &snap.site_info_menu)
+                            show_menu(hwnd, r.left, r.bottom, snap.lang_en, count(false), count(true), group_items, &snap.reading_add, &snap.pdf_save, &snap.screenshot_save, &snap.open_private, &snap.closed_group, &snap.copy_title_address, &snap.copy_clean_address, &snap.reader_menu, &snap.pip_menu, &snap.site_info_menu, &snap.qr_menu)
                         }
                     }
                     _ => {}
@@ -1770,9 +1872,10 @@ unsafe fn on_click(hwnd: HWND, x: i32, y: i32) {
                 return;
             }
         }
-        if snap.panel == Panel::Reader {
-            // Klik isi mode baca tidak navigasi dan tidak
-            // melakukan apa-apa; hanya tombol tutup/Esc.
+        if snap.panel == Panel::Reader || snap.panel == Panel::QrAddress {
+            // Klik isi mode baca/panel QR tidak navigasi
+            // dan tidak melakukan apa-apa; hanya tombol
+            // tutup/Esc.
             return;
         }
         let scroll = SHARED.with(|cell| cell.borrow().as_ref().map(|sh| sh.panel_scroll).unwrap_or(0));

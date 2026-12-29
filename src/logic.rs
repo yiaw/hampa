@@ -3316,14 +3316,15 @@ fn clean_address_host(url: &str) -> Option<String> {
 /// string mentah sebelum '=' pertama, huruf besar/kecil
 /// diabaikan, tanpa decode persen (hermod): nama ter-encode
 /// seperti utm%5Fsource tidak dikenali dan dipertahankan.
-fn is_tracking_param(name: &str, share_host: bool) -> bool {
+fn is_tracking_param(name: &str, share_host: bool, qr_limited: bool) -> bool {
     let name = name.to_ascii_lowercase();
+    // Daftar pelacak satu-satunya: menu salin alamat bersih
+    // membuang semuanya, alamat QR hanya utm_* dan tiga nama
+    // klik iklan (hathor) supaya parameter lain apa adanya.
     name.starts_with("utm_")
-        || matches!(
-            name.as_str(),
-            "fbclid" | "gclid" | "msclkid" | "mc_eid" | "igshid"
-        )
-        || (share_host && matches!(name.as_str(), "si" | "feature"))
+        || matches!(name.as_str(), "fbclid" | "gclid" | "msclkid")
+        || (!qr_limited && matches!(name.as_str(), "mc_eid" | "igshid"))
+        || (!qr_limited && share_host && matches!(name.as_str(), "si" | "feature"))
 }
 
 /// Alamat bersih buat menu "Salin alamat bersih": URL
@@ -3342,6 +3343,13 @@ fn is_tracking_param(name: &str, share_host: bool) -> bool {
 /// Murni memori: pemanggil hanya menulis hasil sekali ke
 /// clipboard sistem, tanpa jejak disk/log (skadi).
 pub fn clean_address(url: &str) -> Option<(String, usize)> {
+    clean_address_inner(url, false)
+}
+
+/// Inti alamat bersih bersama menu salin dan QR: satu
+/// logika string mentah dan satu daftar pelacak, bedanya
+/// hanya qr_limited membatasi nama yang dibuang.
+fn clean_address_inner(url: &str, qr_limited: bool) -> Option<(String, usize)> {
     let host = clean_address_host(url)?;
     let share_host = CLEAN_ADDRESS_SHARE_HOSTS
         .iter()
@@ -3358,7 +3366,7 @@ pub fn clean_address(url: &str) -> Option<(String, usize)> {
     let mut removed = 0usize;
     for segment in query.split('&') {
         let name = segment.split('=').next().unwrap_or("");
-        if is_tracking_param(name, share_host) {
+        if is_tracking_param(name, share_host, qr_limited) {
             removed += 1;
         } else {
             kept.push(segment);
@@ -3399,6 +3407,569 @@ pub fn clean_address_toast(removed: usize, en: bool) -> String {
         (false, 1) => "Alamat bersih tersalin, 1 parameter pelacak dibuang".into(),
         (true, n) => format!("Clean address copied, {n} tracking parameters removed"),
         (false, n) => format!("Alamat bersih tersalin, {n} parameter pelacak dibuang"),
+    }
+}
+
+/// Batas alamat QR: bentuk ternormalisasi sesudah alamat
+/// bersih terbatas maks 700 byte (pangu). Versi QR maks 20
+/// koreksi error M; kapasitas byte versi 20-M sebenarnya
+/// 666 byte, jadi alamat 667-700 byte tetap ditolak jujur
+/// sebagai terlalu panjang, tidak pernah QR terpotong.
+pub const QR_ADDRESS_MAX_BYTES: usize = 700;
+pub const QR_MAX_VERSION: u8 = 20;
+
+/// Hasil encoder QR lokal: modul hitam/putih tanpa quiet
+/// zone (panel yang menambah 4 modul putih di sekeliling).
+/// Hidup di memori saja selama panel terbuka (hel).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QrCode {
+    pub version: u8,
+    pub size: usize,
+    modules: Vec<bool>,
+}
+
+impl QrCode {
+    pub fn is_dark(&self, x: usize, y: usize) -> bool {
+        x < self.size && y < self.size && self.modules[y * self.size + x]
+    }
+}
+
+/// Alamat yang masuk QR: alamat bersih terbatas (hathor),
+/// hanya utm_*/fbclid/gclid/msclkid dibuang lewat logika
+/// clean_address yang sama, parameter lain (termasuk
+/// mc_eid/igshid/si/feature) dipertahankan apa adanya.
+/// Hanya http/https berhost; selain itu None.
+pub fn qr_address(url: &str) -> Option<String> {
+    clean_address_inner(url, true).map(|(clean, _)| clean)
+}
+
+/// Keadaan menu QR tab aktif: "ok" hanya http/https yang
+/// alamat bersihnya muat, "home" beranda native, "toolong"
+/// alamat bersih lewat batas byte/kapasitas versi 20-M,
+/// "invalid" skema lain. Tab privat dan sekali pakai
+/// boleh (hel): klik eksplisit, hasil hanya bitmap memori
+/// panel. Tab tidur dinilai dari alamat tersimpan, tidak
+/// dibangunkan (uzume).
+pub fn qr_menu_state(url: &str, kind: &str) -> &'static str {
+    if !matches!(kind, "normal" | "private" | "sekali-pakai") {
+        return "invalid";
+    }
+    if url == HOME_URL {
+        return "home";
+    }
+    match qr_address(url) {
+        None => "invalid",
+        Some(clean) if clean.len() > QR_ADDRESS_MAX_BYTES => "toolong",
+        Some(clean) if clean.len() > qr_byte_capacity(QR_MAX_VERSION) => "toolong",
+        Some(_) => "ok",
+    }
+}
+
+/// Label menu QR: polos bila boleh, beralasan jujur (dan
+/// nonaktif) bila beranda, alamat terlalu panjang, atau
+/// bukan alamat web. Tanpa shortcut keyboard, menu saja.
+pub fn qr_menu_label(state: &str, en: bool) -> &'static str {
+    match (en, state) {
+        (true, "ok") => "Show QR code for this tab's address",
+        (false, "ok") => "Tampilkan kode QR alamat tab ini",
+        (true, "home") => {
+            "Show QR code for this tab's address (home page has no web address)"
+        }
+        (false, "home") => {
+            "Tampilkan kode QR alamat tab ini (beranda tidak punya alamat web)"
+        }
+        (true, "toolong") => {
+            "Show QR code for this tab's address (address is too long for a QR code)"
+        }
+        (false, "toolong") => {
+            "Tampilkan kode QR alamat tab ini (alamat terlalu panjang buat kode QR)"
+        }
+        (true, _) => {
+            "Show QR code for this tab's address (only web addresses can be shown)"
+        }
+        (false, _) => {
+            "Tampilkan kode QR alamat tab ini (hanya alamat web yang bisa ditampilkan)"
+        }
+    }
+}
+
+/// Peringatan panel QR: siapa pun di sekitar bisa memindai
+/// kode yang sedang tampil, termasuk alamat privat.
+pub fn qr_panel_warning(en: bool) -> &'static str {
+    if en {
+        "Anyone nearby can scan this code while it is shown. Close the panel when you are done."
+    } else {
+        "Orang di sekitar bisa memindai kode ini selama tampil. Tutup panel sesudah selesai."
+    }
+}
+
+/// Toast penolakan QR: jujur terlalu panjang atau gagal,
+/// tanpa memuat alamatnya.
+pub fn qr_failure_toast(too_long: bool, en: bool) -> &'static str {
+    match (en, too_long) {
+        (true, true) => "Address is too long for a QR code",
+        (false, true) => "Alamat terlalu panjang buat kode QR",
+        (true, false) => "Failed to show QR code",
+        (false, false) => "Gagal menampilkan kode QR",
+    }
+}
+
+/// QR alamat tab: alamat bersih terbatas + matriksnya,
+/// dibuat lokal offline mode byte UTF-8 koreksi error M.
+/// None bila bukan http/https atau terlalu panjang.
+pub fn qr_encode_address(url: &str) -> Option<(String, QrCode)> {
+    let clean = qr_address(url)?;
+    let code = qr_encode_bytes(clean.as_bytes())?;
+    Some((clean, code))
+}
+
+/// Codeword koreksi error per blok, level M, versi 1-20.
+const QR_EC_PER_BLOCK_M: [usize; 20] = [
+    10, 16, 26, 18, 24, 16, 18, 22, 22, 26, 30, 22, 22, 24, 24, 28, 28, 26, 26, 26,
+];
+/// Jumlah blok koreksi error, level M, versi 1-20.
+const QR_NUM_BLOCKS_M: [usize; 20] = [
+    1, 1, 1, 2, 2, 4, 4, 4, 5, 5, 5, 8, 9, 9, 10, 10, 11, 13, 14, 16,
+];
+
+/// Bit data mentah satu versi sebelum dibagi codeword:
+/// rumus geometri modul fungsi (finder, timing, alignment,
+/// format, dan info versi mulai versi 7).
+fn qr_raw_data_bits(version: u8) -> usize {
+    let v = version as usize;
+    let mut result = (16 * v + 128) * v + 64;
+    if v >= 2 {
+        let num_align = v / 7 + 2;
+        result -= (25 * num_align - 10) * num_align - 55;
+        if v >= 7 {
+            result -= 36;
+        }
+    }
+    result
+}
+
+fn qr_data_codewords(version: u8) -> usize {
+    let total = qr_raw_data_bits(version) / 8;
+    total
+        - QR_EC_PER_BLOCK_M[(version - 1) as usize]
+            * QR_NUM_BLOCKS_M[(version - 1) as usize]
+}
+
+/// Kapasitas mode byte satu versi level M: penanda mode
+/// 4 bit + panjang 8 bit (versi 1-9) atau 16 bit (10-20).
+fn qr_byte_capacity(version: u8) -> usize {
+    let count_bits = if version <= 9 { 8 } else { 16 };
+    (qr_data_codewords(version) * 8 - 4 - count_bits) / 8
+}
+
+/// Encoder QR ditulis sendiri tanpa crate baru: mode byte,
+/// koreksi error M, versi terkecil 1-20 yang muat, mask
+/// dipilih skor penalti terendah. Data lewat 700 byte atau
+/// tidak muat versi 20-M hasilnya None, tidak terpotong.
+pub fn qr_encode_bytes(data: &[u8]) -> Option<QrCode> {
+    if data.len() > QR_ADDRESS_MAX_BYTES {
+        return None;
+    }
+    let version = (1..=QR_MAX_VERSION).find(|v| data.len() <= qr_byte_capacity(*v))?;
+    let data_cw = qr_data_codewords(version);
+    // Bitstream: mode byte 0100, panjang, isi, terminator,
+    // sejajar byte, lalu byte pengisi EC/11 bergantian.
+    let mut bits: Vec<bool> = Vec::with_capacity(data_cw * 8);
+    let push_bits = |value: usize, count: usize, bits: &mut Vec<bool>| {
+        for i in (0..count).rev() {
+            bits.push((value >> i) & 1 != 0);
+        }
+    };
+    push_bits(0b0100, 4, &mut bits);
+    push_bits(data.len(), if version <= 9 { 8 } else { 16 }, &mut bits);
+    for byte in data {
+        push_bits(*byte as usize, 8, &mut bits);
+    }
+    let capacity_bits = data_cw * 8;
+    let terminator = (capacity_bits - bits.len()).min(4);
+    bits.resize(bits.len() + terminator, false);
+    while bits.len() % 8 != 0 {
+        bits.push(false);
+    }
+    let mut pad = 0xECusize;
+    while bits.len() < capacity_bits {
+        push_bits(pad, 8, &mut bits);
+        pad ^= 0xEC ^ 0x11;
+    }
+    let mut codewords: Vec<u8> = Vec::with_capacity(data_cw);
+    for chunk in bits.chunks_exact(8) {
+        codewords.push(chunk.iter().fold(0u8, |acc, b| (acc << 1) | *b as u8));
+    }
+    let interleaved = qr_add_error_correction(&codewords, version);
+    Some(qr_draw_matrix(version, &interleaved))
+}
+
+/// Bagi data ke blok-blok level M (blok pendek dulu),
+/// hitung Reed-Solomon tiap blok, lalu selang-seling
+/// codeword data dan sesudahnya codeword koreksi.
+fn qr_add_error_correction(data: &[u8], version: u8) -> Vec<u8> {
+    let num_blocks = QR_NUM_BLOCKS_M[(version - 1) as usize];
+    let ec_len = QR_EC_PER_BLOCK_M[(version - 1) as usize];
+    let total = qr_raw_data_bits(version) / 8;
+    let num_short = num_blocks - total % num_blocks;
+    let short_len = total / num_blocks;
+    let divisor = qr_rs_divisor(ec_len);
+    let mut blocks: Vec<Vec<u8>> = Vec::with_capacity(num_blocks);
+    let mut k = 0usize;
+    for i in 0..num_blocks {
+        let dat_len = short_len - ec_len + usize::from(i >= num_short);
+        let block_data = &data[k..k + dat_len];
+        k += dat_len;
+        let mut block = block_data.to_vec();
+        block.extend(qr_rs_remainder(block_data, &divisor));
+        blocks.push(block);
+    }
+    debug_assert_eq!(k, data.len());
+    let mut result: Vec<u8> = Vec::with_capacity(total);
+    let max_data = blocks
+        .iter()
+        .map(|b| b.len() - ec_len)
+        .max()
+        .unwrap_or(0);
+    for i in 0..max_data {
+        for block in &blocks {
+            if i < block.len() - ec_len {
+                result.push(block[i]);
+            }
+        }
+    }
+    for i in 0..ec_len {
+        for block in &blocks {
+            result.push(block[block.len() - ec_len + i]);
+        }
+    }
+    result
+}
+
+/// Perkalian GF(256) polinomial primitif 0x11D.
+fn qr_gf_mul(x: u8, y: u8) -> u8 {
+    let mut z: u16 = 0;
+    for i in (0..8).rev() {
+        z = (z << 1) ^ (((z >> 7) & 1) * 0x11D);
+        if (y >> i) & 1 != 0 {
+            z ^= x as u16;
+        }
+    }
+    z as u8
+}
+
+/// Pembagi Reed-Solomon derajat `degree` (akar 2^0..).
+fn qr_rs_divisor(degree: usize) -> Vec<u8> {
+    let mut result = vec![0u8; degree];
+    result[degree - 1] = 1;
+    let mut root = 1u8;
+    for _ in 0..degree {
+        for j in 0..degree {
+            result[j] = qr_gf_mul(result[j], root);
+            if j + 1 < degree {
+                result[j] ^= result[j + 1];
+            }
+        }
+        root = qr_gf_mul(root, 0x02);
+    }
+    result
+}
+
+fn qr_rs_remainder(data: &[u8], divisor: &[u8]) -> Vec<u8> {
+    let mut result = vec![0u8; divisor.len()];
+    for byte in data {
+        let factor = byte ^ result.remove(0);
+        result.push(0);
+        for (i, coef) in divisor.iter().enumerate() {
+            result[i] ^= qr_gf_mul(*coef, factor);
+        }
+    }
+    result
+}
+
+/// Matriks kerja encoder: modul + penanda modul fungsi.
+struct QrMatrix {
+    size: usize,
+    modules: Vec<bool>,
+    function: Vec<bool>,
+}
+
+impl QrMatrix {
+    fn set_function(&mut self, x: i32, y: i32, dark: bool) {
+        if x >= 0 && y >= 0 && (x as usize) < self.size && (y as usize) < self.size {
+            let i = y as usize * self.size + x as usize;
+            self.modules[i] = dark;
+            self.function[i] = true;
+        }
+    }
+    fn get(&self, x: usize, y: usize) -> bool {
+        self.modules[y * self.size + x]
+    }
+}
+
+fn qr_bit(value: usize, i: usize) -> bool {
+    (value >> i) & 1 != 0
+}
+
+/// Posisi pusat pola alignment satu versi (kosong versi 1).
+fn qr_alignment_positions(version: u8) -> Vec<i32> {
+    if version == 1 {
+        return Vec::new();
+    }
+    let v = version as i32;
+    let num = v / 7 + 2;
+    let step = (v * 4 + num * 2 + 1) / (num * 2 - 2) * 2;
+    let size = v * 4 + 17;
+    let mut result = vec![0; num as usize];
+    result[0] = 6;
+    let mut pos = size - 7;
+    for i in (1..num as usize).rev() {
+        result[i] = pos;
+        pos -= step;
+    }
+    result
+}
+
+/// Gambar pola fungsi: timing, tiga finder + separator,
+/// alignment, cadangan format, dan info versi >= 7.
+fn qr_draw_function_patterns(m: &mut QrMatrix, version: u8) {
+    let size = m.size as i32;
+    for i in 0..size {
+        let dark = i % 2 == 0;
+        m.set_function(6, i, dark);
+        m.set_function(i, 6, dark);
+    }
+    for (cx, cy) in [(3, 3), (size - 4, 3), (3, size - 4)] {
+        for dy in -4i32..=4 {
+            for dx in -4i32..=4 {
+                let dist = dx.abs().max(dy.abs());
+                m.set_function(cx + dx, cy + dy, dist != 2 && dist != 4);
+            }
+        }
+    }
+    let align = qr_alignment_positions(version);
+    for (i, cy) in align.iter().enumerate() {
+        for (j, cx) in align.iter().enumerate() {
+            let corner = (i == 0 && j == 0)
+                || (i == 0 && j == align.len() - 1)
+                || (i == align.len() - 1 && j == 0);
+            if corner {
+                continue;
+            }
+            for dy in -2..=2 {
+                for dx in -2..=2 {
+                    m.set_function(cx + dx, cy + dy, dx.abs().max(dy.abs()) != 1);
+                }
+            }
+        }
+    }
+    qr_draw_format_bits(m, 0);
+    if version >= 7 {
+        let mut rem = version as usize;
+        for _ in 0..12 {
+            rem = (rem << 1) ^ (((rem >> 11) & 1) * 0x1F25);
+        }
+        let bits = (version as usize) << 12 | rem;
+        for i in 0..18 {
+            let dark = qr_bit(bits, i);
+            m.set_function(size - 11 + (i % 3) as i32, (i / 3) as i32, dark);
+            m.set_function((i / 3) as i32, size - 11 + (i % 3) as i32, dark);
+        }
+    }
+}
+
+/// Bit format level M (indikator 00) + mask, BCH(15,5)
+/// generator 0x537, ditopeng 0x5412, dua salinan + modul
+/// gelap tetap.
+fn qr_draw_format_bits(m: &mut QrMatrix, mask: usize) {
+    let size = m.size as i32;
+    let data = mask; // level M = 0b00 di dua bit atas
+    let mut rem = data;
+    for _ in 0..10 {
+        rem = (rem << 1) ^ (((rem >> 9) & 1) * 0x537);
+    }
+    let bits = ((data << 10) | rem) ^ 0x5412;
+    for i in 0..6 {
+        m.set_function(8, i as i32, qr_bit(bits, i));
+    }
+    m.set_function(8, 7, qr_bit(bits, 6));
+    m.set_function(8, 8, qr_bit(bits, 7));
+    m.set_function(7, 8, qr_bit(bits, 8));
+    for i in 9..15 {
+        m.set_function(14 - i as i32, 8, qr_bit(bits, i));
+    }
+    for i in 0..8 {
+        m.set_function(size - 1 - i as i32, 8, qr_bit(bits, i));
+    }
+    for i in 8..15 {
+        m.set_function(8, size - 15 + i as i32, qr_bit(bits, i));
+    }
+    m.set_function(8, size - 8, true);
+}
+
+fn qr_mask_bit(mask: usize, x: usize, y: usize) -> bool {
+    match mask {
+        0 => (x + y) % 2 == 0,
+        1 => y % 2 == 0,
+        2 => x % 3 == 0,
+        3 => (x + y) % 3 == 0,
+        4 => (y / 2 + x / 3) % 2 == 0,
+        5 => (x * y) % 2 + (x * y) % 3 == 0,
+        6 => ((x * y) % 2 + (x * y) % 3) % 2 == 0,
+        _ => ((x + y) % 2 + (x * y) % 3) % 2 == 0,
+    }
+}
+
+fn qr_apply_mask(m: &mut QrMatrix, mask: usize) {
+    for y in 0..m.size {
+        for x in 0..m.size {
+            let i = y * m.size + x;
+            if !m.function[i] && qr_mask_bit(mask, x, y) {
+                m.modules[i] = !m.modules[i];
+            }
+        }
+    }
+}
+
+/// Skor penalti mask: rentang sewarna >= 5, blok 2x2,
+/// pola mirip finder dengan empat modul terang di satu
+/// sisi, dan proporsi gelap menjauhi 50%.
+fn qr_penalty(m: &QrMatrix) -> i64 {
+    let size = m.size;
+    let mut result: i64 = 0;
+    // Rentang baris dan kolom.
+    for y in 0..size {
+        let mut run_color = m.get(0, y);
+        let mut run_len = 1i64;
+        for x in 1..size {
+            if m.get(x, y) == run_color {
+                run_len += 1;
+            } else {
+                if run_len >= 5 {
+                    result += 3 + (run_len - 5);
+                }
+                run_color = m.get(x, y);
+                run_len = 1;
+            }
+        }
+        if run_len >= 5 {
+            result += 3 + (run_len - 5);
+        }
+    }
+    for x in 0..size {
+        let mut run_color = m.get(x, 0);
+        let mut run_len = 1i64;
+        for y in 1..size {
+            if m.get(x, y) == run_color {
+                run_len += 1;
+            } else {
+                if run_len >= 5 {
+                    result += 3 + (run_len - 5);
+                }
+                run_color = m.get(x, y);
+                run_len = 1;
+            }
+        }
+        if run_len >= 5 {
+            result += 3 + (run_len - 5);
+        }
+    }
+    // Blok 2x2 sewarna.
+    for y in 0..size - 1 {
+        for x in 0..size - 1 {
+            let c = m.get(x, y);
+            if c == m.get(x + 1, y) && c == m.get(x, y + 1) && c == m.get(x + 1, y + 1) {
+                result += 3;
+            }
+        }
+    }
+    // Pola mirip finder 1011101 dengan empat terang.
+    const PATTERNS: [[bool; 11]; 2] = [
+        [true, false, true, true, true, false, true, false, false, false, false],
+        [false, false, false, false, true, false, true, true, true, false, true],
+    ];
+    for y in 0..size {
+        for x in 0..size.saturating_sub(10) {
+            for pattern in &PATTERNS {
+                if (0..11).all(|i| m.get(x + i, y) == pattern[i]) {
+                    result += 40;
+                }
+            }
+        }
+    }
+    for x in 0..size {
+        for y in 0..size.saturating_sub(10) {
+            for pattern in &PATTERNS {
+                if (0..11).all(|i| m.get(x, y + i) == pattern[i]) {
+                    result += 40;
+                }
+            }
+        }
+    }
+    // Proporsi modul gelap.
+    let dark = m.modules.iter().filter(|b| **b).count() as i64;
+    let total = (size * size) as i64;
+    let k = ((dark * 20 - total * 10).abs() + total - 1) / total - 1;
+    if k > 0 {
+        result += k * 10;
+    }
+    result
+}
+
+/// Susun matriks akhir: pola fungsi, bit data zigzag dari
+/// kanan bawah (kolom timing 6 dilewati), bit sisa nol,
+/// lalu mask penalti terendah beserta bit formatnya.
+fn qr_draw_matrix(version: u8, data: &[u8]) -> QrCode {
+    let size = version as usize * 4 + 17;
+    let mut base = QrMatrix {
+        size,
+        modules: vec![false; size * size],
+        function: vec![false; size * size],
+    };
+    qr_draw_function_patterns(&mut base, version);
+    let total_bits = qr_raw_data_bits(version);
+    let mut i = 0usize;
+    let mut right = size as i32 - 1;
+    while right >= 1 {
+        if right == 6 {
+            right = 5;
+        }
+        for vert in 0..size {
+            for j in 0..2 {
+                let x = (right - j) as usize;
+                let upward = ((right + 1) & 2) == 0;
+                let y = if upward { size - 1 - vert } else { vert };
+                let idx = y * size + x;
+                if !base.function[idx] {
+                    let dark = i < data.len() * 8
+                        && (data[i / 8] >> (7 - i % 8)) & 1 != 0;
+                    base.modules[idx] = dark;
+                    i += 1;
+                }
+            }
+        }
+        right -= 2;
+    }
+    debug_assert_eq!(i, total_bits);
+    let mut best: Option<(i64, QrMatrix)> = None;
+    for mask in 0..8 {
+        let mut candidate = QrMatrix {
+            size,
+            modules: base.modules.clone(),
+            function: base.function.clone(),
+        };
+        qr_apply_mask(&mut candidate, mask);
+        qr_draw_format_bits(&mut candidate, mask);
+        let penalty = qr_penalty(&candidate);
+        if best.as_ref().map(|(p, _)| penalty < *p).unwrap_or(true) {
+            best = Some((penalty, candidate));
+        }
+    }
+    let (_, chosen) = best.expect("delapan mask selalu ada");
+    QrCode {
+        version,
+        size,
+        modules: chosen.modules,
     }
 }
 
@@ -9504,6 +10075,206 @@ mod tests {
         assert!(clean_address_toast(3, false).contains('3'));
         assert!(clean_address_toast(1, true).contains("1 tracking parameter removed"));
         assert!(clean_address_toast(2, true).contains("2 tracking parameters removed"));
+    }
+    #[test]
+    fn qr_alamat_bersih_terbatas_saja() {
+        // hanya utm_*/fbclid/gclid/msclkid dibuang; parameter
+        // lain apa adanya termasuk mc_eid/igshid yang menu
+        // salin alamat bersih ikut membuang (hathor)
+        assert_eq!(
+            qr_address(
+                "https://contoh.id/a?utm_source=x&id=7&fbclid=a&gclid=b&msclkid=c&mc_eid=d&igshid=e&utm_medium=s#komentar"
+            ),
+            Some("https://contoh.id/a?id=7&mc_eid=d&igshid=e#komentar".to_string())
+        );
+        // si/feature di host video dikenal tetap dipertahankan
+        // di QR, beda dengan menu salin alamat bersih
+        assert_eq!(
+            qr_address("https://www.youtube.com/watch?v=abc&si=xyz&feature=share"),
+            Some("https://www.youtube.com/watch?v=abc&si=xyz&feature=share".to_string())
+        );
+        // urutan, encoding mentah, nilai kosong, fragment rute
+        assert_eq!(
+            qr_address("https://contoh.id/cari?q=kopi+susu%20gula&b=&utm_term=x#/bab/2"),
+            Some("https://contoh.id/cari?q=kopi+susu%20gula&b=#/bab/2".to_string())
+        );
+        // semua pelacak habis: tidak menyisakan '?'
+        assert_eq!(
+            qr_address("https://contoh.id/a?utm_campaign=promo&fbclid=abc"),
+            Some("https://contoh.id/a".to_string())
+        );
+        for url in [
+            HOME_URL,
+            "about:blank",
+            "file:///C:/a.html",
+            "data:text/html,halo",
+            "blob:https://contoh.id/abc",
+            "mailto:halo@contoh.id",
+            "https://",
+            "",
+        ] {
+            assert_eq!(qr_address(url), None, "{url}");
+        }
+    }
+    #[test]
+    fn qr_keadaan_menu_http_privat_dan_batas() {
+        // http/https ok buat normal, privat, dan sekali pakai
+        for kind in ["normal", "private", "sekali-pakai"] {
+            assert_eq!(qr_menu_state("https://contoh.id/", kind), "ok", "{kind}");
+            assert_eq!(qr_menu_state("http://localhost:8080/x", kind), "ok", "{kind}");
+        }
+        assert_eq!(qr_menu_state(HOME_URL, "normal"), "home");
+        assert_eq!(qr_menu_state(HOME_URL, "private"), "home");
+        for url in ["file:///C:/a.html", "about:blank", "data:text/html,x", "blob:https://contoh.id/a"] {
+            assert_eq!(qr_menu_state(url, "normal"), "invalid", "{url}");
+            assert_eq!(qr_menu_state(url, "private"), "invalid", "{url}");
+        }
+        // batas byte bentuk bersih: 666 muat versi 20-M,
+        // 667-700 dan lewat 700 sama-sama terlalu panjang
+        let pas = format!("https://contoh.id/{}", "a".repeat(666 - 18));
+        assert_eq!(pas.len(), 666);
+        assert_eq!(qr_menu_state(&pas, "normal"), "ok");
+        let lebih = format!("https://contoh.id/{}", "a".repeat(667 - 18));
+        assert_eq!(qr_menu_state(&lebih, "normal"), "toolong");
+        let jauh = format!("https://contoh.id/{}", "a".repeat(701 - 18));
+        assert_eq!(qr_menu_state(&jauh, "private"), "toolong");
+        // pelacak yang dibuang tidak ikut menghitung batas
+        let berpelacak = format!("{pas}?utm_source={}", "x".repeat(80));
+        assert_eq!(qr_menu_state(&berpelacak, "normal"), "ok");
+        // label persis kontrak dua bahasa + alasan nonaktif
+        assert_eq!(
+            qr_menu_label("ok", false),
+            "Tampilkan kode QR alamat tab ini"
+        );
+        assert_eq!(
+            qr_menu_label("ok", true),
+            "Show QR code for this tab's address"
+        );
+        assert!(qr_menu_label("home", false).contains("beranda"));
+        assert!(qr_menu_label("toolong", true).contains("too long"));
+        assert!(qr_menu_label("invalid", false).contains("hanya alamat web"));
+        assert!(qr_panel_warning(false).contains("memindai"));
+        assert!(qr_panel_warning(true).contains("scan"));
+        assert!(qr_failure_toast(true, false).contains("terlalu panjang"));
+    }
+    #[test]
+    fn qr_encoder_vektor_dikenal_dan_struktur() {
+        // vektor matriks penuh yang sudah dicek silang ke
+        // encoder QR independen dan ter-decode balik persis
+        let (clean, code) =
+            qr_encode_address("https://www.youtube.com/watch?v=abc&si=xyz")
+                .expect("alamat sah");
+        assert_eq!(clean, "https://www.youtube.com/watch?v=abc&si=xyz");
+        assert_eq!(code.version, 3);
+        assert_eq!(code.size, 29);
+        let expected = [
+            "11111110100001011110001111111",
+            "10000010001100100001001000001",
+            "10111010001010100111101011101",
+            "10111010110011111001001011101",
+            "10111010100000110110001011101",
+            "10000010101011101101001000001",
+            "11111110101010101010101111111",
+            "00000000110000101111000000000",
+            "10001011100110100101111111001",
+            "10101101010100011000011111111",
+            "00000111010010111010010110001",
+            "11011100011100101111101011011",
+            "10111010101010000100110000010",
+            "01101101001000011010101011111",
+            "00001010010010010100100011101",
+            "10001101011010011110100000011",
+            "01011110100000000101110100010",
+            "10110000000010011000011111011",
+            "00111010101000010110001010101",
+            "00000000110110110101001000011",
+            "11101110001010011101111111001",
+            "00000000101100010011100010001",
+            "11111110110011011001101011101",
+            "10000010010110000111100010010",
+            "10111010110111101101111111001",
+            "10111010011001111110110100001",
+            "10111010010011010101000001111",
+            "10000010001001100101101011011",
+            "11111110111011011110100110010",
+        ];
+        for (y, row) in expected.iter().enumerate() {
+            for (x, c) in row.chars().enumerate() {
+                assert_eq!(code.is_dark(x, y), c == '1', "modul ({x},{y})");
+            }
+        }
+        // finder pattern tiga sudut + separator terang
+        for (ox, oy) in [(0, 0), (code.size - 7, 0), (0, code.size - 7)] {
+            assert!(code.is_dark(ox, oy));
+            assert!(code.is_dark(ox + 3, oy + 3));
+            assert!(!code.is_dark(ox + 1, oy + 1));
+            assert!(code.is_dark(ox + 6, oy + 6));
+        }
+        assert!(!code.is_dark(7, 0));
+        assert!(!code.is_dark(0, 7));
+        // timing bergantian dan modul gelap tetap
+        assert!(code.is_dark(8, 6));
+        assert!(!code.is_dark(9, 6));
+        assert!(code.is_dark(6, 8));
+        assert!(code.is_dark(8, code.size - 8));
+        // bit format salinan pertama: sesudah ditopeng balik
+        // 0x5412, dua bit atas level M (00) dan BCH-nya sah
+        let positions = [
+            (8, 0), (8, 1), (8, 2), (8, 3), (8, 4), (8, 5), (8, 7), (8, 8),
+            (7, 8), (5, 8), (4, 8), (3, 8), (2, 8), (1, 8), (0, 8),
+        ];
+        let mut format = 0usize;
+        for (i, (x, y)) in positions.iter().enumerate() {
+            if code.is_dark(*x, *y) {
+                format |= 1 << i;
+            }
+        }
+        let unmasked = format ^ 0x5412;
+        assert_eq!(unmasked >> 13, 0, "indikator level M");
+        let mut rem = unmasked;
+        for i in (10..15).rev() {
+            if (rem >> i) & 1 != 0 {
+                rem ^= 0x537 << (i - 10);
+            }
+        }
+        assert_eq!(rem, 0, "BCH bit format");
+        // salinan format kedua sama persis isinya
+        let second = [
+            (code.size - 1, 8), (code.size - 2, 8), (code.size - 3, 8),
+            (code.size - 4, 8), (code.size - 5, 8), (code.size - 6, 8),
+            (code.size - 7, 8), (code.size - 8, 8), (8, code.size - 7),
+            (8, code.size - 6), (8, code.size - 5), (8, code.size - 4),
+            (8, code.size - 3), (8, code.size - 2), (8, code.size - 1),
+        ];
+        for (i, (x, y)) in second.iter().enumerate() {
+            assert_eq!(code.is_dark(*x, *y), (format >> i) & 1 != 0, "format2 bit {i}");
+        }
+    }
+    #[test]
+    fn qr_encoder_batas_versi_dan_utf8() {
+        // versi terkecil yang muat, mode byte
+        assert_eq!(qr_encode_bytes(&[b'a'; 14]).map(|c| c.version), Some(1));
+        assert_eq!(qr_encode_bytes(&[b'a'; 15]).map(|c| c.version), Some(2));
+        assert_eq!(qr_encode_bytes(b"HELLO WORLD").map(|c| c.size), Some(21));
+        // batas atas: 666 byte versi 20, 667/700/701 ditolak
+        let maks = qr_encode_bytes(&vec![b'x'; 666]).expect("666 muat");
+        assert_eq!(maks.version, QR_MAX_VERSION);
+        assert_eq!(maks.size, 97);
+        assert_eq!(qr_encode_bytes(&vec![b'x'; 667]), None);
+        assert_eq!(qr_encode_bytes(&vec![b'x'; QR_ADDRESS_MAX_BYTES]), None);
+        assert_eq!(qr_encode_bytes(&vec![b'x'; QR_ADDRESS_MAX_BYTES + 1]), None);
+        // UTF-8 dihitung byte, bukan char: é dua byte
+        let url = format!("https://contoh.id/{}", "é".repeat(324));
+        assert_eq!(url.len(), 18 + 648);
+        assert!(qr_encode_address(&url).is_some());
+        let url_lebih = format!("https://contoh.id/{}", "é".repeat(325));
+        assert_eq!(qr_encode_address(&url_lebih), None);
+        // alignment versi 7 di pusat (22,22) dan info versi
+        let v7 = qr_encode_bytes(&vec![b'y'; 110]).expect("versi 7");
+        assert_eq!(v7.version, 7);
+        assert!(v7.is_dark(22, 22));
+        assert!(!v7.is_dark(21, 22));
+        assert!(v7.is_dark(20, 22));
     }
     #[test]
     fn salin_judul_dibersihkan_tanpa_mengubah_alamat() {
