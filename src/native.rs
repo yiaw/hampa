@@ -1069,12 +1069,13 @@ unsafe fn wrapped_text_height(hdc: HDC, width: i32, txt: &str) -> i32 {
 }
 
 /// Indentasi baris mode baca menurut jenisnya: li/
-/// blockquote/tautan 18px, entri daftar isi toc0-toc3
+/// blockquote/tautan/penanda dan isi catatan 18px,
+/// entri daftar isi toc0-toc3
 /// 14px per langkah relatif terdangkal (maks 42px, Frigg),
 /// sisanya rata kiri kolom.
 fn reader_row_indent(kind: &str, scale: f64) -> i32 {
     match kind {
-        "li" | "blockquote" | "a" => s(scale, 18),
+        "li" | "blockquote" | "a" | "fnref" | "fn" => s(scale, 18),
         "toc1" => s(scale, 14),
         "toc2" => s(scale, 28),
         "toc3" => s(scale, 42),
@@ -1123,7 +1124,11 @@ fn reader_active_toc_row(
 /// daftar isi aksen yang bisa diklik buat melipat, dan
 /// toc0-toc3 entri daftar isi aksen bergaris bawah
 /// berindentasi relatif yang kliknya menggulir panel ini
-/// ke heading-nya; entri aktif mengikuti gulir diberi
+/// ke heading-nya, fnref penanda catatan aksen bergaris
+/// bawah yang kliknya menggulir ke isi catatannya di
+/// daftar catatan akhir panel (notehead kepalanya), dan
+/// fn isi catatan yang kliknya kembali ke penanda asal
+/// persisnya; entri aktif mengikuti gulir diberi
 /// garis kiri aksen, bukan cuma beda warna (Hathor).
 /// Tombol Tutup
 /// berlabel jelas, area klik
@@ -1191,7 +1196,7 @@ unsafe fn paint_reader(hdc: HDC, w: i32, h: i32, sh: &Shared, p: &Palette) {
                 hdc,
                 if big {
                     sh.font_reader_title
-                } else if kind == "a" || toc_entry {
+                } else if kind == "a" || kind == "fnref" || toc_entry {
                     sh.font_reader_link
                 } else {
                     sh.font_reader
@@ -1220,12 +1225,14 @@ unsafe fn paint_reader(hdc: HDC, w: i32, h: i32, sh: &Shared, p: &Palette) {
             }
             let color = match kind.as_str() {
                 "h2" | "h3" | "h4" | "h5" | "h6" | "a" | "tochead" | "toc0"
-                | "toc1" | "toc2" | "toc3" => p.accent,
+                | "toc1" | "toc2" | "toc3" | "fnref" | "notehead" => p.accent,
                 "blockquote" | "pre" | "note" => p.muted,
                 _ => p.fg,
             };
             let r = RECT { left: x0 + indent, top: y, right: x0 + col_w, bottom };
-            if kind == "a" || kind == "tochead" || toc_entry {
+            if kind == "a" || kind == "tochead" || kind == "fnref"
+                || kind == "fn" || toc_entry
+            {
                 // Area klik persis rect lukisan baris ini;
                 // main memetakan nomor barisnya ke alamat
                 // tautan atau tujuan daftar isi.

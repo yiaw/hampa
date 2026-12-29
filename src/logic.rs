@@ -8151,6 +8151,21 @@ pub const READER_MAX_IMAGE_ALTS: usize = 20;
 /// Batas jumlah gambar satu penanda figure yang dipercaya
 /// dari payload; sejalan batas jumlah blok mode baca.
 pub const READER_MAX_IMAGES_PER_FIGURE: usize = 1_500;
+/// Catatan kaki/endnote mode baca: penanda di teks hanya
+/// diakui bila tautan jangkar internalnya berpasangan
+/// dengan isi catatan hasil ekstraksi yang sama; pasangan
+/// dibangun dari fragment target, bukan teks label
+/// penanda. Jumlah catatan dan penandanya dibatasi
+/// terpisah supaya halaman penuh jangkar tidak
+/// membengkakkan panel. Isi catatan hidup di memori saja
+/// bersama dokumennya, tidak pernah ke disk/sesi/
+/// riwayat/log, termasuk tab privat dan Sekali Pakai.
+pub const READER_MAX_NOTES: usize = 200;
+pub const READER_MAX_NOTE_REFS: usize = 400;
+/// Batas panjang fragment/id catatan yang dipercaya dari
+/// payload sesudah percent-decode; lebih panjang dari ini
+/// bukan penanda yang diakui.
+pub const READER_MAX_NOTE_ID_CHARS: usize = 200;
 
 /// Alasan mode baca tidak tersedia, dari script ekstraksi
 /// (allowlist, divalidasi host) atau keadaan tab. Labelnya
@@ -8177,8 +8192,13 @@ pub struct ReaderBlock {
     /// figcaption yang menyatu ke penanda, atau alt bila
     /// keterangan kosong, sudah disanitasi dan dibatasi,
     /// boleh kosong; gambarnya sendiri tidak pernah
-    /// dimuat/di-fetch), dan a (tautan artikel yang bisa
-    /// diklik, teks tautannya, alamat di `url`).
+    /// dimuat/di-fetch), a (tautan artikel yang bisa
+    /// diklik, teks tautannya, alamat di `url`), fnref
+    /// (penanda catatan kaki/endnote sesudah blok yang
+    /// memuatnya; teks selalu kosong karena labelnya
+    /// buatan UI, fragment targetnya di `note_id`), dan
+    /// fn (isi catatan hasil ekstraksi, teksnya sudah
+    /// disanitasi, id elemennya di `note_id`).
     pub kind: String,
     pub text: String,
     /// Jumlah gambar yang diwakili penanda img: 1 buat
@@ -8193,6 +8213,13 @@ pub struct ReaderBlock {
     /// tidak pernah ikut, jadi kata sandi/nama pengguna di
     /// alamat halaman tidak terbawa ke panel atau navigasi.
     pub url: String,
+    /// Fragment target buat blok fnref dan id elemen buat
+    /// blok fn, sudah percent-decode dan disanitasi host
+    /// (tanpa spasi/kontrol/bidi); jenis lain selalu
+    /// kosong. Pasangan penanda-catatan dibangun dari
+    /// nilai ini persis (peka huruf besar/kecil seperti id
+    /// HTML), tidak pernah dari teks label penanda.
+    pub note_id: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -8435,6 +8462,146 @@ pub fn merge_reader_image_text(
     (text, cut)
 }
 
+/// Bersihkan fragment target penanda / id elemen catatan
+/// dari payload tak tepercaya: percent-decode dulu (jadi
+/// href `#fn%3A1` berpasangan dengan id `fn:1`), lalu
+/// tolak yang kosong, kepanjangan, atau mengandung spasi,
+/// karakter kontrol, override arah teks, zero-width, atau
+/// BOM. Huruf besar/kecil dipertahankan persis karena id
+/// HTML peka huruf; pasangan tidak pernah dibangun dari
+/// teks label penanda. `+` bukan spasi di fragment.
+pub fn sanitize_reader_note_id(raw: &str) -> Option<String> {
+    let raw = raw.trim().strip_prefix('#').unwrap_or(raw.trim());
+    if raw.is_empty() || raw.len() > READER_MAX_NOTE_ID_CHARS * 4 {
+        return None;
+    }
+    let bytes = raw.as_bytes();
+    let mut decoded: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = |b: u8| -> Option<u8> {
+                match b {
+                    b'0'..=b'9' => Some(b - b'0'),
+                    b'a'..=b'f' => Some(b - b'a' + 10),
+                    b'A'..=b'F' => Some(b - b'A' + 10),
+                    _ => None,
+                }
+            };
+            let hi = hex(*bytes.get(i + 1)?)?;
+            let lo = hex(*bytes.get(i + 2)?)?;
+            decoded.push(hi * 16 + lo);
+            i += 3;
+        } else {
+            decoded.push(bytes[i]);
+            i += 1;
+        }
+    }
+    let id = String::from_utf8(decoded).ok()?;
+    if id.is_empty()
+        || id.chars().count() > READER_MAX_NOTE_ID_CHARS
+        || id.chars().any(|c| {
+            c.is_control()
+                || c.is_whitespace()
+                || matches!(
+                    c,
+                    '\u{061c}' | '\u{00ad}' | '\u{200b}'..='\u{200f}'
+                        | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+                        | '\u{feff}'
+                )
+        })
+    {
+        return None;
+    }
+    Some(id)
+}
+
+/// Satu catatan kaki/endnote yang berpasangan di dokumen
+/// mode baca. `number` urutan penanda pertama muncul di
+/// teks (bukan urutan definisi di halaman, bukan teks
+/// label penanda), `note_block_index` blok fn isinya,
+/// `ref_block_indices` semua blok fnref yang menunjuknya
+/// urutan dokumen. Hidup di memori saja bersama
+/// dokumennya.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReaderNote {
+    pub number: usize,
+    pub note_block_index: usize,
+    pub ref_block_indices: Vec<usize>,
+}
+
+/// Pasangan penanda-catatan dari dokumen mode baca, urut
+/// penanda pertama muncul. Penanda tanpa isi catatan
+/// hasil ekstraksi tidak diakui (tidak masuk daftar dan
+/// tidak jadi baris bisa diklik; teks penandanya tetap
+/// ada di blok asalnya), catatan tanpa penanda tidak
+/// masuk daftar (isinya tetap tampil sebagai teks biasa
+/// di posisinya), dan id catatan kembar hanya yang
+/// pertama yang berpasangan. Pasangan dari `note_id`
+/// persis, label penanda tidak pernah dibaca.
+pub fn reader_notes(doc: &ReaderDoc) -> Vec<ReaderNote> {
+    let mut notes: Vec<ReaderNote> = Vec::new();
+    for (i, b) in doc.blocks.iter().enumerate() {
+        if b.kind != "fnref" || b.note_id.is_empty() {
+            continue;
+        }
+        if let Some(note) = notes
+            .iter_mut()
+            .find(|n| doc.blocks[n.note_block_index].note_id == b.note_id)
+        {
+            note.ref_block_indices.push(i);
+            continue;
+        }
+        let Some(note_block_index) = doc
+            .blocks
+            .iter()
+            .position(|n| n.kind == "fn" && n.note_id == b.note_id)
+        else {
+            continue;
+        };
+        notes.push(ReaderNote {
+            number: notes.len() + 1,
+            note_block_index,
+            ref_block_indices: vec![i],
+        });
+    }
+    notes
+}
+
+/// Kepala daftar catatan di akhir panel, bahasa UI saja,
+/// dengan jumlah catatan berpasangannya.
+pub fn reader_notes_label(n: usize, en: bool) -> String {
+    if en {
+        format!("Notes ({n})")
+    } else {
+        format!("Catatan ({n})")
+    }
+}
+
+/// Label baris penanda catatan: nomor dan kata buatan UI
+/// saja, teks label dari halaman tidak pernah tampil di
+/// sini jadi isi halaman tidak bisa meniru label sistem.
+/// Kliknya menggulir panel yang sama ke isi catatannya.
+pub fn reader_note_ref_label(number: usize, en: bool) -> String {
+    if en {
+        format!("↓ Note {number}")
+    } else {
+        format!("↓ Catatan {number}")
+    }
+}
+
+/// Label baris isi catatan: awalan nomor + tanda kembali
+/// buatan UI di depan teks catatan tersanitasi, jadi isi
+/// catatan tidak bisa menyamar jadi label sistem. Kliknya
+/// kembali ke penanda asal yang diklik.
+pub fn reader_note_label(number: usize, text: &str, en: bool) -> String {
+    if en {
+        format!("↩ Note {number}: {text}")
+    } else {
+        format!("↩ Catatan {number}: {text}")
+    }
+}
+
 /// Parse + validasi payload IPC mode baca dari halaman.
 /// Ukuran diperiksa sebelum parse. Semua teks disanitasi
 /// dan dibatasi di host (batas script tidak dipercaya):
@@ -8450,7 +8617,12 @@ pub fn merge_reader_image_text(
 /// dan gambarnya tidak pernah dimuat. Tautan
 /// artikel jadi baris a tersendiri hanya kalau alamatnya
 /// lolos reader_link_url (http/https berhost, tanpa
-/// userinfo); skema lain dibuang jadi bukan tautan. Alasan tidak
+/// userinfo); skema lain dibuang jadi bukan tautan.
+/// Penanda catatan (fnref) dan isi catatan (fn) wajib
+/// membawa `id` yang lolos sanitize_reader_note_id dan
+/// jumlahnya dibatasi; teks label penanda dibuang di host
+/// (label panel buatan UI), pasangan penanda-catatan
+/// dibangun reader_notes dari id itu saja. Alasan tidak
 /// tersedia dan penanda media aktif allowlist boolean/
 /// enum pendek dari script, bukan teks bebas halaman.
 /// Mengembalikan (id tab, token permintaan, dokumen).
@@ -8496,14 +8668,15 @@ pub fn parse_reader_payload(body: &str) -> Option<(u64, u64, ReaderDoc)> {
             if !matches!(
                 kind,
                 "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "p" | "li"
-                    | "blockquote" | "pre" | "img" | "a"
+                    | "blockquote" | "pre" | "img" | "a" | "fnref" | "fn"
             ) {
                 continue;
             }
             // Blok img boleh tanpa `t` bila keterangan/
-            // daftar alt-nya ada; jenis lain wajib teks.
+            // daftar alt-nya ada, fnref memang tanpa teks
+            // (labelnya buatan UI); jenis lain wajib teks.
             let text_raw = raw.get("t").and_then(|t| t.as_str());
-            if text_raw.is_none() && kind != "img" {
+            if text_raw.is_none() && kind != "img" && kind != "fnref" {
                 continue;
             }
             let text_raw = text_raw.unwrap_or("");
@@ -8534,6 +8707,11 @@ pub fn parse_reader_payload(body: &str) -> Option<(u64, u64, ReaderDoc)> {
                     .max(alt_list.len())
                     .clamp(1, READER_MAX_IMAGES_PER_FIGURE);
                 merge_reader_image_text(caption_raw, &alt_list, image_count)
+            } else if kind == "fnref" {
+                // Teks label penanda dari halaman dibuang:
+                // yang tampil label buatan UI, pasangan dari
+                // fragment targetnya saja.
+                (String::new(), false)
             } else {
                 let max_chars = if kind == "a" {
                     READER_MAX_LINK_TEXT_CHARS
@@ -8567,7 +8745,36 @@ pub fn parse_reader_payload(body: &str) -> Option<(u64, u64, ReaderDoc)> {
                 }
                 url = valid;
             }
-            if text.is_empty() && kind != "img" {
+            // Catatan: id wajib lolos sanitasi host dan
+            // jumlah penanda/isi dibatasi terpisah. Yang
+            // gagal dibuang, tidak jadi baris bisa diklik.
+            let mut note_id = String::new();
+            if kind == "fnref" || kind == "fn" {
+                let Some(valid) = raw
+                    .get("id")
+                    .and_then(|i| i.as_str())
+                    .and_then(sanitize_reader_note_id)
+                else {
+                    continue;
+                };
+                let (cap, count) = if kind == "fnref" {
+                    (
+                        READER_MAX_NOTE_REFS,
+                        doc.blocks.iter().filter(|b| b.kind == "fnref").count(),
+                    )
+                } else {
+                    (
+                        READER_MAX_NOTES,
+                        doc.blocks.iter().filter(|b| b.kind == "fn").count(),
+                    )
+                };
+                if count >= cap {
+                    doc.truncated = true;
+                    continue;
+                }
+                note_id = valid;
+            }
+            if text.is_empty() && kind != "img" && kind != "fnref" {
                 continue;
             }
             // Judul dari h1 pertama (atau judul dokumen yang
@@ -8577,7 +8784,12 @@ pub fn parse_reader_payload(body: &str) -> Option<(u64, u64, ReaderDoc)> {
                 title_deduped = true;
                 continue;
             }
+            // Penanda/isi catatan tidak didedupe dari teks
+            // berurutan: penanda kembar dan catatan berteks
+            // sama tapi id beda tetap pasangan sendiri.
             if kind != "img"
+                && kind != "fnref"
+                && kind != "fn"
                 && doc.blocks.last().is_some_and(|b| {
                     b.text == text && (kind != "a" || b.url == url)
                 })
@@ -8598,6 +8810,7 @@ pub fn parse_reader_payload(body: &str) -> Option<(u64, u64, ReaderDoc)> {
                         text: potong,
                         image_count,
                         url: url.clone(),
+                        note_id: note_id.clone(),
                     });
                 }
                 doc.truncated = true;
@@ -8612,6 +8825,7 @@ pub fn parse_reader_payload(body: &str) -> Option<(u64, u64, ReaderDoc)> {
                 text,
                 image_count,
                 url,
+                note_id,
             });
         }
     }
@@ -8678,7 +8892,7 @@ pub fn reader_available(doc: &ReaderDoc) -> bool {
     let total: usize = doc
         .blocks
         .iter()
-        .filter(|b| b.kind != "img" && b.kind != "a")
+        .filter(|b| !matches!(b.kind.as_str(), "img" | "a" | "fn" | "fnref"))
         .map(|b| b.text.chars().count())
         .sum();
     paragraphs >= READER_MIN_PARAGRAPH_BLOCKS && total >= READER_MIN_TOTAL_CHARS
@@ -8968,7 +9182,19 @@ pub fn reader_result_current(
 /// Gambar tidak pernah dimuat/diunduh buat penanda ini.
 /// Tautan http/https di dalam blok teks dan keterangan
 /// sebagai baris a sesudah bloknya (maks 8 per blok, 200
-/// total; skema lain tidak pernah jadi tautan);
+/// total; skema lain tidak pernah jadi tautan). Penanda
+/// catatan kaki/endnote hanya diakui dari tautan jangkar
+/// internal yang targetnya ada dan tampak seperti catatan
+/// (penanda di sup atau berclass/rel/aria catatan, atau
+/// target berclass/id catatan atau di wadah catatan;
+/// tautan kembali di dalam isi catatan dan jangkar ke
+/// heading/wadah daftar tidak pernah jadi penanda):
+/// baris fnref sesudah blok yang memuat penandanya
+/// (maks 400) dan isi catatan fn di posisi elemen
+/// catatannya (maks 200, tautan internal di dalamnya
+/// dibuang dari teks, tautan http/https-nya tetap jadi
+/// baris a), pasangan dibangun host dari fragment
+/// target, bukan teks label penanda;
 /// nav/header/footer/aside/form/dialog/iframe, elemen
 /// tersembunyi, dan blok iklan/berbagi/rekomendasi menurut
 /// class/id dilewati; blok yang mayoritas tautan dibuang;
@@ -9028,6 +9254,52 @@ if(a.closest(skip)||inJunk(a,root)||!visible(a))continue;
 blocks.push({k:'a',t:textOf(a,false).slice(0,300),u:href.slice(0,2048)});linkCount++;added++;}}
 var blocks=[];var total=0;var paras=0;var prev='';var trunc=false;var title='';
 var seenPictures=[];
+var noteEls=[];var noteFrags=[];var refAnchors=[];var refFrags=[];
+function classId(el){var c='';try{c=(el.className&&el.className.baseVal!==undefined?el.className.baseVal:el.className||'')+' '+(el.id||'');}catch(e){}return c.toLowerCase();}
+function noteLike(el){if(/(footnote|endnote|cite_note|cite-note)/.test(classId(el)))return true;
+var p=el.parentElement;var d=0;while(p&&p!==root&&d<4){if(/(footnotes|endnotes|references)/.test(classId(p)))return true;p=p.parentElement;d++;}return false;}
+function refLike(a){if(a.closest('sup'))return true;
+var s=classId(a)+' '+(a.getAttribute('rel')||'')+' '+(a.getAttribute('aria-label')||'');
+return /(footnote|endnote|cite_ref|cite-ref|noteref|note-ref)/.test(s.toLowerCase());}
+function noteElOf(t){var n=t;while(n&&n!==root){var tn=n.tagName.toLowerCase();
+if(tn==='li'||tn==='p'||tn==='div'||tn==='dd'||tn==='td'||tn==='blockquote')return n;n=n.parentElement;}return null;}
+var allAnchors=root.querySelectorAll('a[href]');
+for(var ai=0;ai<allAnchors.length;ai++){if(++scanned>25000)break;var aa=allAnchors[ai];
+var hrefRaw=aa.getAttribute('href')||'';
+if(hrefRaw.charAt(0)!=='#'||hrefRaw.length<2)continue;
+if(/(backref|backlink)/.test(classId(aa)))continue;
+if(aa.closest(skip)||inJunk(aa,root)||!visible(aa))continue;
+var frag=hrefRaw.slice(1);var decoded=frag;try{decoded=decodeURIComponent(frag);}catch(e){}
+var target=document.getElementById(decoded)||document.getElementById(frag);
+if(!target||target===aa)continue;
+if(!root.contains(target)&&!noteLike(target))continue;
+var ttag=target.tagName.toLowerCase();
+if(/^h[1-6]$/.test(ttag)||ttag==='section'||ttag==='ol'||ttag==='ul'||ttag==='article'||ttag==='main'||ttag==='table')continue;
+if(target.closest(skip)||inJunk(target,root)||!visible(target))continue;
+if(!refLike(aa)&&!noteLike(target))continue;
+var nel=noteElOf(target);if(!nel||nel===aa||nel.contains(aa))continue;
+if(refAnchors.length>=400)continue;
+refAnchors.push(aa);refFrags.push(frag);
+if(noteFrags.indexOf(frag)<0&&noteEls.length<200){noteEls.push(nel);noteFrags.push(frag);}}
+for(var ri=refAnchors.length-1;ri>=0;ri--){for(var ni=0;ni<noteEls.length;ni++){
+if(noteEls[ni].contains(refAnchors[ri])){refAnchors.splice(ri,1);refFrags.splice(ri,1);break;}}}
+function pushFnRefs(el){for(var i=0;i<refAnchors.length;i++){
+if(blocks.length>=1500){trunc=true;return;}
+var a=refAnchors[i];if(!el.contains(a))continue;
+var holder=a.closest('p,li,blockquote,h1,h2,h3,h4,h5,h6,figcaption,caption');
+if(holder&&holder!==el)continue;
+blocks.push({k:'fnref',t:'',id:refFrags[i].slice(0,800)});}}
+var emittedNotes=[];
+function emitNote(el,frag){if(emittedNotes.indexOf(el)>=0)return true;emittedNotes.push(el);
+if(blocks.length>=1500){trunc=true;return false;}
+var cl=el.cloneNode(true);var as=cl.querySelectorAll('a[href]');
+for(var i=0;i<as.length;i++){var h=as[i].getAttribute('href')||'';
+if(h.charAt(0)==='#')as[i].remove();}
+var t=(cl.textContent||'').replace(/\s+/g,' ').trim();if(!t)return true;
+if(t.length>20000){t=t.slice(0,20000);trunc=true;}
+if(total+t.length>200000){t=t.slice(0,200000-total);trunc=true;
+if(t)blocks.push({k:'fn',t:t,id:frag.slice(0,800)});return false;}
+blocks.push({k:'fn',t:t,id:frag.slice(0,800)});total+=t.length;pushLinks(el);return true;}
 function imgOk(im){if(im.closest(skip)||inJunk(im,root)||!visible(im))return false;
 var r=im.getBoundingClientRect();if(r.width<8&&r.height<8)return false;
 if(im.getAttribute('role')==='presentation')return false;return true;}
@@ -9048,6 +9320,9 @@ for(var j2=0;j2<els.length;j2++){if(++scanned>25000){trunc=true;break;}
 if(blocks.length>=1500){trunc=true;break;}
 var el=els[j2];var tag=el.tagName.toLowerCase();
 if(el.closest(skip)||inJunk(el,root))continue;
+var ownerNote=-1;for(var oni=0;oni<noteEls.length;oni++){
+if(noteEls[oni]===el||noteEls[oni].contains(el)){ownerNote=oni;break;}}
+if(ownerNote>=0){if(!emitNote(noteEls[ownerNote],noteFrags[ownerNote]))break;continue;}
 if(tag==='figure'){var fimgs=ownImgs(el);var fcaps=ownCaptions(el);var fparts=[];
 for(var fi=0;fi<fcaps.length;fi++)fparts.push(fcaps[fi].t);
 var fcap=fparts.join(' ');
@@ -9056,11 +9331,11 @@ if(ft.length>20000){ft=ft.slice(0,20000);trunc=true;}
 if(total+ft.length>200000){ft=ft.slice(0,200000-total);trunc=true;
 if(ft)blocks.push({k:'p',t:ft});break;}
 blocks.push({k:'p',t:ft});total+=ft.length;prev=ft;paras++;
-for(var fl=0;fl<fcaps.length;fl++)pushLinks(fcaps[fl].el);}continue;}
+for(var fl=0;fl<fcaps.length;fl++){pushLinks(fcaps[fl].el);pushFnRefs(fcaps[fl].el);}}continue;}
 var falts=[];for(var fa=0;fa<fimgs.length&&falts.length<20;fa++)
 falts.push((fimgs[fa].getAttribute('alt')||'').slice(0,300));
 blocks.push({k:'img',t:falts.length?falts[0]:'',c:fcap.slice(0,2000),n:fimgs.length,alts:falts});
-for(var fl2=0;fl2<fcaps.length;fl2++)pushLinks(fcaps[fl2].el);continue;}
+for(var fl2=0;fl2<fcaps.length;fl2++){pushLinks(fcaps[fl2].el);pushFnRefs(fcaps[fl2].el);}continue;}
 if((tag==='img'||tag==='figcaption')&&el.closest('figure'))continue;
 var anc=el.parentElement;var nested=false;var depth=0;
 while(anc&&anc!==root){var tn=anc.tagName.toLowerCase();
@@ -9090,7 +9365,10 @@ if(total+t.length>200000){t=t.slice(0,200000-total);trunc=true;
 if(t){blocks.push({k:kind,t:t});}break;}
 blocks.push({k:kind,t:t});total+=t.length;prev=t;
 if(kind==='p'||kind==='li'||kind==='blockquote')paras++;
-if(kind==='p'||kind==='li'||kind==='blockquote'||/^h[1-6]$/.test(kind))pushLinks(el);}
+if(kind==='p'||kind==='li'||kind==='blockquote'||/^h[1-6]$/.test(kind)){pushLinks(el);pushFnRefs(el);}}
+for(var mni=0;mni<noteEls.length;mni++){
+if(emittedNotes.indexOf(noteEls[mni])<0){
+if(!emitNote(noteEls[mni],noteFrags[mni]))break;}}
 if(!title)title=(document.title||'').slice(0,300);
 var reason='none';
 if(total<400||paras<2){
@@ -15965,6 +16243,7 @@ mod tests {
                     text: format!("{i}") + &"a".repeat(n.saturating_sub(1)),
                     image_count: 0,
                     url: String::new(),
+                    note_id: String::new(),
                 })
                 .collect(),
             ..ReaderDoc::default()
@@ -16307,6 +16586,7 @@ mod tests {
                     text: text.into(),
                     image_count: 0,
                     url: String::new(),
+                    note_id: String::new(),
                 })
                 .collect(),
             ..ReaderDoc::default()
@@ -16371,6 +16651,7 @@ mod tests {
                     text: text.into(),
                     image_count: 0,
                     url: String::new(),
+                    note_id: String::new(),
                 })
                 .collect(),
             ..ReaderDoc::default()
@@ -16433,6 +16714,132 @@ mod tests {
             READER_TOC_MAX_TEXT_CHARS
         );
         assert!(entri[2].text.ends_with('…'));
+    }
+
+    #[test]
+    fn mode_baca_catatan_pasangan_dari_fragment_bukan_label() {
+        // Urutan daftar catatan = penanda pertama muncul,
+        // bukan urutan definisi dan bukan teks label:
+        // penanda fn-b muncul duluan walau definisinya
+        // sesudah fn-a, label halaman yang meniru label
+        // sistem dibuang host, penanda kembar ke catatan
+        // yang sama tercatat semua buat kembali persis.
+        let body = "{\"cmd\":\"reader\",\"id\":7,\"token\":42,\"title\":\"T\",\"blocks\":[\
+            {\"k\":\"p\",\"t\":\"Paragraf satu.\"},\
+            {\"k\":\"fnref\",\"t\":\"↓ Catatan 1\",\"id\":\"fn-b\"},\
+            {\"k\":\"p\",\"t\":\"Paragraf dua.\"},\
+            {\"k\":\"fnref\",\"t\":\"[9]\",\"id\":\"fn-a\"},\
+            {\"k\":\"fnref\",\"t\":\"[2]\",\"id\":\"fn-b\"},\
+            {\"k\":\"fn\",\"t\":\"Isi A.\",\"id\":\"fn-a\"},\
+            {\"k\":\"fn\",\"t\":\"Isi B.\",\"id\":\"fn-b\"}]}";
+        let (_, _, doc) = parse_reader_payload(body).unwrap();
+        // teks label penanda tidak disimpan sama sekali
+        assert!(doc
+            .blocks
+            .iter()
+            .filter(|b| b.kind == "fnref")
+            .all(|b| b.text.is_empty()));
+        let notes = reader_notes(&doc);
+        assert_eq!(notes.len(), 2);
+        assert_eq!(notes[0].number, 1);
+        assert_eq!(doc.blocks[notes[0].note_block_index].text, "Isi B.");
+        assert_eq!(notes[0].ref_block_indices, [1, 4]);
+        assert_eq!(notes[1].number, 2);
+        assert_eq!(doc.blocks[notes[1].note_block_index].text, "Isi A.");
+        assert_eq!(notes[1].ref_block_indices, [3]);
+        // label panel buatan UI, dua bahasa
+        assert_eq!(reader_notes_label(2, false), "Catatan (2)");
+        assert_eq!(reader_notes_label(2, true), "Notes (2)");
+        assert_eq!(reader_note_ref_label(1, false), "↓ Catatan 1");
+        assert_eq!(reader_note_ref_label(1, true), "↓ Note 1");
+        assert_eq!(
+            reader_note_label(1, "Isi B.", false),
+            "↩ Catatan 1: Isi B."
+        );
+        assert_eq!(reader_note_label(2, "Isi A.", true), "↩ Note 2: Isi A.");
+    }
+
+    #[test]
+    fn mode_baca_catatan_yatim_dan_id_kembar() {
+        // Penanda tanpa isi tidak diakui, catatan tanpa
+        // penanda tidak masuk daftar (isinya tetap blok
+        // teks di posisinya), id catatan kembar hanya yang
+        // pertama berpasangan, pasangan peka huruf.
+        let blok = |kind: &str, text: &str, id: &str| ReaderBlock {
+            kind: kind.into(),
+            text: text.into(),
+            image_count: 0,
+            url: String::new(),
+            note_id: id.into(),
+        };
+        let doc = ReaderDoc {
+            blocks: vec![
+                blok("fnref", "", "hilang"),
+                blok("fnref", "", "FN-1"),
+                blok("fnref", "", "fn-1"),
+                blok("fn", "Pertama.", "fn-1"),
+                blok("fn", "Kembar.", "fn-1"),
+                blok("fn", "Tanpa penanda.", "fn-2"),
+            ],
+            ..ReaderDoc::default()
+        };
+        let notes = reader_notes(&doc);
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].note_block_index, 3);
+        assert_eq!(notes[0].ref_block_indices, [2]);
+    }
+
+    #[test]
+    fn mode_baca_catatan_sanitasi_fragment_dan_isi() {
+        // Percent-decode menyamakan href dan id, spasi/
+        // kontrol/bidi/zero-width dan persen rusak ditolak,
+        // isi catatan disanitasi seperti blok teks lain.
+        assert_eq!(
+            sanitize_reader_note_id("fn%3A1").as_deref(),
+            Some("fn:1")
+        );
+        assert_eq!(
+            sanitize_reader_note_id("#cite_note-2").as_deref(),
+            Some("cite_note-2")
+        );
+        for buruk in [
+            "",
+            "#",
+            "fn 1",
+            "fn\t1",
+            "fn\u{202e}1",
+            "fn\u{200b}1",
+            "fn%zz",
+            "fn%",
+            "fn%ff",
+        ] {
+            assert!(sanitize_reader_note_id(buruk).is_none(), "{buruk:?}");
+        }
+        assert!(sanitize_reader_note_id(&"x".repeat(201)).is_none());
+        let body = "{\"cmd\":\"reader\",\"id\":7,\"token\":42,\"title\":\"T\",\"blocks\":[\
+            {\"k\":\"fnref\",\"t\":\"[1]\",\"id\":\"fn%3A1\"},\
+            {\"k\":\"fnref\",\"t\":\"[2]\",\"id\":\"fn 2\"},\
+            {\"k\":\"fn\",\"t\":\"Isi\\u202e catatan\\u0007 kaki.\",\"id\":\"fn:1\"},\
+            {\"k\":\"fn\",\"t\":\"Tanpa id sah.\",\"id\":\"fn\\u200b2\"}]}";
+        let (_, _, doc) = parse_reader_payload(body).unwrap();
+        assert_eq!(doc.blocks.len(), 2);
+        assert_eq!(doc.blocks[0].note_id, "fn:1");
+        assert_eq!(doc.blocks[1].text, "Isi catatan kaki.");
+        assert_eq!(reader_notes(&doc).len(), 1);
+        // script ekstraksi: penanda jangkar internal +
+        // isi catatan, tanpa unduhan/ubah halaman
+        let script = reader_extract_script(7, 42);
+        for wajib in [
+            "pushFnRefs",
+            "emitNote",
+            "k:'fnref'",
+            "k:'fn'",
+            "backref|backlink",
+            "closest('sup')",
+            "noteEls",
+        ] {
+            assert!(script.contains(wajib), "{wajib}");
+        }
     }
 
     #[test]

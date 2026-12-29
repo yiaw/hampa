@@ -1859,6 +1859,24 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
         /// entri, di atas itu tertutup, Frigg). Memori
         /// saja, dibuang bersama dokumen mode baca.
         reader_toc_open: Option<bool>,
+        /// Peta klik catatan kaki/endnote mode baca:
+        /// (nomor baris lukisan, indeks blok tujuan,
+        /// indeks blok penanda asal bila baris ini penanda).
+        /// Baris penanda tujuannya blok isi catatan, baris
+        /// isi catatan tujuannya penanda pertamanya.
+        /// `reader_block_rows` memetakan indeks blok ke
+        /// baris lukisannya sekarang (None buat penanda tak
+        /// berpasangan yang tidak tampil), jadi lompatan
+        /// tetap persis walau daftar isi dilipat/dibuka.
+        /// `reader_note_return` = (blok isi catatan, blok
+        /// penanda yang diklik) supaya klik isi catatan
+        /// kembali ke posisi asal persis, bukan penanda
+        /// pertama. Semua memori saja, dibersihkan bersama
+        /// dokumen mode baca, tidak pernah ke disk/sesi/
+        /// riwayat/log termasuk tab privat/Sekali Pakai.
+        reader_note_rows: Vec<(usize, usize, Option<usize>)>,
+        reader_block_rows: Vec<Option<usize>>,
+        reader_note_return: Option<(usize, usize)>,
         /// Picture-in-picture video: tab pemilik PiP menurut
         /// status terakhir dari halaman (`pip_tab`, token
         /// permintaan masuknya di `pip_token` buat mencocokkan
@@ -4146,6 +4164,9 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             self.reader_link_rows.clear();
             self.reader_toc_rows.clear();
             self.reader_toc_open = None;
+            self.reader_note_rows.clear();
+            self.reader_block_rows.clear();
+            self.reader_note_return = None;
         }
 
         /// Satu pintu ganti panel: meninggalkan panel cari
@@ -4297,7 +4318,14 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
         }
 
 
-        /// Klik baris mode baca. Baris daftar isi hanya
+        /// Klik baris mode baca. Baris penanda catatan
+        /// menggulir panel yang sama ke isi catatannya di
+        /// daftar catatan akhir panel dan mengingat blok
+        /// penanda yang diklik; klik isi catatan kembali
+        /// ke penanda asal persis itu (atau penanda
+        /// pertamanya bila belum ada lompatan). Tanpa
+        /// navigasi, URL/fragment, riwayat, unduhan, atau
+        /// proses/renderer baru. Baris daftar isi hanya
         /// menggulir panel native yang sama ke baris
         /// heading tujuannya (kepala daftar isi membuka/
         /// melipat daftarnya): tanpa navigasi, URL/
@@ -4315,6 +4343,61 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             w: f64,
             h: f64,
         ) {
+            if let Some((_, target_block, origin)) = self
+                .reader_note_rows
+                .iter()
+                .find(|(i, _, _)| *i == row)
+                .copied()
+            {
+                let Some(tab) = self.tabs.get(self.active) else {
+                    return;
+                };
+                if self.reader_tab != Some(tab.id) {
+                    return;
+                }
+                match origin {
+                    // Baris penanda: ingat asal persisnya,
+                    // lalu gulir ke isi catatan.
+                    Some(ref_block) => {
+                        self.reader_note_return =
+                            Some((target_block, ref_block));
+                        if let Some(Some(target_row)) =
+                            self.reader_block_rows.get(target_block)
+                        {
+                            native::scroll_reader_to_row(
+                                self.hwnd,
+                                *target_row,
+                            );
+                        }
+                    }
+                    // Baris isi catatan: kembali ke penanda
+                    // yang diklik bila catatannya sama,
+                    // selain itu penanda pertamanya
+                    // (target_block).
+                    None => {
+                        let dest = match self.reader_note_return {
+                            Some((note_block, ref_block))
+                                if self
+                                    .reader_block_rows
+                                    .get(note_block)
+                                    .is_some_and(|r| *r == Some(row)) =>
+                            {
+                                ref_block
+                            }
+                            _ => target_block,
+                        };
+                        if let Some(Some(target_row)) =
+                            self.reader_block_rows.get(dest)
+                        {
+                            native::scroll_reader_to_row(
+                                self.hwnd,
+                                *target_row,
+                            );
+                        }
+                    }
+                }
+                return;
+            }
             if let Some((_, target)) =
                 self.reader_toc_rows.iter().find(|(i, _)| *i == row)
             {
@@ -8944,6 +9027,9 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                     if self.reader_unavailable {
                         self.reader_link_rows.clear();
                         self.reader_toc_rows.clear();
+                        self.reader_note_rows.clear();
+                        self.reader_block_rows.clear();
+                        self.reader_note_return = None;
                         return (
                             title,
                             vec![(
@@ -8956,6 +9042,9 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                     let Some(doc) = &self.reader_doc else {
                         self.reader_link_rows.clear();
                         self.reader_toc_rows.clear();
+                        self.reader_note_rows.clear();
+                        self.reader_block_rows.clear();
+                        self.reader_note_return = None;
                         return (
                             title,
                             vec![(
@@ -9030,12 +9119,60 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                     // buat klik; peta dibangun dari dokumen
                     // yang sama persis dengan yang dilukis.
                     // Baris tiap blok dicatat buat tujuan
-                    // lompatan daftar isi.
+                    // lompatan daftar isi dan catatan.
+                    // Catatan kaki/endnote berpasangan:
+                    // penandanya baris berlabel buatan UI
+                    // sesudah blok yang memuatnya, isinya
+                    // dikumpul di daftar catatan akhir panel
+                    // urut penanda pertama muncul (tautan
+                    // http/https di dalam catatan ikut di
+                    // bawah isinya). Penanda tanpa isi tidak
+                    // jadi baris klik, catatan tanpa penanda
+                    // tetap teks biasa di posisinya. Klik
+                    // penanda menggulir ke isinya, klik isi
+                    // kembali ke penanda asal persisnya;
+                    // tanpa navigasi/fragment/riwayat/proses
+                    // baru.
+                    let notes = reader_notes(doc);
+                    let mut in_notes = vec![false; doc.blocks.len()];
+                    for note in &notes {
+                        in_notes[note.note_block_index] = true;
+                        let mut j = note.note_block_index + 1;
+                        while j < doc.blocks.len()
+                            && doc.blocks[j].kind == "a"
+                        {
+                            in_notes[j] = true;
+                            j += 1;
+                        }
+                    }
                     let mut link_rows: Vec<(usize, String)> = Vec::new();
-                    let mut block_rows: Vec<usize> =
-                        Vec::with_capacity(doc.blocks.len());
-                    for b in &doc.blocks {
-                        block_rows.push(rows.len());
+                    let mut note_rows: Vec<(usize, usize, Option<usize>)> =
+                        Vec::new();
+                    let mut block_rows: Vec<Option<usize>> =
+                        vec![None; doc.blocks.len()];
+                    for (i, b) in doc.blocks.iter().enumerate() {
+                        if in_notes[i] {
+                            continue;
+                        }
+                        if b.kind == "fnref" {
+                            if let Some(note) = notes
+                                .iter()
+                                .find(|n| n.ref_block_indices.contains(&i))
+                            {
+                                block_rows[i] = Some(rows.len());
+                                note_rows.push((
+                                    rows.len(),
+                                    note.note_block_index,
+                                    Some(i),
+                                ));
+                                rows.push((
+                                    reader_note_ref_label(note.number, en),
+                                    "fnref".into(),
+                                ));
+                            }
+                            continue;
+                        }
+                        block_rows[i] = Some(rows.len());
                         if b.kind == "img" {
                             rows.push((reader_image_label_count(&b.text, b.image_count, en), "note".into()));
                         } else if b.kind == "a" {
@@ -9045,6 +9182,40 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                             rows.push((b.text.clone(), b.kind.clone()));
                         }
                     }
+                    if !notes.is_empty() {
+                        rows.push((
+                            reader_notes_label(notes.len(), en),
+                            "notehead".into(),
+                        ));
+                        for note in &notes {
+                            let b = &doc.blocks[note.note_block_index];
+                            block_rows[note.note_block_index] =
+                                Some(rows.len());
+                            note_rows.push((
+                                rows.len(),
+                                note.ref_block_indices[0],
+                                None,
+                            ));
+                            rows.push((
+                                reader_note_label(note.number, &b.text, en),
+                                "fn".into(),
+                            ));
+                            let mut j = note.note_block_index + 1;
+                            while j < doc.blocks.len()
+                                && doc.blocks[j].kind == "a"
+                            {
+                                let link = &doc.blocks[j];
+                                block_rows[j] = Some(rows.len());
+                                link_rows
+                                    .push((rows.len(), link.url.clone()));
+                                rows.push((
+                                    reader_link_label(&link.text, &link.url),
+                                    "a".into(),
+                                ));
+                                j += 1;
+                            }
+                        }
+                    }
                     if doc.truncated {
                         rows.push((
                             reader_truncated_label(en).into(),
@@ -9052,12 +9223,16 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                         ));
                     }
                     for (toc_row, block_index) in toc_entry_rows {
-                        if let Some(target) = block_rows.get(block_index) {
+                        if let Some(Some(target)) =
+                            block_rows.get(block_index)
+                        {
                             toc_rows.push((toc_row, Some(*target)));
                         }
                     }
                     self.reader_link_rows = link_rows;
                     self.reader_toc_rows = toc_rows;
+                    self.reader_note_rows = note_rows;
+                    self.reader_block_rows = block_rows;
                     (title, rows)
                 }
                 Panel::SiteInfo => {
@@ -10450,6 +10625,9 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             reader_link_rows: Vec::new(),
             reader_toc_rows: Vec::new(),
             reader_toc_open: None,
+            reader_note_rows: Vec::new(),
+            reader_block_rows: Vec::new(),
+            reader_note_return: None,
             pip_tab: None,
             pip_token: 0,
             pip_url: String::new(),
