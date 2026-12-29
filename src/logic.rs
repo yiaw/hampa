@@ -5484,7 +5484,7 @@ fn markdown_link_destination(address: &str) -> String {
     out
 }
 
-/// Teks salinan menu "Salin tautan Markdown": satu tautan
+/// Teks salinan menu "Salin tautan Markdown bersih": satu tautan
 /// Markdown `[judul](alamat bersih)` dari judul dan alamat
 /// tab aktif. Alamat bersih memakai inti clean_address yang
 /// sama dengan menu salin alamat bersih (parameter pelacak
@@ -5529,7 +5529,7 @@ fn markdown_link_text_capped(title: &str, url: &str, title_max_chars: usize) -> 
     ))
 }
 
-/// Keadaan menu "Salin tautan Markdown" tab aktif: sama
+/// Keadaan menu "Salin tautan Markdown bersih" tab aktif: sama
 /// persis dengan menu salin alamat bersih, "ok" hanya
 /// http/https, "home" beranda native, "invalid" skema
 /// lain. Tab tidur dinilai dari alamat di memori tanpa
@@ -5544,12 +5544,12 @@ pub fn markdown_link_state(url: &str) -> &'static str {
 /// bukan alamat web. Tanpa shortcut keyboard, menu saja.
 pub fn markdown_link_label(state: &str, en: bool) -> &'static str {
     match (en, state) {
-        (true, "ok") => "Copy Markdown link",
-        (false, "ok") => "Salin tautan Markdown",
-        (true, "home") => "Copy Markdown link (home page has no web address)",
-        (false, "home") => "Salin tautan Markdown (beranda tidak punya alamat web)",
-        (true, _) => "Copy Markdown link (only web addresses can be copied)",
-        (false, _) => "Salin tautan Markdown (hanya alamat web yang bisa disalin)",
+        (true, "ok") => "Copy clean Markdown link",
+        (false, "ok") => "Salin tautan Markdown bersih",
+        (true, "home") => "Copy clean Markdown link (home page has no web address)",
+        (false, "home") => "Salin tautan Markdown bersih (beranda tidak punya alamat web)",
+        (true, _) => "Copy clean Markdown link (only web addresses can be copied)",
+        (false, _) => "Salin tautan Markdown bersih (hanya alamat web yang bisa disalin)",
     }
 }
 
@@ -13680,8 +13680,8 @@ mod tests {
         assert_eq!(markdown_link_state("javascript:alert(1)"), "invalid");
         // label dan toast persis kontrak dua bahasa (forseti),
         // toast tidak memuat judul/alamat aslinya
-        assert_eq!(markdown_link_label("ok", false), "Salin tautan Markdown");
-        assert_eq!(markdown_link_label("ok", true), "Copy Markdown link");
+        assert_eq!(markdown_link_label("ok", false), "Salin tautan Markdown bersih");
+        assert_eq!(markdown_link_label("ok", true), "Copy clean Markdown link");
         assert!(markdown_link_label("home", false).contains("beranda"));
         assert!(markdown_link_label("invalid", true).contains("only web addresses"));
         assert_eq!(
@@ -13698,6 +13698,50 @@ mod tests {
         );
         assert!(markdown_link_failure_toast(false).contains("Gagal"));
         assert!(markdown_link_failure_toast(true).contains("Failed"));
+    }
+    #[test]
+    fn salin_tautan_markdown_bersih_url_persis_salin_bersih() {
+        // URL di dalam Markdown persis hasil menu salin
+        // alamat bersih (clean_address yang sama): userinfo
+        // dan parameter pelacak dibuang, parameter lain,
+        // urutan, encoding, port, dan fragment dipertahankan
+        for url in [
+            "https://pengguna:sandi@contoh.id:8443/a?utm_source=x&id=7&fbclid=abc#komentar",
+            "https://www.youtube.com/watch?v=abc&si=xyz&feature=share",
+            "https://contoh.id/a?b=%2F%3F&utm_medium=x#utm_source=y&bagian=2",
+            "http://localhost:8080/x?gclid=abc&kelas=7",
+        ] {
+            let (clean, _) = clean_address(url).unwrap();
+            assert_eq!(
+                markdown_link_text("Judul", url),
+                Some(format!("[Judul]({clean})")),
+                "{url}"
+            );
+        }
+        // karakter pengarah bidi tersembunyi dibuang dan
+        // kontrol/baris baru diratakan: judul tetap satu
+        // baris dan tidak bisa menipu arah bacaan
+        assert_eq!(
+            markdown_link_text(
+                "Judul\u{202e}jahat\u{2066}\nbaris\u{7}dua",
+                "https://contoh.id/"
+            ),
+            Some("[Juduljahat baris dua](https://contoh.id/)".to_string())
+        );
+        // label menu menyebut bersih di kedua bahasa,
+        // termasuk varian nonaktif beralasan
+        assert_eq!(
+            markdown_link_label("ok", false),
+            "Salin tautan Markdown bersih"
+        );
+        assert_eq!(
+            markdown_link_label("ok", true),
+            "Copy clean Markdown link"
+        );
+        assert!(markdown_link_label("home", false)
+            .starts_with("Salin tautan Markdown bersih ("));
+        assert!(markdown_link_label("invalid", true)
+            .starts_with("Copy clean Markdown link ("));
     }
     #[test]
     fn salin_semua_tautan_markdown_urutan_dan_duplikat() {

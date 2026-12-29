@@ -299,7 +299,7 @@ pub struct Snap {
     /// tab tidur dinilai dari alamat tersimpan tanpa
     /// dibangunkan, privat/sekali pakai boleh.
     pub qr_menu: String,
-    /// Keadaan menu "Salin tautan Markdown" tab aktif:
+    /// Keadaan menu "Salin tautan Markdown bersih" tab aktif:
     /// "ok", "home", atau "invalid"
     /// (logic::markdown_link_state). Selain ok item menu
     /// nonaktif berlabel alasannya; hanya http/https, tab

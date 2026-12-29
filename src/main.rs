@@ -3118,7 +3118,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             }
         }
 
-        /// Keadaan menu "Salin tautan Markdown" tab aktif
+        /// Keadaan menu "Salin tautan Markdown bersih" tab aktif
         /// buat label menu: dari alamat tab di memori, jadi
         /// tab tidur http/https tetap ok tanpa dibangunkan.
         fn copy_markdown_link_state_active(&self) -> &'static str {
@@ -3128,7 +3128,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             }
         }
 
-        /// Salin tautan Markdown tab aktif (menu saja, tanpa
+        /// Salin tautan Markdown bersih tab aktif (menu saja, tanpa
         /// shortcut): `[judul](alamat bersih)` ke clipboard
         /// Windows lewat jalur in-process yang sama dengan
         /// salin alamat bersih (logic::markdown_link_text,
