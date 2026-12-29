@@ -8136,6 +8136,21 @@ pub const READER_MIN_TOTAL_CHARS: usize = 400;
 pub const READER_MAX_LINKS: usize = 200;
 pub const READER_MAX_LINK_TEXT_CHARS: usize = 300;
 pub const READER_MAX_LINK_URL_CHARS: usize = 2_048;
+/// Batas teks satu penanda gambar yang dihilangkan
+/// (keterangan figcaption yang menyatu, atau alt bila
+/// keterangan kosong): cukup buat keterangan + kredit
+/// foto, tidak sampai menenggelamkan artikel. Di atas itu
+/// dipotong di batas kata dengan elipsis; kredit foto di
+/// ujung dipertahankan utuh bila muat (Sif/Forseti).
+pub const READER_MAX_IMAGE_TEXT_CHARS: usize = 320;
+/// Alt per gambar yang masih diperiksa buat penanda
+/// figure banyak gambar; jumlah gambarnya sendiri tetap
+/// disebut apa adanya di label, alt selebihnya tidak
+/// ikut supaya payload dan panel tidak membengkak.
+pub const READER_MAX_IMAGE_ALTS: usize = 20;
+/// Batas jumlah gambar satu penanda figure yang dipercaya
+/// dari payload; sejalan batas jumlah blok mode baca.
+pub const READER_MAX_IMAGES_PER_FIGURE: usize = 1_500;
 
 /// Alasan mode baca tidak tersedia, dari script ekstraksi
 /// (allowlist, divalidasi host) atau keadaan tab. Labelnya
@@ -8158,12 +8173,21 @@ pub enum ReaderUnavailable {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReaderBlock {
     /// Jenis blok allowlist: h1-h6, p, li, blockquote, pre,
-    /// img (penanda gambar dihilangkan, teks = alt yang
-    /// sudah disanitasi, boleh kosong; gambarnya sendiri
-    /// tidak pernah dimuat/di-fetch), dan a (tautan artikel
-    /// yang bisa diklik, teks tautannya, alamat di `url`).
+    /// img (penanda gambar dihilangkan; teks = keterangan
+    /// figcaption yang menyatu ke penanda, atau alt bila
+    /// keterangan kosong, sudah disanitasi dan dibatasi,
+    /// boleh kosong; gambarnya sendiri tidak pernah
+    /// dimuat/di-fetch), dan a (tautan artikel yang bisa
+    /// diklik, teks tautannya, alamat di `url`).
     pub kind: String,
     pub text: String,
+    /// Jumlah gambar yang diwakili penanda img: 1 buat
+    /// gambar tunggal, lebih buat satu figure berisi
+    /// banyak gambar yang jadi satu penanda. Jenis blok
+    /// lain selalu 0. Hidup di memori saja bersama
+    /// dokumen mode baca, tidak pernah ke disk/sesi/
+    /// riwayat/log (Skadi).
+    pub image_count: usize,
     /// Alamat tujuan hanya buat blok a yang sudah lolos
     /// reader_link_url; jenis lain selalu kosong. Userinfo
     /// tidak pernah ikut, jadi kata sandi/nama pengguna di
@@ -8237,14 +8261,193 @@ pub fn sanitize_reader_text(raw: &str, max_chars: usize, keep_lines: bool) -> (S
     }
 }
 
+/// Penanda kredit foto di ujung keterangan/alt, buat
+/// perbandingan kesamaan dan pemotongan yang menjaga
+/// atribusi. Dicari tidak peka huruf besar/kecil.
+const READER_CREDIT_MARKERS: &[&str] = &[
+    " foto:", " photo:", " kredit:", " credit:", " sumber:", " source:",
+    " fotografer:", " photographer:",
+];
+
+/// Pisahkan kredit foto di ujung teks: (isi utama,
+/// kredit termasuk penandanya) atau (teks utuh, kosong)
+/// bila tidak ada penanda kredit yang masuk akal (kredit
+/// tidak boleh jadi seluruh teks).
+fn split_reader_credit(text: &str) -> (&str, &str) {
+    // Cari penanda di teks asli per batas huruf, tidak
+    // peka huruf besar/kecil, supaya posisi byte selalu
+    // sah buat dipotong walau ada huruf yang huruf
+    // kecilnya beda panjang byte.
+    let mut best: Option<usize> = None;
+    for (pos, _) in text.char_indices() {
+        if pos == 0 {
+            continue;
+        }
+        let rest = &text[pos..];
+        for marker in READER_CREDIT_MARKERS {
+            let marker = marker.trim_start();
+            if rest.len() > marker.len()
+                && rest.chars().count() <= 160
+                && rest.is_char_boundary(marker.len())
+                && rest[..marker.len()].eq_ignore_ascii_case(marker)
+                && text[..pos].ends_with(' ')
+            {
+                best = Some(pos);
+            }
+        }
+    }
+    match best {
+        Some(pos) => (text[..pos].trim_end(), &text[pos..]),
+        None => (text, ""),
+    }
+}
+
+/// Bentuk perbandingan keterangan vs alt: huruf kecil,
+/// hanya huruf/angka dan spasi tunggal, tanda baca tepi
+/// dan kredit foto di ujung tidak menghitung (Eir).
+fn normalize_reader_image_text(text: &str) -> String {
+    let (main, _) = split_reader_credit(text);
+    let mut out = String::new();
+    for c in main.chars() {
+        if c.is_alphanumeric() {
+            out.extend(c.to_lowercase());
+        } else if !out.is_empty() && !out.ends_with(' ') {
+            out.push(' ');
+        }
+    }
+    out.trim_end().to_string()
+}
+
+/// Dua teks gambar dianggap sama/mirip bila sesudah
+/// normalisasi persis sama, atau yang satu termuat utuh
+/// di yang lain (alt pendek yang sudah disebut
+/// keterangan tidak diulang di penanda banyak gambar).
+fn reader_image_text_similar(a: &str, b: &str) -> bool {
+    let (na, nb) = (
+        normalize_reader_image_text(a),
+        normalize_reader_image_text(b),
+    );
+    if na.is_empty() || nb.is_empty() {
+        return na == nb;
+    }
+    na == nb
+        || format!(" {na} ").contains(&format!(" {nb} "))
+        || format!(" {nb} ").contains(&format!(" {na} "))
+}
+
+/// Potong teks penanda gambar ke batas huruf di batas
+/// kata dengan elipsis; kredit foto di ujung (maks 80
+/// huruf) dipertahankan utuh dan isi utamanya yang
+/// dikorbankan (Sif). Nilai kedua true bila terpotong.
+fn truncate_reader_image_text(text: &str) -> (String, bool) {
+    if text.chars().count() <= READER_MAX_IMAGE_TEXT_CHARS {
+        return (text.to_string(), false);
+    }
+    let (main, credit) = split_reader_credit(text);
+    let credit_chars = credit.chars().count();
+    let (keep_main, suffix) = if !credit.is_empty() && credit_chars <= 80 {
+        // " … " + kredit ikut dihitung dalam batas.
+        (
+            READER_MAX_IMAGE_TEXT_CHARS.saturating_sub(credit_chars + 3),
+            format!(" … {credit}"),
+        )
+    } else {
+        (READER_MAX_IMAGE_TEXT_CHARS - 1, "…".to_string())
+    };
+    let mut cut: String = main.chars().take(keep_main).collect();
+    // Mundur ke batas kata terakhir bila ada, supaya kata
+    // tidak terpotong di tengah; satu kata raksasa tanpa
+    // spasi tetap dipotong keras di batas.
+    if let Some(pos) = cut.rfind(' ') {
+        if pos > keep_main / 2 {
+            cut.truncate(pos);
+        }
+    }
+    let cut = cut.trim_end().to_string();
+    (format!("{cut}{suffix}"), true)
+}
+
+/// Satukan keterangan figcaption dan alt jadi teks satu
+/// penanda gambar di host (payload script tidak
+/// dipercaya): keterangan menang bila ada karena ditulis
+/// buat pembaca, alt hanya tampil bila keterangan kosong
+/// (Freya); yang sama/mirip sesudah normalisasi tampil
+/// sekali (Eir). Figure banyak gambar jadi satu penanda:
+/// keterangan figure di depan, lalu alt tiap gambar yang
+/// berbeda dan bermakna bernomor sesuai urutan DOM-nya
+/// (Pangu). Semua teks disanitasi (kontrol/bidi dibuang,
+/// spasi diringkas) dan dibatasi
+/// READER_MAX_IMAGE_TEXT_CHARS; gambar tidak pernah
+/// diunduh buat penanda ini. Mengembalikan (teks,
+/// terpotong).
+pub fn merge_reader_image_text(
+    caption_raw: &str,
+    alt_raws: &[&str],
+    image_count: usize,
+) -> (String, bool) {
+    let (caption, _) = sanitize_reader_text(caption_raw, 2_000, false);
+    let mut cut = alt_raws.len() > READER_MAX_IMAGE_ALTS;
+    let alts: Vec<String> = alt_raws
+        .iter()
+        .take(READER_MAX_IMAGE_ALTS)
+        .map(|raw| sanitize_reader_text(raw, 2_000, false).0)
+        .collect();
+    if image_count <= 1 {
+        // Gambar tunggal: keterangan menang, alt hanya
+        // bila keterangan kosong; keduanya kosong teksnya
+        // kosong dan labelnya penanda polos.
+        let chosen = if !caption.is_empty() {
+            caption
+        } else {
+            alts.into_iter().next().unwrap_or_default()
+        };
+        let (text, truncated) = truncate_reader_image_text(&chosen);
+        return (text, cut || truncated);
+    }
+    // Banyak gambar satu figure: keterangan di depan,
+    // alt berbeda bernomor posisi gambarnya; alt kosong,
+    // sama/mirip keterangan, atau sama/mirip alt
+    // sebelumnya tidak diulang.
+    let mut numbered: Vec<String> = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    for (i, alt) in alts.iter().enumerate() {
+        if alt.is_empty() {
+            continue;
+        }
+        if !caption.is_empty() && reader_image_text_similar(alt, &caption) {
+            continue;
+        }
+        if seen.iter().any(|s| reader_image_text_similar(alt, s)) {
+            continue;
+        }
+        seen.push(alt.clone());
+        numbered.push(format!("{}. {alt}", i + 1));
+    }
+    let joined = if caption.is_empty() {
+        numbered.join("; ")
+    } else if numbered.is_empty() {
+        caption
+    } else {
+        format!("{caption} — {}", numbered.join("; "))
+    };
+    let (text, truncated) = truncate_reader_image_text(&joined);
+    cut = cut || truncated;
+    (text, cut)
+}
+
 /// Parse + validasi payload IPC mode baca dari halaman.
 /// Ukuran diperiksa sebelum parse. Semua teks disanitasi
 /// dan dibatasi di host (batas script tidak dipercaya):
 /// jenis blok di luar allowlist dibuang, blok kosong
 /// dibuang, blok berurutan yang teksnya sama didedupe,
 /// judul/blok/total/jumlah dipotong sesuai batas dengan
-/// penanda truncated. Gambar hanya jadi penanda dengan alt
-/// tersanitasi; gambarnya tidak pernah dimuat. Tautan
+/// penanda truncated. Gambar hanya jadi penanda:
+/// keterangan figcaption (`c`) menyatu ke penanda dan
+/// menang atas alt (`t`/`alts`), alt hanya tampil bila
+/// keterangan kosong, figure banyak gambar (`n` > 1) jadi
+/// satu penanda dengan alt berbeda bernomor; semuanya
+/// disatukan ulang di host lewat merge_reader_image_text
+/// dan gambarnya tidak pernah dimuat. Tautan
 /// artikel jadi baris a tersendiri hanya kalau alamatnya
 /// lolos reader_link_url (http/https berhost, tanpa
 /// userinfo); skema lain dibuang jadi bukan tautan. Alasan tidak
@@ -8297,21 +8500,48 @@ pub fn parse_reader_payload(body: &str) -> Option<(u64, u64, ReaderDoc)> {
             ) {
                 continue;
             }
-            let Some(text_raw) = raw.get("t").and_then(|t| t.as_str()) else {
+            // Blok img boleh tanpa `t` bila keterangan/
+            // daftar alt-nya ada; jenis lain wajib teks.
+            let text_raw = raw.get("t").and_then(|t| t.as_str());
+            if text_raw.is_none() && kind != "img" {
                 continue;
-            };
-            // Alt gambar dibatasi jauh lebih pendek dari
-            // blok teks; penandanya yang tampil, bukan
-            // gambarnya.
-            let max_chars = if kind == "img" {
-                READER_MAX_TITLE_CHARS
-            } else if kind == "a" {
-                READER_MAX_LINK_TEXT_CHARS
+            }
+            let text_raw = text_raw.unwrap_or("");
+            let mut image_count = 0usize;
+            let (mut text, cut) = if kind == "img" {
+                // Penanda gambar disatukan di host:
+                // keterangan `c` menang, alt `alts` (atau
+                // `t` tunggal) hanya bila keterangan
+                // kosong, jumlah gambar `n` dibatasi.
+                let caption_raw =
+                    raw.get("c").and_then(|c| c.as_str()).unwrap_or("");
+                let alt_list: Vec<&str> = match raw
+                    .get("alts")
+                    .and_then(|a| a.as_array())
+                {
+                    Some(items) => items
+                        .iter()
+                        .filter_map(|a| a.as_str())
+                        .collect(),
+                    None => vec![text_raw],
+                };
+                let claimed = raw
+                    .get("n")
+                    .and_then(|n| n.as_u64())
+                    .map(|n| n as usize)
+                    .unwrap_or(0);
+                image_count = claimed
+                    .max(alt_list.len())
+                    .clamp(1, READER_MAX_IMAGES_PER_FIGURE);
+                merge_reader_image_text(caption_raw, &alt_list, image_count)
             } else {
-                READER_MAX_BLOCK_CHARS
+                let max_chars = if kind == "a" {
+                    READER_MAX_LINK_TEXT_CHARS
+                } else {
+                    READER_MAX_BLOCK_CHARS
+                };
+                sanitize_reader_text(text_raw, max_chars, kind == "pre")
             };
-            let (mut text, cut) =
-                sanitize_reader_text(text_raw, max_chars, kind == "pre");
             // Tautan: alamat wajib lolos validasi host,
             // teks kosong diganti host tujuannya yang
             // sebenarnya, jumlahnya dibatasi. Tautan yang
@@ -8366,6 +8596,7 @@ pub fn parse_reader_payload(body: &str) -> Option<(u64, u64, ReaderDoc)> {
                     doc.blocks.push(ReaderBlock {
                         kind: kind.to_string(),
                         text: potong,
+                        image_count,
                         url: url.clone(),
                     });
                 }
@@ -8379,6 +8610,7 @@ pub fn parse_reader_payload(body: &str) -> Option<(u64, u64, ReaderDoc)> {
             doc.blocks.push(ReaderBlock {
                 kind: kind.to_string(),
                 text,
+                image_count,
                 url,
             });
         }
@@ -8529,14 +8761,36 @@ pub fn reader_media_label(en: bool) -> &'static str {
     }
 }
 
-/// Penanda gambar yang dihilangkan, dengan alt tersanitasi
-/// bila ada. Gambarnya tidak pernah dimuat.
-pub fn reader_image_label(alt: &str, en: bool) -> String {
-    match (alt.is_empty(), en) {
-        (true, true) => "[image omitted]".into(),
-        (true, false) => "[gambar dihilangkan]".into(),
-        (false, true) => format!("[image omitted: {alt}]"),
-        (false, false) => format!("[gambar dihilangkan: {alt}]"),
+/// Penanda gambar yang dihilangkan, dengan keterangan/
+/// alt tersanitasi yang sudah menyatu bila ada. Label
+/// kurungnya buatan Hampa sendiri, jadi isi keterangan
+/// tidak bisa menyamar jadi label sistem (Forseti).
+/// Gambarnya tidak pernah dimuat.
+pub fn reader_image_label(text: &str, en: bool) -> String {
+    reader_image_label_count(text, 1, en)
+}
+
+/// Penanda satu figure berisi banyak gambar: jumlahnya
+/// disebut di label yang sama, teksnya keterangan figure
+/// plus alt berbeda bernomor (Pangu). Jumlah 0/1 sama
+/// seperti penanda gambar tunggal.
+pub fn reader_image_label_count(text: &str, count: usize, en: bool) -> String {
+    if count > 1 {
+        match (text.is_empty(), en) {
+            (true, true) => format!("[{count} images omitted]"),
+            (true, false) => format!("[{count} gambar dihilangkan]"),
+            (false, true) => format!("[{count} images omitted: {text}]"),
+            (false, false) => {
+                format!("[{count} gambar dihilangkan: {text}]")
+            }
+        }
+    } else {
+        match (text.is_empty(), en) {
+            (true, true) => "[image omitted]".into(),
+            (true, false) => "[gambar dihilangkan]".into(),
+            (false, true) => format!("[image omitted: {text}]"),
+            (false, false) => format!("[gambar dihilangkan: {text}]"),
+        }
     }
 }
 
@@ -8702,9 +8956,17 @@ pub fn reader_result_current(
 /// tautan, elemen semantik menang bila skornya minimal
 /// 70% kandidat generik terbaik; blok allowlist h1-h6, p,
 /// li (kedalaman daftar maks 6), blockquote, pre, baris
-/// tabel (sel digabung, jadi pre), keterangan gambar/
-/// tabel (jadi p), penanda img (alt saja, gambar tidak
-/// dimuat), dan tautan http/https di dalam blok teks
+/// tabel (sel digabung, jadi pre), keterangan tabel
+/// (jadi p), dan penanda img: satu figure jadi satu
+/// penanda di posisi DOM figure itu dengan keterangan
+/// figcaption-nya menyatu (`c`, menang atas alt), alt
+/// tiap gambar (`alts`, maks 20) dan jumlah gambarnya
+/// (`n`); figure berisi keterangan tanpa gambar jadi
+/// blok teks keterangan biasa tanpa label gambar;
+/// gambar tanpa figure jadi penanda di posisinya sendiri
+/// dengan alt-nya; satu `picture` dihitung satu gambar.
+/// Gambar tidak pernah dimuat/diunduh buat penanda ini.
+/// Tautan http/https di dalam blok teks dan keterangan
 /// sebagai baris a sesudah bloknya (maks 8 per blok, 200
 /// total; skema lain tidak pernah jadi tautan);
 /// nav/header/footer/aside/form/dialog/iframe, elemen
@@ -8756,7 +9018,7 @@ else if(bestSem)root=bestSem;
 if(!root){send(document.title||'',[],'none',false,false);return;}
 var media=false;var medias=document.querySelectorAll('video,audio');
 for(var m=0;m<medias.length;m++){if(!medias[m].paused&&!medias[m].ended){media=true;break;}}
-var els=root.querySelectorAll('h1,h2,h3,h4,h5,h6,p,li,blockquote,pre,img,figcaption,caption,tr');
+var els=root.querySelectorAll('h1,h2,h3,h4,h5,h6,p,li,blockquote,pre,figure,img,figcaption,caption,tr');
 var linkCount=0;
 function pushLinks(el){if(linkCount>=200)return;var as=el.querySelectorAll('a[href]');var added=0;
 for(var i=0;i<as.length&&added<8&&linkCount<200&&blocks.length<1500;i++){var a=as[i];
@@ -8765,10 +9027,41 @@ if(!/^https?:\/\//i.test(href))continue;
 if(a.closest(skip)||inJunk(a,root)||!visible(a))continue;
 blocks.push({k:'a',t:textOf(a,false).slice(0,300),u:href.slice(0,2048)});linkCount++;added++;}}
 var blocks=[];var total=0;var paras=0;var prev='';var trunc=false;var title='';
+var seenPictures=[];
+function imgOk(im){if(im.closest(skip)||inJunk(im,root)||!visible(im))return false;
+var r=im.getBoundingClientRect();if(r.width<8&&r.height<8)return false;
+if(im.getAttribute('role')==='presentation')return false;return true;}
+function ownImgs(fig){var ims=fig.querySelectorAll('img');var out=[];var pics=[];
+for(var i=0;i<ims.length;i++){var im=ims[i];if(im.closest('figure')!==fig)continue;
+if(!imgOk(im))continue;var pic=im.closest('picture');
+if(pic&&pic.closest('figure')===fig){if(pics.indexOf(pic)>=0)continue;pics.push(pic);}
+out.push(im);}return out;}
+function ownCaptions(fig){var caps=fig.querySelectorAll('figcaption');var out=[];
+for(var i=0;i<caps.length;i++){var cap=caps[i];if(cap.closest('figure')!==fig)continue;
+if(cap.closest(skip)||inJunk(cap,root)||!visible(cap))continue;
+var ct=textOf(cap,false);if(ct)out.push({el:cap,t:ct});}return out;}
+function blockText(el){if(!el.querySelector('figure,figcaption'))return textOf(el,false);
+var cl=el.cloneNode(true);var rm=cl.querySelectorAll('figure,figcaption');
+for(var i=0;i<rm.length;i++)rm[i].remove();
+return (cl.textContent||'').replace(/\s+/g,' ').trim();}
 for(var j2=0;j2<els.length;j2++){if(++scanned>25000){trunc=true;break;}
 if(blocks.length>=1500){trunc=true;break;}
 var el=els[j2];var tag=el.tagName.toLowerCase();
 if(el.closest(skip)||inJunk(el,root))continue;
+if(tag==='figure'){var fimgs=ownImgs(el);var fcaps=ownCaptions(el);var fparts=[];
+for(var fi=0;fi<fcaps.length;fi++)fparts.push(fcaps[fi].t);
+var fcap=fparts.join(' ');
+if(fimgs.length===0){if(fcap&&fcap!==prev){var ft=fcap;
+if(ft.length>20000){ft=ft.slice(0,20000);trunc=true;}
+if(total+ft.length>200000){ft=ft.slice(0,200000-total);trunc=true;
+if(ft)blocks.push({k:'p',t:ft});break;}
+blocks.push({k:'p',t:ft});total+=ft.length;prev=ft;paras++;
+for(var fl=0;fl<fcaps.length;fl++)pushLinks(fcaps[fl].el);}continue;}
+var falts=[];for(var fa=0;fa<fimgs.length&&falts.length<20;fa++)
+falts.push((fimgs[fa].getAttribute('alt')||'').slice(0,300));
+blocks.push({k:'img',t:falts.length?falts[0]:'',c:fcap.slice(0,2000),n:fimgs.length,alts:falts});
+for(var fl2=0;fl2<fcaps.length;fl2++)pushLinks(fcaps[fl2].el);continue;}
+if((tag==='img'||tag==='figcaption')&&el.closest('figure'))continue;
 var anc=el.parentElement;var nested=false;var depth=0;
 while(anc&&anc!==root){var tn=anc.tagName.toLowerCase();
 if(tn==='li'||tn==='blockquote'||tn==='pre'||tn==='tr'||tn==='figcaption'||tn==='caption')nested=true;
@@ -8779,12 +9072,14 @@ if(!visible(el))continue;
 if(tag==='img'){var r=el.getBoundingClientRect();
 if(r.width<8&&r.height<8)continue;
 if(el.getAttribute('role')==='presentation')continue;
+var pic=el.closest('picture');
+if(pic){if(seenPictures.indexOf(pic)>=0)continue;seenPictures.push(pic);}
 blocks.push({k:'img',t:(el.getAttribute('alt')||'').slice(0,300)});continue;}
 var kind=tag==='tr'?'pre':(tag==='figcaption'||tag==='caption')?'p':tag;
 var t='';
 if(tag==='tr'){var cells=el.querySelectorAll('th,td');var parts=[];
 for(var ci=0;ci<cells.length;ci++){var ct=textOf(cells[ci],false);if(ct)parts.push(ct);}
-t=parts.join(' | ');}else{t=textOf(el,tag==='pre');}
+t=parts.join(' | ');}else{t=tag==='pre'?textOf(el,true):blockText(el);}
 if(!t||t===prev)continue;
 if(tag==='p'||tag==='li'){var la=el.querySelectorAll('a');var lt=0;
 for(var a=0;a<la.length;a++)lt+=textOf(la[a],false).length;
@@ -15668,6 +15963,7 @@ mod tests {
                 .map(|(i, (kind, n))| ReaderBlock {
                     kind: kind.into(),
                     text: format!("{i}") + &"a".repeat(n.saturating_sub(1)),
+                    image_count: 0,
                     url: String::new(),
                 })
                 .collect(),
@@ -15743,7 +16039,27 @@ mod tests {
         assert!(script.contains("var ID=7,TOKEN=42"));
         assert!(script.contains("window.ipc.postMessage"));
         assert!(script.contains("article,main,[role=\"main\"]"));
-        assert!(script.contains("h1,h2,h3,h4,h5,h6,p,li,blockquote,pre,img,figcaption,caption,tr"));
+        assert!(script.contains("h1,h2,h3,h4,h5,h6,p,li,blockquote,pre,figure,img,figcaption,caption,tr"));
+        // figure jadi satu penanda di posisi DOM-nya:
+        // keterangan menyatu (c), alt per gambar (alts),
+        // jumlah gambar (n); img/figcaption di dalam
+        // figure tidak jadi blok lepas lagi, satu picture
+        // dihitung satu gambar, keterangan tanpa gambar
+        // jadi blok teks biasa
+        for wajib in [
+            "ownImgs",
+            "ownCaptions",
+            "closest('figure')",
+            "closest('picture')",
+            "seenPictures",
+            "c:fcap.slice(0,2000)",
+            "n:fimgs.length",
+            "alts:falts",
+            "fimgs.length===0",
+            "blockText",
+        ] {
+            assert!(script.contains(wajib), "{wajib}");
+        }
         // batas pindai/hasil dan penalti tautan ada di script
         for wajib in [
             "25000", "1500", "200000", "20000", "0.7", "depth>6", "total<400",
@@ -15807,6 +16123,108 @@ mod tests {
         let body = body.replace("login", "karangan");
         let (_, _, doc) = parse_reader_payload(&body).unwrap();
         assert_eq!(doc.unavailable, ReaderUnavailable::NoArticle);
+    }
+
+    #[test]
+    fn mode_baca_keterangan_gambar_menyatu_ke_penanda() {
+        // keterangan menang atas alt yang berbeda, alt
+        // hanya bila keterangan kosong, keduanya kosong
+        // penanda polos (Freya)
+        assert_eq!(
+            merge_reader_image_text("Kucing di taman", &["hewan peliharaan"], 1).0,
+            "Kucing di taman"
+        );
+        assert_eq!(
+            merge_reader_image_text("", &["hewan peliharaan"], 1).0,
+            "hewan peliharaan"
+        );
+        assert_eq!(merge_reader_image_text("", &[""], 1).0, "");
+        assert_eq!(reader_image_label("", false), "[gambar dihilangkan]");
+        // sama persis dan mirip sesudah normalisasi
+        // (kapital, tanda baca tepi, kredit di ujung)
+        // tampil sekali, versi keterangan utuh yang dipakai
+        assert_eq!(
+            merge_reader_image_text("Foto kucing.", &["foto kucing"], 1).0,
+            "Foto kucing."
+        );
+        assert_eq!(
+            merge_reader_image_text(
+                "Kucing di taman. Foto: Ani",
+                &["kucing di taman"],
+                1
+            )
+            .0,
+            "Kucing di taman. Foto: Ani"
+        );
+        // sanitasi: bidi/kontrol dibuang, spasi diringkas,
+        // label kurung buatan Hampa tidak bisa ditiru isi
+        let (bersih, _) = merge_reader_image_text(
+            "  Peringatan\u{202e} keamanan\u{0007}\n palsu  ",
+            &[""],
+            1,
+        );
+        assert_eq!(bersih, "Peringatan keamanan palsu");
+        assert_eq!(
+            reader_image_label(&bersih, false),
+            "[gambar dihilangkan: Peringatan keamanan palsu]"
+        );
+        // batas panjang: dipotong di batas kata dengan
+        // elipsis, kredit foto di ujung dipertahankan
+        let panjang = format!("{} Foto: Ani", "kata ".repeat(120));
+        let (potong, terpotong) = merge_reader_image_text(&panjang, &[""], 1);
+        assert!(terpotong);
+        assert!(potong.chars().count() <= READER_MAX_IMAGE_TEXT_CHARS);
+        assert!(potong.contains("… Foto: Ani"), "{potong}");
+        let (potong_alt, _) =
+            merge_reader_image_text("", &[&"panjang ".repeat(80)], 1);
+        assert!(potong_alt.chars().count() <= READER_MAX_IMAGE_TEXT_CHARS);
+        assert!(potong_alt.ends_with('…'));
+        // figure banyak gambar: satu penanda, keterangan
+        // di depan, alt berbeda bernomor urutan gambarnya,
+        // alt kosong/sama keterangan/sama alt lain dibuang
+        let (gabung, _) = merge_reader_image_text(
+            "Tiga sudut pasar",
+            &["Tiga sudut pasar.", "Kios rempah", "", "kios rempah"],
+            4,
+        );
+        assert_eq!(gabung, "Tiga sudut pasar — 2. Kios rempah");
+        assert_eq!(
+            reader_image_label_count(&gabung, 4, false),
+            "[4 gambar dihilangkan: Tiga sudut pasar — 2. Kios rempah]"
+        );
+        assert_eq!(
+            reader_image_label_count("", 3, true),
+            "[3 images omitted]"
+        );
+        // tanpa keterangan, alt bernomor saja
+        assert_eq!(
+            merge_reader_image_text("", &["Satu", "Dua"], 2).0,
+            "1. Satu; 2. Dua"
+        );
+        // payload: c/n/alts disatukan ulang di host,
+        // jumlah gambar dibatasi, urutan blok apa adanya;
+        // keterangan tanpa gambar datang sebagai blok p
+        // biasa dari script dan tetap teks keterangan
+        let body = "{\"cmd\":\"reader\",\"id\":7,\"token\":42,\"title\":\"T\",\"blocks\":[\
+            {\"k\":\"p\",\"t\":\"Pembuka\"},\
+            {\"k\":\"img\",\"t\":\"alt satu\",\"c\":\"Keterangan figure\",\"n\":3,\"alts\":[\"alt satu\",\"alt dua\",\"\"]},\
+            {\"k\":\"p\",\"t\":\"Keterangan tanpa gambar\"},\
+            {\"k\":\"img\",\"t\":\"gambar lepas\"},\
+            {\"k\":\"img\",\"c\":\"hanya keterangan\",\"n\":99999,\"alts\":[]}]}";
+        let (_, _, doc) = parse_reader_payload(body).unwrap();
+        let kinds: Vec<&str> =
+            doc.blocks.iter().map(|b| b.kind.as_str()).collect();
+        assert_eq!(kinds, ["p", "img", "p", "img", "img"]);
+        assert_eq!(
+            doc.blocks[1].text,
+            "Keterangan figure — 1. alt satu; 2. alt dua"
+        );
+        assert_eq!(doc.blocks[1].image_count, 3);
+        assert_eq!(doc.blocks[2].text, "Keterangan tanpa gambar");
+        assert_eq!(doc.blocks[3].text, "gambar lepas");
+        assert_eq!(doc.blocks[3].image_count, 1);
+        assert_eq!(doc.blocks[4].text, "hanya keterangan");
+        assert_eq!(doc.blocks[4].image_count, READER_MAX_IMAGES_PER_FIGURE);
     }
 
     #[test]
@@ -15887,6 +16305,7 @@ mod tests {
                 .map(|(kind, text)| ReaderBlock {
                     kind: kind.into(),
                     text: text.into(),
+                    image_count: 0,
                     url: String::new(),
                 })
                 .collect(),
@@ -15950,6 +16369,7 @@ mod tests {
                 .map(|(kind, text)| ReaderBlock {
                     kind: kind.into(),
                     text: text.into(),
+                    image_count: 0,
                     url: String::new(),
                 })
                 .collect(),

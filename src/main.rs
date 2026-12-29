@@ -9037,7 +9037,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                     for b in &doc.blocks {
                         block_rows.push(rows.len());
                         if b.kind == "img" {
-                            rows.push((reader_image_label(&b.text, en), "note".into()));
+                            rows.push((reader_image_label_count(&b.text, b.image_count, en), "note".into()));
                         } else if b.kind == "a" {
                             link_rows.push((rows.len(), b.url.clone()));
                             rows.push((reader_link_label(&b.text, &b.url), "a".into()));
