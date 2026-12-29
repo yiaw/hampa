@@ -3410,6 +3410,161 @@ pub fn clean_address_toast(removed: usize, en: bool) -> String {
     }
 }
 
+/// Buang userinfo (nama pengguna dan kata sandi) dari
+/// alamat http/https supaya tautan Markdown yang dibagikan
+/// tidak ikut membocorkan kredensial (hermod, sigyn).
+/// Bagian lain alamat tidak disentuh sama sekali.
+fn strip_address_userinfo(url: &str) -> String {
+    let Some(scheme_end) = url.find("://") else {
+        return url.to_string();
+    };
+    let rest = &url[scheme_end + 3..];
+    let authority_len = rest
+        .find(['/', '?', '#'])
+        .unwrap_or(rest.len());
+    let authority = &rest[..authority_len];
+    match authority.rfind('@') {
+        Some(at) => format!(
+            "{}://{}",
+            &url[..scheme_end],
+            &rest[at + 1..]
+        ),
+        None => url.to_string(),
+    }
+}
+
+/// Escape teks tautan Markdown: backslash di-escape lebih
+/// dulu, lalu kurung siku, supaya judul tidak menutup teks
+/// tautan lebih awal atau mengubah arti escape berikutnya
+/// (sif, freya, forseti).
+fn escape_markdown_link_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if matches!(c, '\\' | '[' | ']') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Tujuan tautan Markdown dari alamat bersih: bentuk biasa
+/// apa adanya, kecuali alamat mengandung spasi, kurung,
+/// kurung sudut, atau backslash yang bisa merusak tujuan
+/// biasa; saat itu tujuan dibungkus `<...>` (sif, freya)
+/// dengan backslash dan kurung sudut di-escape di dalamnya.
+/// Persen encoding yang sah dipertahankan apa adanya, tidak
+/// di-escape ulang (freya). Karakter kontrol tidak boleh
+/// memecah format satu baris, jadi di-persen-encode.
+fn markdown_link_destination(address: &str) -> String {
+    let needs_angle = address
+        .chars()
+        .any(|c| matches!(c, ' ' | '(' | ')' | '<' | '>' | '\\') || c.is_control());
+    if !needs_angle {
+        return address.to_string();
+    }
+    let mut out = String::with_capacity(address.len() + 2);
+    out.push('<');
+    for c in address.chars() {
+        if c.is_control() {
+            for byte in c.to_string().as_bytes() {
+                out.push_str(&format!("%{byte:02X}"));
+            }
+            continue;
+        }
+        if matches!(c, '\\' | '<' | '>') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out.push('>');
+    out
+}
+
+/// Teks salinan menu "Salin tautan Markdown": satu tautan
+/// Markdown `[judul](alamat bersih)` dari judul dan alamat
+/// tab aktif. Alamat bersih memakai inti clean_address yang
+/// sama dengan menu salin alamat bersih (parameter pelacak
+/// yang dikenal dibuang, parameter lain/urutan/encoding/
+/// fragment dipertahankan; tidak diklaim semua pelacak
+/// hilang), lalu userinfo dibuang supaya kredensial tidak
+/// ikut terbagikan. Judul dibersihkan clean_copy_title yang
+/// sama (baris baru/tab/kontrol diratakan jadi spasi,
+/// spasi beruntun dirapatkan, bidi tersembunyi dibuang),
+/// lalu kurung siku dan backslash di-escape. Judul kosong
+/// sesudah dibersihkan memakai nama host sebagai teks
+/// tautan (sif, urd, forseti), bukan alamat penuh yang
+/// panjang dan berulang. Hanya http/https berhost; beranda,
+/// file:, data:, blob:, javascript:, dan internal lain
+/// hasilnya None, clipboard lama tidak ditimpa (urd).
+/// Murni memori: pemanggil hanya menulis hasil sekali ke
+/// clipboard sistem atas klik eksplisit, tanpa jejak
+/// riwayat, sesi, log, atau disk (surtur).
+pub fn markdown_link_text(title: &str, url: &str) -> Option<String> {
+    let (clean, _) = clean_address(url)?;
+    let address = strip_address_userinfo(&clean);
+    let title = clean_copy_title(title);
+    let text = if title.is_empty() {
+        clean_address_host(url).unwrap_or_else(|| address.clone())
+    } else {
+        title
+    };
+    Some(format!(
+        "[{}]({})",
+        escape_markdown_link_text(&text),
+        markdown_link_destination(&address)
+    ))
+}
+
+/// Keadaan menu "Salin tautan Markdown" tab aktif: sama
+/// persis dengan menu salin alamat bersih, "ok" hanya
+/// http/https, "home" beranda native, "invalid" skema
+/// lain. Tab tidur dinilai dari alamat di memori tanpa
+/// dibangunkan; tab privat dan sekali pakai yang alamatnya
+/// sah tetap ok (urd, surtur).
+pub fn markdown_link_state(url: &str) -> &'static str {
+    clean_address_state(url)
+}
+
+/// Label menu salin tautan Markdown (forseti): polos bila
+/// boleh, beralasan jujur (dan nonaktif) bila beranda atau
+/// bukan alamat web. Tanpa shortcut keyboard, menu saja.
+pub fn markdown_link_label(state: &str, en: bool) -> &'static str {
+    match (en, state) {
+        (true, "ok") => "Copy Markdown link",
+        (false, "ok") => "Salin tautan Markdown",
+        (true, "home") => "Copy Markdown link (home page has no web address)",
+        (false, "home") => "Salin tautan Markdown (beranda tidak punya alamat web)",
+        (true, _) => "Copy Markdown link (only web addresses can be copied)",
+        (false, _) => "Salin tautan Markdown (hanya alamat web yang bisa disalin)",
+    }
+}
+
+/// Toast sesudah menyalin tautan Markdown (forseti):
+/// mengonfirmasi judul dan alamat bersih tersalin tanpa
+/// menampilkan judul atau alamat aslinya, jadi judul tab
+/// privat tidak bocor ke layar. Judul kosong yang diganti
+/// nama host disebut jujur sebagai alamat saja.
+pub fn markdown_link_toast(title_included: bool, en: bool) -> &'static str {
+    match (en, title_included) {
+        (true, true) => "Title and clean address copied as Markdown",
+        (false, true) => "Judul dan alamat bersih tersalin sebagai Markdown",
+        (true, false) => "Clean address copied as Markdown",
+        (false, false) => "Alamat bersih tersalin sebagai Markdown",
+    }
+}
+
+/// Toast kegagalan salin tautan Markdown: jujur gagal,
+/// tanpa memuat judul/alamat dan tanpa salinan cadangan
+/// ke berkas apa pun (surtur, skadi).
+pub fn markdown_link_failure_toast(en: bool) -> &'static str {
+    if en {
+        "Failed to copy Markdown link"
+    } else {
+        "Gagal menyalin tautan Markdown"
+    }
+}
+
 /// Batas alamat QR: bentuk ternormalisasi sesudah alamat
 /// bersih terbatas maks 700 byte (pangu). Versi QR maks 20
 /// koreksi error M; kapasitas byte versi 20-M sebenarnya
@@ -10075,6 +10230,148 @@ mod tests {
         assert!(clean_address_toast(3, false).contains('3'));
         assert!(clean_address_toast(1, true).contains("1 tracking parameter removed"));
         assert!(clean_address_toast(2, true).contains("2 tracking parameters removed"));
+    }
+    #[test]
+    fn salin_tautan_markdown_judul_dan_alamat_bersih() {
+        // bentuk dasar: pelacak dikenal dibuang lewat inti
+        // clean_address yang sama, parameter fungsional,
+        // urutan, dan fragment dipertahankan
+        assert_eq!(
+            markdown_link_text(
+                "Artikel Contoh",
+                "https://contoh.id/a?utm_source=x&id=7&fbclid=abc#komentar"
+            ),
+            Some("[Artikel Contoh](https://contoh.id/a?id=7#komentar)".to_string())
+        );
+        // si/feature hanya dibuang di host dikenal, sama
+        // persis menu salin alamat bersih
+        assert_eq!(
+            markdown_link_text(
+                "Video",
+                "https://www.youtube.com/watch?v=abc&si=xyz&feature=share"
+            ),
+            Some("[Video](https://www.youtube.com/watch?v=abc)".to_string())
+        );
+        assert_eq!(
+            markdown_link_text("Kelas", "https://contoh.id/a?si=kelas&feature=baru"),
+            Some("[Kelas](https://contoh.id/a?si=kelas&feature=baru)".to_string())
+        );
+        // fragment berisi pola pelacak bukan query, utuh
+        assert_eq!(
+            markdown_link_text("Aplikasi", "https://contoh.id/app#/rute?utm_source=x&b=1"),
+            Some("[Aplikasi](https://contoh.id/app#/rute?utm_source=x&b=1)".to_string())
+        );
+        // kredensial userinfo tidak ikut terbagikan
+        assert_eq!(
+            markdown_link_text(
+                "Rahasia",
+                "https://pengguna:sandi@contoh.id:8443/a?utm_source=x&b=1"
+            ),
+            Some("[Rahasia](https://contoh.id:8443/a?b=1)".to_string())
+        );
+    }
+    #[test]
+    fn salin_tautan_markdown_escape_judul() {
+        // backslash dulu, lalu kurung siku (sif)
+        assert_eq!(
+            markdown_link_text("A [penting] \\ selesai", "https://contoh.id/"),
+            Some("[A \\[penting\\] \\\\ selesai](https://contoh.id/)".to_string())
+        );
+        // baris baru, tab, dan kontrol diratakan jadi satu
+        // spasi, spasi beruntun dirapatkan, ujung dipangkas
+        assert_eq!(
+            markdown_link_text("Baris\nsatu\t  dua\u{7}  ", "https://contoh.id/"),
+            Some("[Baris satu dua](https://contoh.id/)".to_string())
+        );
+        // kurung biasa di judul tidak merusak teks tautan
+        assert_eq!(
+            markdown_link_text("Judul (edisi 2)", "https://contoh.id/"),
+            Some("[Judul (edisi 2)](https://contoh.id/)".to_string())
+        );
+        // judul kosong/spasi/kontrol saja: nama host jadi
+        // teks tautan, bukan [] kosong dan bukan alamat penuh
+        for title in ["", "  \t \n ", "\u{7}\u{1b}"] {
+            assert_eq!(
+                markdown_link_text(title, "https://www.contoh.id/artikel?utm_source=x"),
+                Some("[www.contoh.id](https://www.contoh.id/artikel)".to_string()),
+                "{title:?}"
+            );
+        }
+        // host IPv6 berkung siku ikut di-escape sebagai teks
+        assert_eq!(
+            markdown_link_text("", "http://[::1]:8080/x"),
+            Some("[\\[::1\\]](http://[::1]:8080/x)".to_string())
+        );
+    }
+    #[test]
+    fn salin_tautan_markdown_escape_alamat() {
+        // kurung di alamat: tujuan dibungkus <...> (freya)
+        assert_eq!(
+            markdown_link_text("Wiki", "https://contoh.id/wiki/Rust_(bahasa)"),
+            Some("[Wiki](<https://contoh.id/wiki/Rust_(bahasa)>)".to_string())
+        );
+        // spasi di alamat: bentuk sudut, persen sah utuh
+        assert_eq!(
+            markdown_link_text("Cari", "https://contoh.id/cari kopi?q=a%20b&utm_source=x"),
+            Some("[Cari](<https://contoh.id/cari kopi?q=a%20b>)".to_string())
+        );
+        // kurung sudut dan backslash di dalam bentuk sudut
+        // di-escape, backslash lebih dulu
+        assert_eq!(
+            markdown_link_text("Aneh", "https://contoh.id/a<b>\\c)"),
+            Some("[Aneh](<https://contoh.id/a\\<b\\>\\\\c)>)".to_string())
+        );
+        // alamat biasa tanpa karakter perusak: bentuk polos,
+        // encoding persen tidak di-escape ulang
+        assert_eq!(
+            markdown_link_text("Persen", "https://contoh.id/a%20b?next=%2Fa%3Fb"),
+            Some("[Persen](https://contoh.id/a%20b?next=%2Fa%3Fb)".to_string())
+        );
+    }
+    #[test]
+    fn salin_tautan_markdown_hanya_http_https() {
+        // beranda, internal, dan skema berbahaya/sensitif
+        // tidak menghasilkan teks, clipboard lama utuh (urd)
+        for url in [
+            HOME_URL,
+            "about:blank",
+            "file:///C:/dokumen/a.html",
+            "data:text/html,halo",
+            "blob:https://contoh.id/abc",
+            "javascript:alert(1)",
+            "mailto:halo@contoh.id",
+            "https://",
+            "https:///tanpa-host",
+            "",
+        ] {
+            assert_eq!(markdown_link_text("Judul", url), None, "{url}");
+        }
+        assert_eq!(markdown_link_state("https://contoh.id/"), "ok");
+        assert_eq!(markdown_link_state("http://localhost:8080/x"), "ok");
+        assert_eq!(markdown_link_state(HOME_URL), "home");
+        assert_eq!(markdown_link_state("file:///C:/a.html"), "invalid");
+        assert_eq!(markdown_link_state("data:text/html,halo"), "invalid");
+        assert_eq!(markdown_link_state("javascript:alert(1)"), "invalid");
+        // label dan toast persis kontrak dua bahasa (forseti),
+        // toast tidak memuat judul/alamat aslinya
+        assert_eq!(markdown_link_label("ok", false), "Salin tautan Markdown");
+        assert_eq!(markdown_link_label("ok", true), "Copy Markdown link");
+        assert!(markdown_link_label("home", false).contains("beranda"));
+        assert!(markdown_link_label("invalid", true).contains("only web addresses"));
+        assert_eq!(
+            markdown_link_toast(true, false),
+            "Judul dan alamat bersih tersalin sebagai Markdown"
+        );
+        assert_eq!(
+            markdown_link_toast(true, true),
+            "Title and clean address copied as Markdown"
+        );
+        assert_eq!(
+            markdown_link_toast(false, false),
+            "Alamat bersih tersalin sebagai Markdown"
+        );
+        assert!(markdown_link_failure_toast(false).contains("Gagal"));
+        assert!(markdown_link_failure_toast(true).contains("Failed"));
     }
     #[test]
     fn qr_alamat_bersih_terbatas_saja() {

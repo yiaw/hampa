@@ -2669,6 +2669,57 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             }
         }
 
+        /// Keadaan menu "Salin tautan Markdown" tab aktif
+        /// buat label menu: dari alamat tab di memori, jadi
+        /// tab tidur http/https tetap ok tanpa dibangunkan.
+        fn copy_markdown_link_state_active(&self) -> &'static str {
+            match self.tabs.get(self.active) {
+                Some(tab) => markdown_link_state(&tab.url),
+                None => "invalid",
+            }
+        }
+
+        /// Salin tautan Markdown tab aktif (menu saja, tanpa
+        /// shortcut): `[judul](alamat bersih)` ke clipboard
+        /// Windows lewat jalur in-process yang sama dengan
+        /// salin alamat bersih (logic::markdown_link_text,
+        /// inti clean_address yang sama, judul di-escape,
+        /// userinfo dibuang). Judul dan alamat diambil dari
+        /// memori tab (webview hidup ditanya Source-nya
+        /// sesudah redirect, seperti salin alamat bersih),
+        /// tab tidur memakai judul dan URL tersimpannya
+        /// tanpa dibangunkan, nol proses/renderer/fetch
+        /// baru. Tab privat dan sekali pakai boleh menyalin
+        /// atas klik eksplisit ini (surtur); hasil hanya
+        /// diproses di memori lalu ditulis sekali ke
+        /// clipboard sistem, tidak dicatat ke riwayat, sesi,
+        /// log, atau disk apa pun, dan riwayat clipboard
+        /// sistem operasi di luar kendali Hampa. Beranda dan
+        /// alamat bukan http/https tidak menyalin apa-apa
+        /// (item menu nonaktif beralasan), clipboard lama
+        /// tidak ditimpa. Toast tidak memuat judul/alamat
+        /// aslinya (forseti); kegagalan clipboard dilaporkan
+        /// jujur tanpa salinan cadangan ke berkas.
+        fn copy_markdown_link_active(&self) {
+            let en = self.store.settings.lang == "en";
+            let Some(tab) = self.tabs.get(self.active) else { return };
+            let candidate = tab
+                .view
+                .as_ref()
+                .and_then(|view| view.url().ok())
+                .unwrap_or_else(|| tab.url.clone());
+            let Some(text) = markdown_link_text(&tab.title, &candidate) else {
+                native::show_toast(self.hwnd, markdown_link_failure_toast(en));
+                return;
+            };
+            let title_included = !clean_copy_title(&tab.title).is_empty();
+            if native::copy_to_clipboard(self.hwnd, &text) {
+                native::show_toast(self.hwnd, markdown_link_toast(title_included, en));
+            } else {
+                native::show_toast(self.hwnd, markdown_link_failure_toast(en));
+            }
+        }
+
         /// Buang isi panel QR dari memori: matriks dan
         /// alamat bersihnya tidak tinggal sesudah panel
         /// tutup/diganti (hel).
@@ -9103,6 +9154,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 pip_menu: self.pip_menu_state_active().to_string(),
                 site_info_menu: self.site_info_menu_state_active().to_string(),
                 qr_menu: self.qr_menu_state_active().to_string(),
+                copy_markdown_link: self.copy_markdown_link_state_active().to_string(),
                 qr_panel: if self.panel == Panel::QrAddress {
                     self.qr_code.clone().map(|code| QrSnap {
                         address: self.qr_address.clone(),
@@ -10797,6 +10849,8 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             "copyCleanAddress" => app.copy_clean_address_active(),
             // Menu saja, sengaja tanpa shortcut keyboard.
             "showQrAddress" => app.open_qr_address(),
+            // Menu saja, sengaja tanpa shortcut keyboard.
+            "copyMarkdownLink" => app.copy_markdown_link_active(),
             "pasteGo" => app.paste_go_active(window, w, h),
             "viewSource" => app.view_source_active(window, w, h),
             "reload" => app.reload_active(false),
