@@ -2818,7 +2818,8 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
 
         /// Tampilkan QR alamat tab aktif (menu saja, tanpa
         /// shortcut): alamat committed http/https dibersihkan
-        /// terbatas (hathor), di-encode lokal offline mode
+        /// sama persis menu salin alamat bersih (forseti),
+        /// di-encode lokal offline mode
         /// byte koreksi error M, lalu panel native kartu
         /// putih menampilkannya beserta alamat dan
         /// peringatan pemindaian. Tab tidur memakai URL

@@ -3319,77 +3319,223 @@ fn clean_address_host(url: &str) -> Option<String> {
     (!host.is_empty()).then_some(host)
 }
 
-/// Nama parameter ini penanda pelacak yang dibuang menu
-/// "Salin alamat bersih"? utm_* dan nama klik iklan/sosial
-/// yang dikenal dibuang di semua host; si/feature hanya
-/// di host video/sosial dikenal. Perbandingan nama persis
-/// string mentah sebelum '=' pertama, huruf besar/kecil
-/// diabaikan, tanpa decode persen (hermod): nama ter-encode
-/// seperti utm%5Fsource tidak dikenali dan dipertahankan.
-fn is_tracking_param(name: &str, share_host: bool, qr_limited: bool) -> bool {
-    let name = name.to_ascii_lowercase();
-    // Daftar pelacak satu-satunya: menu salin alamat bersih
-    // membuang semuanya, alamat QR hanya utm_* dan tiga nama
-    // klik iklan (hathor) supaya parameter lain apa adanya.
-    name.starts_with("utm_")
-        || matches!(name.as_str(), "fbclid" | "gclid" | "msclkid")
-        || (!qr_limited && matches!(name.as_str(), "mc_eid" | "igshid"))
-        || (!qr_limited && share_host && matches!(name.as_str(), "si" | "feature"))
+/// Decode persen tepat satu kali khusus nama parameter
+/// (urd, hermod): %XX heksadesimal jadi byte-nya, persen
+/// tidak valid dipertahankan apa adanya, hasil huruf kecil
+/// ASCII. Nilai dan segmen yang dipertahankan tidak pernah
+/// di-decode atau di-encode ulang, dan decode ganda dilarang
+/// (utm%255Fsource sesudah satu decode utm%5Fsource, tidak
+/// cocok, dipertahankan).
+fn decode_param_name_once(name: &str) -> Vec<u8> {
+    let bytes = name.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = |b: u8| -> Option<u8> {
+            match b {
+                b'0'..=b'9' => Some(b - b'0'),
+                b'a'..=b'f' => Some(b - b'a' + 10),
+                b'A'..=b'F' => Some(b - b'A' + 10),
+                _ => None,
+            }
+        };
+        let decoded = if bytes[i] == b'%' && i + 2 < bytes.len() {
+            match (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                (Some(hi), Some(lo)) => Some(hi * 16 + lo),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some(byte) = decoded {
+            out.push(byte);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    out.make_ascii_lowercase();
+    out
 }
 
-/// Alamat bersih buat menu "Salin alamat bersih": URL
-/// http/https tab aktif tanpa parameter pelacak, beserta
-/// jumlah parameter yang dibuang. Kerja di string mentah
-/// (hermod): query dipisah '&', nama dikenali sebelum '='
-/// pertama, segmen lain dipertahankan persis urutan dan
-/// encoding-nya (persen, plus, nilai kosong, nama
-/// berulang, segmen kosong), tidak pernah decode-encode
-/// ulang. Fragment dipertahankan persis termasuk rute
-/// "#/..." (fengbo); URL tanpa parameter disalin apa
-/// adanya tanpa menambah '?', dan bila semua parameter
-/// dibuang tidak ada '?' tersisa. Selain http/https
-/// (beranda, file:, data:, blob:, mailto:, internal lain)
-/// hasilnya None, clipboard lama tidak ditimpa (forseti).
-/// Murni memori: pemanggil hanya menulis hasil sekali ke
-/// clipboard sistem, tanpa jejak disk/log (skadi).
-pub fn clean_address(url: &str) -> Option<(String, usize)> {
-    clean_address_inner(url, false)
+/// Nama ter-decode ini penanda pelacak yang dikenal?
+/// utm_* berawalan dengan akhiran sesudah garis bawah
+/// (hermod); nama klik iklan/sosial khas vendor persis
+/// (freya); hsa_/matomo_/piwik_ hanya sufiks vendor yang
+/// dikenal (sif), bukan awalan bebas, dan pk_ juga hanya
+/// dua nama persis karena pk_id/pk_token rawan tabrakan
+/// parameter aplikasi. Nama berisiko fungsional tidak
+/// dibuang: _ga/_gl (sesi lintas domain), igsh (hanya
+/// bermakna di host asalnya), s_cid/id/ref (terlalu
+/// generik). si/feature hanya di host video/sosial dikenal.
+fn is_tracking_name(name: &[u8], share_host: bool) -> bool {
+    (name.len() > 4 && name.starts_with(b"utm_"))
+        || matches!(
+            name,
+            b"fbclid"
+                | b"gclid"
+                | b"msclkid"
+                | b"mc_eid"
+                | b"igshid"
+                | b"dclid"
+                | b"twclid"
+                | b"yclid"
+                | b"ttclid"
+                | b"li_fat_id"
+                | b"mc_cid"
+                | b"gad_source"
+                | b"srsltid"
+                | b"mkt_tok"
+                | b"vero_id"
+                | b"wickedid"
+                | b"rb_clickid"
+                | b"pk_campaign"
+                | b"pk_kwd"
+                | b"hsa_acc"
+                | b"hsa_cam"
+                | b"hsa_grp"
+                | b"hsa_ad"
+                | b"hsa_src"
+                | b"hsa_tgt"
+                | b"hsa_kw"
+                | b"hsa_mt"
+                | b"hsa_net"
+                | b"hsa_ver"
+                | b"matomo_campaign"
+                | b"matomo_kwd"
+                | b"matomo_source"
+                | b"matomo_medium"
+                | b"matomo_content"
+                | b"piwik_campaign"
+                | b"piwik_kwd"
+        )
+        || (share_host && matches!(name, b"si" | b"feature"))
 }
 
-/// Inti alamat bersih bersama menu salin dan QR: satu
-/// logika string mentah dan satu daftar pelacak, bedanya
-/// hanya qr_limited membatasi nama yang dibuang.
-fn clean_address_inner(url: &str, qr_limited: bool) -> Option<(String, usize)> {
-    let host = clean_address_host(url)?;
-    let share_host = CLEAN_ADDRESS_SHARE_HOSTS
-        .iter()
-        .any(|known| host == *known || host.ends_with(&format!(".{known}")));
-    let (before_fragment, fragment) = match url.find('#') {
-        Some(i) => (&url[..i], &url[i..]),
-        None => (url, ""),
-    };
-    let Some(q) = before_fragment.find('?') else {
-        return Some((url.to_string(), 0));
-    };
-    let (base, query) = (&before_fragment[..q], &before_fragment[q + 1..]);
+/// Segmen query/fragment ini parameter pelacak? Nama mentah
+/// sebelum '=' harfiah pertama di-decode persen tepat satu
+/// kali lalu dicocokkan utuh tanpa peka huruf besar/kecil
+/// (urd, hermod), jadi utm%5Fsource dikenali. Bentuk yang
+/// nama ter-decode-nya diawali pelacak dikenal + '=' (mis.
+/// dclid%3Dabc atau dclid%3D=abc) ikut dibuang karena
+/// sebagian server men-decode ulang lalu memisah di situ;
+/// nama sah berbentuk begitu langka.
+fn is_tracking_param(raw_name: &str, share_host: bool) -> bool {
+    let name = decode_param_name_once(raw_name);
+    if is_tracking_name(&name, share_host) {
+        return true;
+    }
+    match name.iter().position(|&b| b == b'=') {
+        Some(eq) => is_tracking_name(&name[..eq], share_host),
+        None => false,
+    }
+}
+
+/// Bersihkan daftar segmen '&' query atau fragment
+/// query-like: segmen pelacak dibuang (termasuk berulang,
+/// bernilai kosong, tanpa '='), segmen lain dipertahankan
+/// persis urutan dan encoding mentahnya. Mengembalikan
+/// segmen tersisa dan jumlah yang dibuang.
+fn clean_param_segments<'a>(segments: &'a str, share_host: bool) -> (Vec<&'a str>, usize) {
     let mut kept: Vec<&str> = Vec::new();
     let mut removed = 0usize;
-    for segment in query.split('&') {
+    for segment in segments.split('&') {
         let name = segment.split('=').next().unwrap_or("");
-        if is_tracking_param(name, share_host, qr_limited) {
+        if is_tracking_param(name, share_host) {
             removed += 1;
         } else {
             kept.push(segment);
         }
     }
+    (kept, removed)
+}
+
+/// Fragment ini berbentuk query (surtur)? Hanya fragment
+/// seperti "utm_source=x&bagian=2": tidak diawali '/', tidak
+/// mengandung '?', dan segmen pertamanya nama=nilai dengan
+/// nama berisi huruf/angka/'_'/'-'/'.'/'%' saja. Fragment
+/// rute SPA "#/rute?..." dan fragment biasa "#komentar"
+/// bukan query-like dan tidak pernah disentuh.
+fn fragment_is_query_like(fragment: &str) -> bool {
+    if fragment.starts_with('/') || fragment.contains('?') {
+        return false;
+    }
+    let first = fragment.split('&').next().unwrap_or("");
+    let Some(eq) = first.find('=') else {
+        return false;
+    };
+    let name = &first[..eq];
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'%'))
+}
+
+/// Alamat bersih buat menu "Salin alamat bersih", tautan
+/// Markdown, dan QR: satu inti dan satu daftar pelacak
+/// yang sama persis buat semua menu (forseti), URL
+/// http/https tab aktif tanpa parameter pelacak, beserta
+/// jumlah parameter yang dibuang. Kerja di string mentah
+/// (hermod): query dipisah '&', nama dikenali sebelum '='
+/// harfiah pertama sesudah decode persen tepat satu kali
+/// khusus nama (urd), segmen lain dipertahankan persis
+/// urutan dan encoding-nya (persen, plus, nilai kosong,
+/// nama berulang, segmen kosong), tidak pernah
+/// decode-encode ulang. Fragment query-like
+/// "#utm_source=x&bagian=2" dibersihkan kunci pelacaknya
+/// saja, fragment rute SPA "#/rute?..." dan fragment biasa
+/// dipertahankan persis (surtur); URL tanpa parameter
+/// disalin apa adanya tanpa menambah '?', dan bila semua
+/// parameter dibuang tidak ada '?' atau '#' menggantung.
+/// Selain http/https (beranda, file:, data:, blob:,
+/// mailto:, internal lain) hasilnya None, clipboard lama
+/// tidak ditimpa (forseti). Murni memori: pemanggil hanya
+/// menulis hasil sekali ke clipboard/QR, tanpa jejak
+/// disk/log (skadi), nol proses/renderer/fetch baru.
+pub fn clean_address(url: &str) -> Option<(String, usize)> {
+    let host = clean_address_host(url)?;
+    let share_host = CLEAN_ADDRESS_SHARE_HOSTS
+        .iter()
+        .any(|known| host == *known || host.ends_with(&format!(".{known}")));
+    let (before_fragment, fragment) = match url.find('#') {
+        Some(i) => (&url[..i], Some(&url[i + 1..])),
+        None => (url, None),
+    };
+    let (base, query) = match before_fragment.find('?') {
+        Some(q) => (&before_fragment[..q], Some(&before_fragment[q + 1..])),
+        None => (before_fragment, None),
+    };
+    let mut removed = 0usize;
+    let clean_query = query.map(|query| {
+        let (kept, gone) = clean_param_segments(query, share_host);
+        removed += gone;
+        kept
+    });
+    let clean_fragment = fragment.map(|fragment| {
+        if fragment_is_query_like(fragment) {
+            let (kept, gone) = clean_param_segments(fragment, share_host);
+            removed += gone;
+            kept
+        } else {
+            vec![fragment]
+        }
+    });
     if removed == 0 {
         return Some((url.to_string(), 0));
     }
-    if kept.is_empty() {
-        Some((format!("{base}{fragment}"), removed))
-    } else {
-        Some((format!("{base}?{}{fragment}", kept.join("&")), removed))
+    let mut out = base.to_string();
+    if let Some(kept) = clean_query.filter(|kept| kept.iter().any(|segment| !segment.is_empty())) {
+        out.push('?');
+        out.push_str(&kept.join("&"));
     }
+    if let Some(kept) =
+        clean_fragment.filter(|kept| kept.iter().any(|segment| !segment.is_empty()))
+    {
+        out.push('#');
+        out.push_str(&kept.join("&"));
+    }
+    Some((out, removed))
 }
 
 /// Keadaan menu "Salin alamat bersih" tab aktif: "ok"
@@ -3495,8 +3641,9 @@ fn markdown_link_destination(address: &str) -> String {
 /// Markdown `[judul](alamat bersih)` dari judul dan alamat
 /// tab aktif. Alamat bersih memakai inti clean_address yang
 /// sama dengan menu salin alamat bersih (parameter pelacak
-/// yang dikenal dibuang, parameter lain/urutan/encoding/
-/// fragment dipertahankan; tidak diklaim semua pelacak
+/// yang dikenal dibuang, parameter lain/urutan/encoding
+/// dan fragment bukan query-like dipertahankan; tidak
+/// diklaim semua pelacak
 /// hilang), lalu userinfo dibuang supaya kredensial tidak
 /// ikut terbagikan. Judul dibersihkan clean_copy_title yang
 /// sama (baris baru/tab/kontrol diratakan jadi spasi,
@@ -3650,7 +3797,8 @@ pub enum AllTabsMarkdownError {
 /// Alamat bersih dan escape judul memakai inti yang sama
 /// persis dengan menu salin tautan Markdown tunggal
 /// (parameter pelacak dikenal dibuang, userinfo dibuang,
-/// parameter lain/urutan/encoding/fragment dipertahankan;
+/// parameter lain/urutan/encoding dan fragment bukan
+/// query-like dipertahankan;
 /// bastet), hanya batas judulnya 160 char. Alamat sama
 /// yang muncul di beberapa tab dipertahankan semuanya,
 /// tidak dideduplikasi, karena judul dan konteks tabnya
@@ -3826,13 +3974,13 @@ impl QrCode {
     }
 }
 
-/// Alamat yang masuk QR: alamat bersih terbatas (hathor),
-/// hanya utm_*/fbclid/gclid/msclkid dibuang lewat logika
-/// clean_address yang sama, parameter lain (termasuk
-/// mc_eid/igshid/si/feature) dipertahankan apa adanya.
-/// Hanya http/https berhost; selain itu None.
+/// Alamat yang masuk QR: alamat bersih yang sama persis
+/// dengan menu salin alamat bersih dan Markdown (forseti),
+/// satu inti clean_address dan satu daftar pelacak buat
+/// semua menu, tanpa batas khusus QR. Hanya http/https
+/// berhost; selain itu None.
 pub fn qr_address(url: &str) -> Option<String> {
-    clean_address_inner(url, true).map(|(clean, _)| clean)
+    clean_address(url).map(|(clean, _)| clean)
 }
 
 /// Keadaan menu QR tab aktif: "ok" hanya http/https yang
@@ -10400,15 +10548,139 @@ mod tests {
                 1
             ))
         );
+        // nama ter-encode persen dikenali sesudah decode
+        // tepat satu kali khusus nama (urd, hermod)
         assert_eq!(
             clean_address("https://contoh.id/a?utm%5Fsource=x&b=1"),
-            Some(("https://contoh.id/a?utm%5Fsource=x&b=1".to_string(), 0))
+            Some(("https://contoh.id/a?b=1".to_string(), 1))
         );
-        // '?' dan '&' di dalam fragment bukan query
+        // '?' dan '&' di dalam fragment rute SPA bukan query
         assert_eq!(
             clean_address("https://contoh.id/app#/rute?utm_source=x&b=1"),
             Some(("https://contoh.id/app#/rute?utm_source=x&b=1".to_string(), 0))
         );
+    }
+    #[test]
+    fn salin_alamat_bersih_daftar_pelacak_diperluas() {
+        // nama persis khas vendor (freya) dibuang semua host
+        assert_eq!(
+            clean_address(
+                "https://contoh.id/a?dclid=1&twclid=2&yclid=3&ttclid=4&li_fat_id=5&mc_cid=6&gad_source=7&srsltid=8&mkt_tok=9&vero_id=10&wickedid=11&rb_clickid=12&pk_campaign=13&pk_kwd=14&id=7"
+            ),
+            Some(("https://contoh.id/a?id=7".to_string(), 14))
+        );
+        // hsa_/matomo_/piwik_ hanya sufiks vendor dikenal
+        // (sif); di luar daftar itu dipertahankan
+        assert_eq!(
+            clean_address(
+                "https://contoh.id/a?hsa_acc=1&hsa_cam=2&hsa_grp=3&hsa_ad=4&hsa_src=5&hsa_tgt=6&hsa_kw=7&hsa_mt=8&hsa_net=9&hsa_ver=10&matomo_campaign=11&matomo_kwd=12&matomo_source=13&matomo_medium=14&matomo_content=15&piwik_campaign=16&piwik_kwd=17&b=1"
+            ),
+            Some(("https://contoh.id/a?b=1".to_string(), 17))
+        );
+        // pk_ bukan awalan bebas; nama mirip/berisiko
+        // fungsional dipertahankan persis (sif, freya, hermod)
+        for url in [
+            "https://contoh.id/a?pk_id=1&pk_token=2&pk_user=3",
+            "https://contoh.id/a?hsa_custom=1&matomo_custom=2&piwik_custom=3&hsa=4&xhsa_acc=5",
+            "https://contoh.id/a?_ga=1&_gl=2&igsh=3&s_cid=4&id=5&ref=6&si=7&feature=8",
+            "https://contoh.id/a?utm_=1&utm=2",
+        ] {
+            assert_eq!(
+                clean_address(url),
+                Some((url.to_string(), 0)),
+                "{url}"
+            );
+        }
+        // pengulangan pelacak semua dibuang, termasuk nilai
+        // kosong dan tanpa '='; tanpa '?' menggantung
+        assert_eq!(
+            clean_address("https://contoh.id/a?gclid=&gclid&gclid=x&dclid=y"),
+            Some(("https://contoh.id/a".to_string(), 4))
+        );
+        // huruf besar/kecil nama tidak menghalangi (hermod)
+        assert_eq!(
+            clean_address("https://contoh.id/a?PK_CAMPAIGN=1&Hsa_Cam=2&b=3"),
+            Some(("https://contoh.id/a?b=3".to_string(), 2))
+        );
+    }
+    #[test]
+    fn salin_alamat_bersih_decode_nama_satu_kali() {
+        // decode persen tepat satu kali khusus nama, tidak
+        // peka huruf; nilai/segmen sisa mentah persis (urd)
+        assert_eq!(
+            clean_address("https://contoh.id/a?UTM%5FSOURCE=x&b=%2F%3F"),
+            Some(("https://contoh.id/a?b=%2F%3F".to_string(), 1))
+        );
+        assert_eq!(
+            clean_address("https://contoh.id/a?hsa%5Fcam=x&matomo%5Fkwd=y&b=1"),
+            Some(("https://contoh.id/a?b=1".to_string(), 2))
+        );
+        // nama ter-decode diawali pelacak + '=' ikut dibuang
+        assert_eq!(
+            clean_address("https://contoh.id/a?dclid%3Dabc&b=1"),
+            Some(("https://contoh.id/a?b=1".to_string(), 1))
+        );
+        assert_eq!(
+            clean_address("https://contoh.id/a?dclid%3D=abc&b=1"),
+            Some(("https://contoh.id/a?b=1".to_string(), 1))
+        );
+        // decode ganda dilarang dan persen tidak valid utuh
+        for url in [
+            "https://contoh.id/a?utm%255Fsource=x&b=1",
+            "https://contoh.id/a?utm%zzsource=x&b=1",
+            "https://contoh.id/a?utm%5=x&b=1",
+        ] {
+            assert_eq!(
+                clean_address(url),
+                Some((url.to_string(), 0)),
+                "{url}"
+            );
+        }
+        // pelacak di awal/tengah/akhir query, segmen kosong
+        // dan parameter lain berulang/kosong/tanpa '=' utuh
+        assert_eq!(
+            clean_address("https://contoh.id/a?utm_source=x&&b=&c&b=2&fbclid=y"),
+            Some(("https://contoh.id/a?&b=&c&b=2".to_string(), 2))
+        );
+    }
+    #[test]
+    fn salin_alamat_bersih_fragment_query_like_saja() {
+        // fragment query-like dibersihkan kunci pelacaknya
+        // saja, urutan/encoding sisa persis (surtur)
+        assert_eq!(
+            clean_address("https://contoh.id/a#utm_source=x"),
+            Some(("https://contoh.id/a".to_string(), 1))
+        );
+        assert_eq!(
+            clean_address("https://contoh.id/a#utm_source=x&bagian=2"),
+            Some(("https://contoh.id/a#bagian=2".to_string(), 1))
+        );
+        assert_eq!(
+            clean_address("https://contoh.id/a?b=1#dclid=x&bagian=a%26b%3Dc"),
+            Some(("https://contoh.id/a?b=1#bagian=a%26b%3Dc".to_string(), 1))
+        );
+        // query dan fragment query-like dibersihkan bersama,
+        // jumlah dibuang dijumlahkan
+        assert_eq!(
+            clean_address("https://contoh.id/a?utm_source=x&id=7#fbclid=y&bagian=2"),
+            Some(("https://contoh.id/a?id=7#bagian=2".to_string(), 2))
+        );
+        // fragment biasa, rute SPA, dan malformed utuh persis
+        for url in [
+            "https://contoh.id/a#bagian=2",
+            "https://contoh.id/a#komentar",
+            "https://contoh.id/app#/rute?utm_source=x",
+            "https://contoh.id/app#/rute?bagian=2&utm_source=x",
+            "https://contoh.id/app#rute?utm_source=x",
+            "https://contoh.id/a#bab/2",
+            "https://contoh.id/a#=utm_source",
+        ] {
+            assert_eq!(
+                clean_address(url),
+                Some((url.to_string(), 0)),
+                "{url}"
+            );
+        }
     }
     #[test]
     fn salin_alamat_bersih_si_feature_hanya_host_dikenal() {
@@ -10802,30 +11074,38 @@ mod tests {
         );
     }
     #[test]
-    fn qr_alamat_bersih_terbatas_saja() {
-        // hanya utm_*/fbclid/gclid/msclkid dibuang; parameter
-        // lain apa adanya termasuk mc_eid/igshid yang menu
-        // salin alamat bersih ikut membuang (hathor)
+    fn qr_alamat_bersih_sama_persis_salin_bersih() {
+        // QR memakai daftar pelacak yang sama persis dengan
+        // menu salin alamat bersih dan Markdown (forseti):
+        // hasil dan jumlah dibuang identik buat alamat sama
+        for url in [
+            "https://contoh.id/a?utm_source=x&id=7&fbclid=a&gclid=b&msclkid=c&mc_eid=d&igshid=e&utm_medium=s#komentar",
+            "https://contoh.id/a?dclid=1&twclid=2&ttclid=3&hsa_cam=4&matomo_kwd=5&piwik_kwd=6&pk_campaign=7&id=8",
+            "https://www.youtube.com/watch?v=abc&si=xyz&feature=share",
+            "https://contoh.id/a?utm%5Fsource=x&b=1#fbclid=y&bagian=2",
+            "https://contoh.id/app#/rute?utm_source=x&b=1",
+        ] {
+            let (clean, _) = clean_address(url).unwrap();
+            assert_eq!(qr_address(url), Some(clean), "{url}");
+        }
         assert_eq!(
             qr_address(
-                "https://contoh.id/a?utm_source=x&id=7&fbclid=a&gclid=b&msclkid=c&mc_eid=d&igshid=e&utm_medium=s#komentar"
+                "https://contoh.id/a?utm_source=x&id=7&fbclid=a&mc_eid=d&igshid=e#komentar"
             ),
-            Some("https://contoh.id/a?id=7&mc_eid=d&igshid=e#komentar".to_string())
-        );
-        // si/feature di host video dikenal tetap dipertahankan
-        // di QR, beda dengan menu salin alamat bersih
-        assert_eq!(
-            qr_address("https://www.youtube.com/watch?v=abc&si=xyz&feature=share"),
-            Some("https://www.youtube.com/watch?v=abc&si=xyz&feature=share".to_string())
+            Some("https://contoh.id/a?id=7#komentar".to_string())
         );
         // urutan, encoding mentah, nilai kosong, fragment rute
         assert_eq!(
             qr_address("https://contoh.id/cari?q=kopi+susu%20gula&b=&utm_term=x#/bab/2"),
             Some("https://contoh.id/cari?q=kopi+susu%20gula&b=#/bab/2".to_string())
         );
-        // semua pelacak habis: tidak menyisakan '?'
+        // semua pelacak habis: tidak menyisakan '?' atau '#'
         assert_eq!(
             qr_address("https://contoh.id/a?utm_campaign=promo&fbclid=abc"),
+            Some("https://contoh.id/a".to_string())
+        );
+        assert_eq!(
+            qr_address("https://contoh.id/a#utm_source=x"),
             Some("https://contoh.id/a".to_string())
         );
         for url in [
@@ -10885,11 +11165,16 @@ mod tests {
     #[test]
     fn qr_encoder_vektor_dikenal_dan_struktur() {
         // vektor matriks penuh yang sudah dicek silang ke
-        // encoder QR independen dan ter-decode balik persis
-        let (clean, code) =
+        // encoder QR independen dan ter-decode balik persis;
+        // di-encode sebagai byte mentah karena alamat QR
+        // sekarang dibersihkan sama persis salin bersih
+        // (si di host video ikut dibuang, forseti)
+        let (clean, _) =
             qr_encode_address("https://www.youtube.com/watch?v=abc&si=xyz")
                 .expect("alamat sah");
-        assert_eq!(clean, "https://www.youtube.com/watch?v=abc&si=xyz");
+        assert_eq!(clean, "https://www.youtube.com/watch?v=abc");
+        let code = qr_encode_bytes(b"https://www.youtube.com/watch?v=abc&si=xyz")
+            .expect("byte sah");
         assert_eq!(code.version, 3);
         assert_eq!(code.size, 29);
         let expected = [
