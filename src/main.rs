@@ -2327,7 +2327,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                     let log = local_dir().join("debug.log");
                     let _ = std::fs::write(
                         &log,
-                        format!("gagal buat webview tab {id} url {url}: {e}\n"),
+                        format!("gagal buat webview tab {id} url {}: {e}\n", display_url(url)),
                     );
                     (None, ctx_owned, data_dir)
                 }
@@ -2977,7 +2977,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 .and_then(|view| view.url().ok())
                 .unwrap_or_else(|| tab.url.clone());
             let Some(url) = copyable_address(&candidate) else { return };
-            if native::copy_to_clipboard(self.hwnd, url) {
+            if native::copy_to_clipboard(self.hwnd, &url) {
                 native::show_toast(
                     self.hwnd,
                     if self.store.settings.lang == "en" {
@@ -5945,6 +5945,28 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                         "Sumber tidak tersedia"
                     },
                 );
+                return;
+            }
+            // Enter tanpa suntingan pada tampilan bersih
+            // (kata sandi tersembunyi) memuat ulang alamat
+            // tersimpan utuh, bukan menavigasi ke teks
+            // tampilan yang kehilangan kredensial (uzume).
+            // Tab tidur dibangunkan dengan alamat tersimpan
+            // yang sama, tidak ditimpa teks tampilan.
+            let unchanged = self.tabs.get(self.active).is_some_and(|tab| {
+                unchanged_display_enter(input, &tab.url, self.store.settings.always_punycode)
+            });
+            if unchanged {
+                self.close_panel();
+                if self.tabs[self.active].view.is_some() {
+                    self.reload_active(false);
+                    if let Some(view) = &self.tabs[self.active].view {
+                        let _ = view.focus();
+                    }
+                } else {
+                    let index = self.active;
+                    self.activate(window, index, w, h);
+                }
                 return;
             }
             let url = normalize_input_with(input, &self.store.settings.search_engine);

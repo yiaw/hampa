@@ -700,7 +700,9 @@ pub fn filter_bookmarks(bookmarks: &[(&str, &str)], query: &str) -> Vec<usize> {
         let host_fold = host_of(url)
             .map(|h| fold_bookmark_search_text(&h))
             .unwrap_or_default();
-        let url_fold = fold_bookmark_search_text(url);
+        // Kata sandi userinfo tidak ikut dicari: mengetiknya
+        // tidak boleh menemukan entri ini.
+        let url_fold = fold_bookmark_search_text(&strip_url_password(url));
         let alias_fold = fold_bookmark_search_text(&idn_search_alias(url));
         if tokens.iter().all(|t| {
             title_fold.contains(t.as_str())
@@ -1037,7 +1039,9 @@ pub fn filter_history(entries: &[(&str, &str)], query: &str) -> HistorySearch {
         let host_fold = host_of(url)
             .map(|h| fold_bookmark_search_text(&h))
             .unwrap_or_default();
-        let url_fold = fold_bookmark_search_text(url);
+        // Kata sandi userinfo tidak ikut dicari: mengetiknya
+        // tidak boleh menemukan entri ini.
+        let url_fold = fold_bookmark_search_text(&strip_url_password(url));
         let alias_fold = fold_bookmark_search_text(&idn_search_alias(url));
         if tokens.iter().all(|t| {
             title_fold.contains(t.as_str())
@@ -1322,7 +1326,9 @@ pub fn filter_reading_list(
         let host_fold = host_of(url)
             .map(|h| fold_bookmark_search_text(&h))
             .unwrap_or_default();
-        let url_fold = fold_bookmark_search_text(url);
+        // Kata sandi userinfo tidak ikut dicari: mengetiknya
+        // tidak boleh menemukan entri ini.
+        let url_fold = fold_bookmark_search_text(&strip_url_password(url));
         let alias_fold = fold_bookmark_search_text(&idn_search_alias(url));
         if tokens.iter().all(|t| {
             title_fold.contains(t.as_str())
@@ -2338,6 +2344,67 @@ pub fn canonicalize_stored_url(url: &str) -> String {
     }
 }
 
+/// Nama pengguna dari userinfo authority yang boleh tampil:
+/// bagian sebelum ':' pertama, persis seperti tersimpan
+/// (persen-encoding tidak didekode, jadi %40/%3A tidak bisa
+/// menyamar jadi pemisah). Nama kosong (":sandi@host",
+/// "@host") tidak menampilkan userinfo sama sekali (hodr).
+fn display_username(userinfo: &str) -> Option<&str> {
+    let name = userinfo.split(':').next().unwrap_or("");
+    (!name.is_empty()).then_some(name)
+}
+
+/// Buang kata sandi dari userinfo alamat ber-authority
+/// ("skema://nama:sandi@host/..." jadi
+/// "skema://nama@host/..."), nama pengguna dipertahankan
+/// persis seperti tersimpan. '@' terakhir sebelum host
+/// adalah pemisah userinfo (baldur), jadi kata sandi yang
+/// mengandung '@' ikut terbuang utuh. Alamat tanpa kata
+/// sandi, tanpa authority, atau skemanya tidak berbentuk
+/// skema sah dikembalikan apa adanya tanpa alokasi.
+/// Alamat tersimpan/yang dibuka tidak pernah diubah fungsi
+/// ini; ini hanya proyeksi tampilan dan salinan (frigg).
+fn strip_url_password(url: &str) -> std::borrow::Cow<'_, str> {
+    use std::borrow::Cow;
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return Cow::Borrowed(url);
+    };
+    let scheme_ok = scheme
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic())
+        && scheme
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
+    if !scheme_ok {
+        return Cow::Borrowed(url);
+    }
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(authority_end);
+    let Some((userinfo, hostport)) = authority.rsplit_once('@') else {
+        return Cow::Borrowed(url);
+    };
+    if !userinfo.contains(':') && !userinfo.is_empty() {
+        return Cow::Borrowed(url); // hanya nama, tidak ada sandi
+    }
+    match display_username(userinfo) {
+        Some(name) => Cow::Owned(format!("{scheme}://{name}@{hostport}{tail}")),
+        None => Cow::Owned(format!("{scheme}://{hostport}{tail}")),
+    }
+}
+
+/// Enter di bilah alamat dengan teks persis tampilan bersih
+/// alamat tab aktif (kata sandi tersembunyi, atau host IDN
+/// tampil unicode) berarti muat ulang alamat tersimpan,
+/// bukan navigasi ke teks tampilan yang kehilangan
+/// kredensial (uzume). Teks yang disunting sedikit saja
+/// bukan ini: navigasi membuka persis hasil suntingan
+/// tanpa membawa kata sandi lama.
+pub fn unchanged_display_enter(input: &str, stored_url: &str, always_punycode: bool) -> bool {
+    let shown = display_url_with(stored_url, always_punycode);
+    shown != stored_url.trim() && input.trim() == shown
+}
+
 /// Alamat yang boleh ditampilkan di address bar. Data URL internal
 /// (hasil load_html home) tidak pernah ditampilkan apa adanya.
 pub fn display_url(url: &str) -> String {
@@ -2346,9 +2413,14 @@ pub fn display_url(url: &str) -> String {
 
 /// display_url dengan sakelar selalu-punycode profil
 /// aktif. Host IDN aman tampil unicode, host ragu tetap
-/// xn-- per label; skema, userinfo, port, path, query,
-/// dan fragment tidak pernah diubah. view-source:
-/// membungkus http/https ikut aturan yang sama.
+/// xn-- per label; skema, port, path, query, dan fragment
+/// tidak pernah diubah. Kata sandi di userinfo tidak
+/// pernah tampil di permukaan mana pun (frigg, hodr):
+/// nama pengguna tampil apa adanya tanpa placeholder,
+/// nama kosong tidak menampilkan userinfo. Berlaku juga
+/// skema ber-authority selain http/https (ftp, ws, wss,
+/// file berhost) dan view-source: beruserinfo. Alamat
+/// tersimpan/yang dibuka tidak berubah.
 pub fn display_url_with(url: &str, always_punycode: bool) -> String {
     let u = url.trim();
     if u.is_empty()
@@ -2364,13 +2436,13 @@ pub fn display_url_with(url: &str, always_punycode: bool) -> String {
         if is_http_url(inner) {
             return format!("view-source:{}", display_url_with(inner, always_punycode));
         }
-        return u.to_string();
+        return format!("view-source:{}", strip_url_password(inner));
     }
     let Some((scheme, rest)) = u.split_once("://") else {
         return u.to_string();
     };
     if !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")) {
-        return u.to_string();
+        return strip_url_password(u).into_owned();
     }
     let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let (authority, tail) = rest.split_at(authority_end);
@@ -2378,8 +2450,12 @@ pub fn display_url_with(url: &str, always_punycode: bool) -> String {
         Some((user, hp)) => (Some(user), hp),
         None => (None, authority),
     };
+    // Nama pengguna yang boleh tampil; None berarti tidak
+    // ada userinfo tampil (tidak ada, atau nama kosong).
+    let username = userinfo.and_then(display_username);
     if hostport.starts_with('[') {
-        return u.to_string(); // IPv6 berkurung, bukan IDN
+        // IPv6 berkurung, bukan IDN; kata sandi tetap dibuang.
+        return strip_url_password(u).into_owned();
     }
     let (host, port) = match hostport.rsplit_once(':') {
         Some((h, p)) if !h.contains(':') => (h, Some(p)),
@@ -2390,7 +2466,9 @@ pub fn display_url_with(url: &str, always_punycode: bool) -> String {
             .split('.')
             .any(|l| l.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("xn--")));
     if !needs_display {
-        return u.to_string();
+        // Host biasa tampil apa adanya, kecuali kata sandi
+        // userinfo yang wajib dibuang dari tampilan.
+        return strip_url_password(u).into_owned();
     }
     let (core, trailing_dot) =
         match host.strip_suffix(['.', '\u{3002}', '\u{ff0e}', '\u{ff61}']) {
@@ -2398,20 +2476,21 @@ pub fn display_url_with(url: &str, always_punycode: bool) -> String {
             None => (host, false),
         };
     if core.is_empty() {
-        return u.to_string();
+        return strip_url_password(u).into_owned();
     }
     let mut labels = Vec::new();
     for label in core.split(['.', '\u{3002}', '\u{ff0e}', '\u{ff61}']) {
         if label.is_empty() {
-            return u.to_string(); // host rusak, tampil apa adanya
+            // Host rusak tampil apa adanya, kata sandi tetap dibuang.
+            return strip_url_password(u).into_owned();
         }
         labels.push(idn_display_label(label, always_punycode));
     }
     let mut out = String::with_capacity(u.len());
     out.push_str(scheme);
     out.push_str("://");
-    if let Some(user) = userinfo {
-        out.push_str(user);
+    if let Some(name) = username {
+        out.push_str(name);
         out.push('@');
     }
     out.push_str(&labels.join("."));
@@ -2575,7 +2654,8 @@ fn suggestion_rank(query: &str, title: &str, url: &str) -> Option<u8> {
     // URL tanpa skema mengandung: path/query/fragmen, juga
     // ketikan host+path utuh seperti "example.com/halaman".
     // Skema sendiri tidak ikut, "https" tidak cocok semua.
-    let rest = url.split("://").nth(1).unwrap_or("");
+    let clean = strip_url_password(url);
+    let rest = clean.split("://").nth(1).unwrap_or("");
     if rest.to_ascii_lowercase().contains(q) {
         return Some(4);
     }
@@ -2741,7 +2821,9 @@ pub fn filter_open_tabs(
             let host_fold = host_of(url)
                 .map(|h| fold_bookmark_search_text(&h))
                 .unwrap_or_default();
-            let url_fold = fold_bookmark_search_text(url);
+            // Kata sandi userinfo tidak ikut dicari: mengetiknya
+        // tidak boleh menemukan entri ini.
+        let url_fold = fold_bookmark_search_text(&strip_url_password(url));
             let alias_fold =
                 fold_bookmark_search_text(&idn_search_alias(url));
             // Judul kosong tampil host+path; bentuk tampil
@@ -4238,18 +4320,22 @@ pub fn can_history_nav_tab(url: &str, has_view: bool) -> bool {
 }
 
 /// Alamat yang boleh disalin ke clipboard (Ctrl+Shift+C/menu,
-/// Athena/Set): hanya URL committed http/https/file, dikembalikan
-/// persis apa adanya. Beranda native, about:blank, dan URL
-/// internal lain (hampa:, about:, data:, javascript:, dst)
-/// menghasilkan None, jadi clipboard lama tidak ditimpa.
-/// Jenis tab tidak diperiksa di sini: tab privat dan sekali
-/// pakai boleh disalin karena tindakan sadar user, dan salin
+/// Athena/Set): hanya URL committed http/https/file, persis
+/// apa adanya kecuali kata sandi di userinfo yang tidak
+/// pernah ikut tersalin (khonsu: clipboard bisa dibaca
+/// aplikasi lain dan riwayat clipboard); nama pengguna
+/// yang memang tampil di bilah alamat dipertahankan.
+/// Beranda native, about:blank, dan URL internal lain
+/// (hampa:, about:, data:, javascript:, dst) menghasilkan
+/// None, jadi clipboard lama tidak ditimpa. Jenis tab
+/// tidak diperiksa di sini: tab privat dan sekali pakai
+/// boleh disalin karena tindakan sadar user, dan salin
 /// sendiri tidak menulis URL ke riwayat, sesi, atau log.
-pub fn copyable_address(url: &str) -> Option<&str> {
+pub fn copyable_address(url: &str) -> Option<String> {
     let ada_isi = (url.starts_with("http://") && url.len() > "http://".len())
         || (url.starts_with("https://") && url.len() > "https://".len())
         || (url.starts_with("file:") && url.len() > "file:".len());
-    ada_isi.then_some(url)
+    ada_isi.then(|| strip_url_password(url).into_owned())
 }
 
 /// Batas judul pada salinan judul+alamat, dalam char.
@@ -4328,8 +4414,9 @@ fn clean_copy_title_capped(title: &str, max_chars: usize) -> String {
 }
 
 /// Teks salinan menu "Salin judul dan alamat": dua baris,
-/// judul bersih lalu alamat persis apa adanya (termasuk
-/// query/fragment, karena klik eksplisit user). Judul
+/// judul bersih lalu alamat apa adanya termasuk
+/// query/fragment (klik eksplisit user), kecuali kata
+/// sandi userinfo yang tidak pernah ikut tersalin. Judul
 /// kosong/spasi saja menghasilkan alamat saja satu baris,
 /// tanpa teks pengganti. Alamat yang tidak boleh disalin
 /// (copyable_address None: beranda, about:, data:,
@@ -4607,7 +4694,10 @@ pub fn clean_address(url: &str) -> Option<(String, usize)> {
         }
     });
     if removed == 0 {
-        return Some((url.to_string(), 0));
+        // Salinan bersih dan QR adalah permukaan berbagi:
+        // seluruh userinfo dibuang, bukan hanya kata sandi
+        // (khonsu), sama seperti tautan Markdown.
+        return Some((strip_address_userinfo(url), 0));
     }
     let mut out = base.to_string();
     if let Some(kept) = clean_query.filter(|kept| kept.iter().any(|segment| !segment.is_empty())) {
@@ -4620,7 +4710,7 @@ pub fn clean_address(url: &str) -> Option<(String, usize)> {
         out.push('#');
         out.push_str(&kept.join("&"));
     }
-    Some((out, removed))
+    Some((strip_address_userinfo(&out), removed))
 }
 
 /// Keadaan menu "Salin alamat bersih" tab aktif: "ok"
@@ -4652,8 +4742,9 @@ pub fn clean_address_toast(removed: usize, en: bool) -> String {
 }
 
 /// Buang userinfo (nama pengguna dan kata sandi) dari
-/// alamat http/https supaya tautan Markdown yang dibagikan
-/// tidak ikut membocorkan kredensial (hermod, sigyn).
+/// alamat http/https supaya salinan bersih, QR, dan tautan
+/// Markdown yang dibagikan tidak ikut membocorkan
+/// kredensial (hermod, sigyn, khonsu).
 /// Bagian lain alamat tidak disentuh sama sekali.
 fn strip_address_userinfo(url: &str) -> String {
     let Some(scheme_end) = url.find("://") else {
@@ -6137,10 +6228,13 @@ pub fn export_bookmarks_html(bookmarks: &[(String, String)], add_date: u64) -> S
         "<!DOCTYPE NETSCAPE-Bookmark-file-1>\n<META HTTP-EQUIV=\"Content-Type\" CONTENT=\"text/html; charset=UTF-8\">\n<TITLE>Bookmarks</TITLE>\n<H1>Bookmarks</H1>\n<DL><p>\n",
     );
     for (title, url) in bookmarks {
-        let label = if title.trim().is_empty() { url.as_str() } else { title.as_str() };
+        // Kata sandi userinfo tidak pernah masuk berkas
+        // ekspor; data tersimpan tidak diubah.
+        let clean = strip_url_password(url);
+        let label = if title.trim().is_empty() { clean.as_ref() } else { title.as_str() };
         out.push_str(&format!(
             "    <DT><A HREF=\"{}\" ADD_DATE=\"{add_date}\">{}</A>\n",
-            escape_html(url),
+            escape_html(&clean),
             escape_html(label)
         ));
     }
@@ -6171,10 +6265,11 @@ pub fn export_history_html(entries: &[(&str, &str, u64)]) -> String {
         "<!DOCTYPE NETSCAPE-Bookmark-file-1>\n<META HTTP-EQUIV=\"Content-Type\" CONTENT=\"text/html; charset=UTF-8\">\n<TITLE>History</TITLE>\n<H1>History</H1>\n<DL><p>\n",
     );
     for (title, url, at_unix) in entries {
-        let label = if title.trim().is_empty() { url } else { title };
+        let clean = strip_url_password(url);
+        let label = if title.trim().is_empty() { clean.as_ref() } else { title };
         out.push_str(&format!(
             "    <DT><A HREF=\"{}\" ADD_DATE=\"{at_unix}\">{}</A>\n",
-            escape_html(url),
+            escape_html(&clean),
             escape_html(label)
         ));
     }
@@ -9527,6 +9622,109 @@ mod tests {
     }
 
     #[test]
+    fn display_url_kata_sandi_tidak_pernah_tampil() {
+        // Nama tampil apa adanya tanpa placeholder, kata
+        // sandi hilang seluruhnya (frigg, hodr); alamat
+        // tersimpan tidak diubah fungsi tampilan ini.
+        for (tersimpan, tampil) in [
+            ("https://nama:sandi@contoh.id/", "https://nama@contoh.id/"),
+            ("https://nama@contoh.id/", "https://nama@contoh.id/"),
+            ("https://nama:@contoh.id/", "https://nama@contoh.id/"),
+            ("https://:sandi@contoh.id/", "https://contoh.id/"),
+            ("https://@contoh.id/", "https://contoh.id/"),
+            // '@' terakhir pemisah userinfo: sandi ber-'@'
+            // ikut terbuang utuh (baldur).
+            ("https://nama:sa@ndi@contoh.id/x?y=1#z", "https://nama@contoh.id/x?y=1#z"),
+            // Persen-encoding nama tidak didekode: %40/%3A
+            // tidak menyamar jadi pemisah.
+            ("https://na%40ma%3Ax:sandi@contoh.id/", "https://na%40ma%3Ax@contoh.id/"),
+            ("https://nama:sandi@[2001:db8::1]:8443/a", "https://nama@[2001:db8::1]:8443/a"),
+            ("https://nama@[::1]/", "https://nama@[::1]/"),
+            (
+                "view-source:https://nama:sandi@contoh.id/",
+                "view-source:https://nama@contoh.id/",
+            ),
+            // Skema ber-authority selain http/https ikut bersih.
+            ("ftp://nama:sandi@contoh.id/berkas", "ftp://nama@contoh.id/berkas"),
+            ("wss://nama:sandi@contoh.id/socket", "wss://nama@contoh.id/socket"),
+            (
+                "view-source:ftp://nama:sandi@contoh.id/",
+                "view-source:ftp://nama@contoh.id/",
+            ),
+            // Tanpa authority tidak berubah.
+            ("mailto:nama@contoh.id", "mailto:nama@contoh.id"),
+            ("file:///C:/dokumen/a.html", "file:///C:/dokumen/a.html"),
+            // '@' dan ':' di path/query/fragment bukan userinfo.
+            (
+                "https://contoh.id/@nama:halaman?u=a:b@c#d:e@f",
+                "https://contoh.id/@nama:halaman?u=a:b@c#d:e@f",
+            ),
+            ("https://contoh.id/", "https://contoh.id/"),
+        ] {
+            assert_eq!(display_url(tersimpan), tampil, "{tersimpan}");
+            assert!(!display_url(tersimpan).contains("sandi"), "{tersimpan}");
+        }
+        // Host IDN beruserinfo: unicode aman + nama@ tetap,
+        // sandi hilang; selalu-punycode tetap xn--.
+        assert_eq!(
+            display_url("https://nama:sandi@xn--mnchen-3ya.de/"),
+            "https://nama@münchen.de/"
+        );
+        assert_eq!(
+            display_url_with("https://nama:sandi@xn--mnchen-3ya.de/", true),
+            "https://nama@xn--mnchen-3ya.de/"
+        );
+        // Enter persis tampilan bersih = muat ulang alamat
+        // tersimpan; suntingan apa pun bukan (uzume).
+        let tersimpan = "https://nama:sandi@contoh.id/a";
+        assert!(unchanged_display_enter("https://nama@contoh.id/a", tersimpan, false));
+        assert!(unchanged_display_enter("  https://nama@contoh.id/a  ", tersimpan, false));
+        assert!(!unchanged_display_enter("https://nama@contoh.id/b", tersimpan, false));
+        assert!(!unchanged_display_enter(tersimpan, tersimpan, false));
+        assert!(!unchanged_display_enter(
+            "https://contoh.id/",
+            "https://contoh.id/",
+            false
+        ));
+        // Salin alamat/judul: sandi tidak ikut, nama tetap;
+        // salin bersih/QR/Markdown: seluruh userinfo hilang
+        // (khonsu).
+        assert_eq!(
+            copyable_address(tersimpan),
+            Some("https://nama@contoh.id/a".to_string())
+        );
+        assert_eq!(
+            copy_title_address_text("Judul", tersimpan),
+            Some("Judul\nhttps://nama@contoh.id/a".to_string())
+        );
+        assert_eq!(
+            clean_address("https://nama:sandi@contoh.id/a?utm_source=x&b=1"),
+            Some(("https://contoh.id/a?b=1".to_string(), 1))
+        );
+        assert_eq!(
+            qr_address(tersimpan),
+            Some("https://contoh.id/a".to_string())
+        );
+        assert_eq!(
+            markdown_link_text("Judul", tersimpan),
+            Some("[Judul](https://contoh.id/a)".to_string())
+        );
+        // Ekspor tidak membawa kata sandi.
+        let ekspor = export_history_html(&[("", tersimpan, 1)]);
+        assert!(!ekspor.contains("sandi"), "{ekspor}");
+        assert!(ekspor.contains("https://nama@contoh.id/a"), "{ekspor}");
+        let ekspor = export_bookmarks_html(&[(String::new(), tersimpan.to_string())], 1);
+        assert!(!ekspor.contains("sandi"), "{ekspor}");
+        // Mengetik kata sandi tidak menemukan entri lewat
+        // saring riwayat/bookmark maupun saran alamat.
+        assert_eq!(filter_history(&[("Judul", tersimpan)], "sandi").total, 0);
+        assert!(filter_bookmarks(&[("Judul", tersimpan)], "sandi").is_empty());
+        assert!(address_suggestions("sandi", &[], &[("Judul", tersimpan, 1)], 5).is_empty());
+        // Nama pengguna tetap bisa dicari.
+        assert_eq!(filter_history(&[("Judul", tersimpan)], "nama").total, 1);
+    }
+
+    #[test]
     fn display_idn_unicode_hanya_bila_aman_homograf() {
         // IDN aman tampil unicode; yang disimpan/dibuka
         // tetap kanonis xn-- (display hanya lapisan baca).
@@ -9597,8 +9795,9 @@ mod tests {
                 "view-source:https://münchen.de/",
             ),
             (
+                // Nama pengguna tampil, kata sandi tidak pernah.
                 "https://user:pass@xn--mnchen-3ya.de/",
-                "https://user:pass@münchen.de/",
+                "https://user@münchen.de/",
             ),
         ] {
             assert_eq!(display_url(kanonis), tampil, "{kanonis}");
@@ -9658,7 +9857,7 @@ mod tests {
         // Salin alamat tetap kanonis, bukan tampilan.
         assert_eq!(
             copyable_address("https://xn--mnchen-3ya.de/"),
-            Some("https://xn--mnchen-3ya.de/")
+            Some("https://xn--mnchen-3ya.de/".to_string())
         );
         assert_eq!(
             canonicalize_stored_url("https://münchen.de/x?y=ü"),
@@ -11988,10 +12187,10 @@ mod tests {
         // URL nyata dikembalikan persis, termasuk query/fragment
         assert_eq!(
             copyable_address("https://contoh.id/a?b=1#c"),
-            Some("https://contoh.id/a?b=1#c")
+            Some("https://contoh.id/a?b=1#c".to_string())
         );
-        assert_eq!(copyable_address("http://localhost:8080/x"), Some("http://localhost:8080/x"));
-        assert_eq!(copyable_address("file:///C:/dokumen/a.html"), Some("file:///C:/dokumen/a.html"));
+        assert_eq!(copyable_address("http://localhost:8080/x"), Some("http://localhost:8080/x".to_string()));
+        assert_eq!(copyable_address("file:///C:/dokumen/a.html"), Some("file:///C:/dokumen/a.html".to_string()));
         // beranda native dan URL internal tidak menyalin apa-apa,
         // clipboard lama tidak ditimpa
         assert_eq!(copyable_address(HOME_URL), None);
@@ -12233,8 +12432,9 @@ mod tests {
             Some(("https://youtu.be/abc".to_string(), 1))
         );
         assert_eq!(
+            // Salinan bersih membuang seluruh userinfo.
             clean_address("https://user@music.youtube.com:8443/watch?v=abc&si=xyz"),
-            Some(("https://user@music.youtube.com:8443/watch?v=abc".to_string(), 1))
+            Some(("https://music.youtube.com:8443/watch?v=abc".to_string(), 1))
         );
         // host biasa: si/feature bisa isi sah, dipertahankan
         assert_eq!(
