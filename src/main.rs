@@ -24,7 +24,7 @@ mod app {
     use hampa::logic::*;
     use hampa::store::*;
     use serde_json::Value;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
     use tao::dpi::{LogicalPosition, LogicalSize};
     use tao::event::{Event, WindowEvent};
@@ -363,12 +363,287 @@ mod app {
             .unwrap_or_else(|| PathBuf::from("."));
         base.join("Hampa")
     }
+    /// Waktu mulai proses ini sendiri sebagai FILETIME
+    /// pembuatan proses, dibaca sekali lalu disimpan. Nol bila
+    /// tidak terbaca: penanda kepemilikan tidak ditulis dan
+    /// folder sekali pakai instans ini mengikuti aturan lama
+    /// 24 jam, bukan ditebak.
+    fn own_process_started() -> u64 {
+        static STARTED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        *STARTED.get_or_init(|| unsafe {
+            use windows_sys::Win32::Foundation::FILETIME;
+            use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+            let mut creation: FILETIME = std::mem::zeroed();
+            let mut exit: FILETIME = std::mem::zeroed();
+            let mut kernel: FILETIME = std::mem::zeroed();
+            let mut user: FILETIME = std::mem::zeroed();
+            if GetProcessTimes(
+                GetCurrentProcess(),
+                &mut creation,
+                &mut exit,
+                &mut kernel,
+                &mut user,
+            ) == 0
+            {
+                return 0;
+            }
+            ((creation.dwHighDateTime as u64) << 32) | creation.dwLowDateTime as u64
+        })
+    }
+
+    /// Identitas instans acak buat penanda kepemilikan folder
+    /// sekali pakai, dibuat sekali per proses. Ini pembeda
+    /// instans, bukan rahasia: yang membuktikan kepemilikan
+    /// adalah pasangan nomor proses + waktu mulai proses di
+    /// penanda yang sama.
+    fn own_instance_id() -> &'static str {
+        static INSTANCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        INSTANCE.get_or_init(|| {
+            fn mix(mut x: u64) -> u64 {
+                x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                x ^ (x >> 31)
+            }
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0);
+            let seed = mix(
+                (std::process::id() as u64) ^ own_process_started().rotate_left(17) ^ nanos,
+            );
+            format!("{:016x}{:016x}", seed, mix(seed ^ nanos.rotate_left(31)))
+        })
+    }
+
+    /// Keadaan proses pemilik penanda folder sekali pakai
+    /// instans lain. Pemilik terbukti mati bila nomor prosesnya
+    /// sudah tidak ada, prosesnya sudah keluar, atau nomor
+    /// proses itu sekarang dipakai proses lain dengan waktu
+    /// mulai berbeda. Semua kegagalan pemeriksaan lain berarti
+    /// tidak bisa dipastikan dan foldernya ditahan.
+    fn disposable_owner_state(marker: &DisposableOwnerMarker) -> DisposableOwnerState {
+        use windows_sys::Win32::Foundation::{
+            CloseHandle, GetLastError, ERROR_INVALID_PARAMETER, FILETIME, STILL_ACTIVE,
+        };
+        use windows_sys::Win32::System::Threading::{
+            GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, marker.pid);
+            if handle.is_null() {
+                // Nomor proses yang tidak ada sama sekali
+                // ditolak ERROR_INVALID_PARAMETER; penolakan
+                // lain (mis. akses ditolak) berarti prosesnya
+                // mungkin ada, jadi jangan disimpulkan mati.
+                return if GetLastError() == ERROR_INVALID_PARAMETER {
+                    DisposableOwnerState::Dead
+                } else {
+                    DisposableOwnerState::Unknown
+                };
+            }
+            let mut creation: FILETIME = std::mem::zeroed();
+            let mut exit: FILETIME = std::mem::zeroed();
+            let mut kernel: FILETIME = std::mem::zeroed();
+            let mut user: FILETIME = std::mem::zeroed();
+            let times_ok =
+                GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user) != 0;
+            let mut exit_code: u32 = 0;
+            let exit_ok = GetExitCodeProcess(handle, &mut exit_code) != 0;
+            CloseHandle(handle);
+            if !times_ok || !exit_ok {
+                return DisposableOwnerState::Unknown;
+            }
+            if exit_code != STILL_ACTIVE as u32 {
+                return DisposableOwnerState::Dead;
+            }
+            let started =
+                ((creation.dwHighDateTime as u64) << 32) | creation.dwLowDateTime as u64;
+            if started != marker.process_started {
+                DisposableOwnerState::Dead
+            } else {
+                DisposableOwnerState::Alive
+            }
+        }
+    }
+
+    /// Baca penanda kepemilikan di satu folder sekali pakai.
+    /// Penanda yang bukan berkas biasa, terlalu besar, tidak
+    /// terbaca, atau isinya tidak persis bentuk yang sah
+    /// diperlakukan rusak, bukan bukti pemilik mati.
+    fn read_disposable_owner_marker(
+        dir: &Path,
+    ) -> (DisposableMarkerState, Option<DisposableOwnerMarker>) {
+        let path = dir.join(DISPOSABLE_OWNER_MARKER_FILE);
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            return (DisposableMarkerState::Missing, None);
+        };
+        if !meta.is_file() || meta.len() > DISPOSABLE_OWNER_MARKER_MAX_BYTES {
+            return (DisposableMarkerState::Corrupt, None);
+        }
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            return (DisposableMarkerState::Corrupt, None);
+        };
+        match parse_disposable_owner_marker(&text) {
+            Some(marker) => {
+                let state = if marker.pid == std::process::id()
+                    && marker.process_started == own_process_started()
+                {
+                    DisposableMarkerState::Own
+                } else {
+                    DisposableMarkerState::Foreign
+                };
+                (state, Some(marker))
+            }
+            None => (DisposableMarkerState::Corrupt, None),
+        }
+    }
+
+    /// Tulis penanda kepemilikan instans ini ke folder sekali
+    /// pakai yang baru dibuat, lewat berkas sementara lalu
+    /// diganti nama, sebelum folder dipakai mesin web.
+    /// Kegagalan menulis tidak menggagalkan tab: foldernya
+    /// tanpa penanda dan mengikuti aturan lama 24 jam.
+    fn write_disposable_owner_marker(dir: &Path) {
+        use std::io::Write;
+        let marker = DisposableOwnerMarker {
+            instance: own_instance_id().to_string(),
+            pid: std::process::id(),
+            process_started: own_process_started(),
+        };
+        if marker.process_started == 0 {
+            return;
+        }
+        let tmp = dir.join(format!(".hampa-owner.tmp-{}", marker.pid));
+        let _ = std::fs::remove_file(&tmp);
+        let Ok(mut file) = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        else {
+            return;
+        };
+        if file
+            .write_all(format_disposable_owner_marker(&marker).as_bytes())
+            .is_err()
+        {
+            drop(file);
+            let _ = std::fs::remove_file(&tmp);
+            return;
+        }
+        drop(file);
+        let dest = dir.join(DISPOSABLE_OWNER_MARKER_FILE);
+        let _ = std::fs::remove_file(&dest);
+        if std::fs::rename(&tmp, &dest).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+
+    /// Ambil folder data buat satu tab sekali pakai. Folder
+    /// yang sudah ada hanya dipakai ulang bila penandanya milik
+    /// instans ini sendiri; folder milik instans lain (hidup,
+    /// mati, atau tidak bisa dipastikan), folder lama tanpa
+    /// penanda, dan symlink tidak pernah dipakai bersama,
+    /// melainkan dilewati ke nama berikutnya, jadi dua instans
+    /// dengan nomor tab yang sama tidak berbagi folder dan tab
+    /// baru tidak mewarisi isi folder yatim. Tab tidur yang
+    /// bangun memakai ulang foldernya sendiri lewat `reuse`.
+    fn claim_disposable_folder(id: u64, reuse: Option<PathBuf>) -> PathBuf {
+        let root = profile_local_dir();
+        let _ = std::fs::create_dir_all(&root);
+        if let Some(dir) = reuse {
+            let name_ok = dir
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(is_disposable_folder_name);
+            let not_symlink = std::fs::symlink_metadata(&dir)
+                .map(|meta| !meta.file_type().is_symlink())
+                .unwrap_or(true);
+            if name_ok && not_symlink && dir.parent() == Some(root.as_path()) {
+                let _ = std::fs::create_dir_all(&dir);
+                if read_disposable_owner_marker(&dir).0 != DisposableMarkerState::Own {
+                    write_disposable_owner_marker(&dir);
+                }
+                return dir;
+            }
+        }
+        for offset in 0..100u64 {
+            let Some(candidate) = id.checked_add(offset) else {
+                break;
+            };
+            if candidate > 9_999_999_999 {
+                break;
+            }
+            let dir = root.join(format!("sekali-pakai-{candidate}"));
+            match std::fs::symlink_metadata(&dir) {
+                Err(_) => {
+                    // Nama bebas: buat foldernya secara atomik.
+                    // Instans lain yang menang lomba membuat
+                    // create_dir gagal dan nama berikutnya dicoba.
+                    if std::fs::create_dir(&dir).is_ok() {
+                        write_disposable_owner_marker(&dir);
+                        return dir;
+                    }
+                }
+                Ok(meta) => {
+                    if meta.is_dir()
+                        && !meta.file_type().is_symlink()
+                        && read_disposable_owner_marker(&dir).0 == DisposableMarkerState::Own
+                    {
+                        return dir;
+                    }
+                }
+            }
+        }
+        // Semua nama terdekat terisi: perilaku lama sebagai
+        // jalan terakhir supaya tab tetap bisa dibuka.
+        let dir = root.join(format!("sekali-pakai-{id}"));
+        let _ = std::fs::create_dir_all(&dir);
+        dir
+    }
+
+    /// Nilai satu entri anak folder lokal profil buat sapuan
+    /// folder yatim: nama, jenis, umur, penanda, dan keadaan
+    /// proses pemiliknya dibaca segar dari disk.
+    fn orphan_disposable_entry(root: &Path, name: &str) -> Option<OrphanDisposableEntry> {
+        let path = root.join(name);
+        let meta = std::fs::symlink_metadata(&path).ok()?;
+        let age_secs = meta
+            .modified()
+            .ok()
+            .and_then(|mtime| SystemTime::now().duration_since(mtime).ok())
+            .map(|age| age.as_secs());
+        let (marker, owner_marker) = if meta.is_dir() && !meta.file_type().is_symlink() {
+            read_disposable_owner_marker(&path)
+        } else {
+            (DisposableMarkerState::Missing, None)
+        };
+        let owner = match (&owner_marker, marker) {
+            (Some(owner_marker), DisposableMarkerState::Foreign) => {
+                disposable_owner_state(owner_marker)
+            }
+            _ => DisposableOwnerState::Unknown,
+        };
+        Some(OrphanDisposableEntry {
+            name: name.to_string(),
+            is_dir: meta.is_dir(),
+            is_symlink: meta.file_type().is_symlink(),
+            age_secs,
+            marker,
+            owner,
+        })
+    }
+
     /// Sapuan folder yatim tab sekali pakai profil aktif,
     /// sekali saat mulai sebelum sesi dipulihkan: hanya anak
     /// langsung folder lokal profil bernama persis pola
-    /// sekali-pakai-<id>, bukan symlink/junction, berumur
-    /// minimal 24 jam, maks 20 folder. Diam-diam tanpa
-    /// dialog/jendela/proses baru; kegagalan satu folder
+    /// sekali-pakai-<id>, bukan symlink/junction, maks 20
+    /// folder tertua dulu. Folder berpenanda yang pemiliknya
+    /// terbukti mati dibuang segera; pemilik hidup atau tidak
+    /// bisa dipastikan ditahan berapa pun umurnya; folder tanpa
+    /// penanda atau penandanya rusak tetap masa tenggang 24
+    /// jam. Diam-diam tanpa pemberitahuan, dialog, jendela,
+    /// proses, atau renderer baru; kegagalan satu folder
     /// diabaikan, tidak menghentikan sisanya dan tidak
     /// menggagalkan mulai, lalu dicoba lagi mulai berikutnya.
     fn sweep_orphan_disposable_folders() {
@@ -376,8 +651,7 @@ mod app {
         let Ok(entries) = std::fs::read_dir(&root) else {
             return;
         };
-        let now = SystemTime::now();
-        let mut candidates: Vec<(String, bool, bool, Option<u64>)> = Vec::new();
+        let mut candidates: Vec<OrphanDisposableEntry> = Vec::new();
         for entry in entries.flatten() {
             let Some(name) = entry.file_name().to_str().map(str::to_string) else {
                 continue;
@@ -385,41 +659,37 @@ mod app {
             if !is_disposable_folder_name(&name) {
                 continue;
             }
-            let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
-                continue;
-            };
-            let age = meta
-                .modified()
-                .ok()
-                .and_then(|mtime| now.duration_since(mtime).ok())
-                .map(|age| age.as_secs());
-            candidates.push((
-                name,
-                meta.file_type().is_dir(),
-                meta.file_type().is_symlink(),
-                age,
-            ));
+            if let Some(candidate) = orphan_disposable_entry(&root, &name) {
+                candidates.push(candidate);
+            }
         }
         for name in select_orphan_disposable_folders(&candidates) {
-            let path = root.join(&name);
-            // Periksa ulang tepat sebelum hapus: entri bisa
-            // berubah sejak pemindaian, dan yang berubah jadi
-            // symlink atau folder muda tidak boleh dihapus.
-            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            // Periksa ulang segar tepat sebelum hapus: entri
+            // bisa berubah sejak pemindaian, dan folder yang
+            // berubah jadi symlink, milik instans hidup, atau
+            // folder muda tanpa penanda tidak boleh dihapus.
+            let Some(fresh) = orphan_disposable_entry(&root, &name) else {
                 continue;
             };
-            let age = meta
-                .modified()
-                .ok()
-                .and_then(|mtime| SystemTime::now().duration_since(mtime).ok())
-                .map(|age| age.as_secs());
-            if orphan_disposable_folder_eligible(
-                &name,
-                meta.file_type().is_dir(),
-                meta.file_type().is_symlink(),
-                age,
-            ) {
-                let _ = std::fs::remove_dir_all(&path);
+            if orphan_disposable_folder_eligible(&fresh) {
+                let path = root.join(&name);
+                let (_, marker) = read_disposable_owner_marker(&path);
+                if std::fs::remove_dir_all(&path).is_err() && path.is_dir() {
+                    // Penghapusan sebagian bisa ikut membuang
+                    // penandanya sementara isinya masih terkunci
+                    // proses sisa; tulis penanda pemilik mati itu
+                    // kembali supaya mulai berikutnya mencoba
+                    // lagi segera, bukan menunggu masa tenggang.
+                    if let Some(marker) = marker {
+                        let marker_path = path.join(DISPOSABLE_OWNER_MARKER_FILE);
+                        if !marker_path.exists() {
+                            let _ = std::fs::write(
+                                &marker_path,
+                                format_disposable_owner_marker(&marker),
+                            );
+                        }
+                    }
+                }
             }
         }
     }
@@ -1838,6 +2108,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             url: &str,
             w: f64,
             h: f64,
+            reuse_dir: Option<PathBuf>,
         ) -> (Option<WebView>, Option<WebContext>, Option<PathBuf>) {
             // Beranda native: tidak pernah membuat WebView2.
             if url == HOME_URL {
@@ -1874,8 +2145,11 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             let (mut ctx_owned, data_dir) = match kind {
                 Kind::Normal | Kind::Private => (None, None),
                 Kind::SekaliPakai => {
-                    let dir = profile_local_dir().join(format!("sekali-pakai-{id}"));
-                    let _ = std::fs::create_dir_all(&dir);
+                    // Folder sendiri berpenanda kepemilikan
+                    // instans ini; folder instans lain tidak
+                    // pernah dipakai bersama (lihat
+                    // claim_disposable_folder).
+                    let dir = claim_disposable_folder(id, reuse_dir);
                     (Some(WebContext::new(Some(dir.clone()))), Some(dir))
                 }
             };
@@ -2073,7 +2347,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             let id = self.next_id;
             self.next_id += 1;
             let (mut view, mut ctx, mut data_dir) = if activate {
-                self.make_view(window, id, kind, url, w, h)
+                self.make_view(window, id, kind, url, w, h, None)
             } else {
                 (None, None, None)
             };
@@ -2081,7 +2355,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             // state 0x8007139F saat environment baru dibuat; coba
             // sekali lagi supaya tab aktif tidak kosong.
             if view.is_none() && url != HOME_URL && activate {
-                let retry = self.make_view(window, id, kind, url, w, h);
+                let retry = self.make_view(window, id, kind, url, w, h, None);
                 view = retry.0;
                 ctx = retry.1;
                 data_dir = retry.2;
@@ -2159,7 +2433,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             let zoom = self.zoom_for_tab(kind, &url, zoom, true);
             let id = self.next_id;
             self.next_id += 1;
-            let (view, ctx, data_dir) = self.make_view(window, id, kind, &url, w, h);
+            let (view, ctx, data_dir) = self.make_view(window, id, kind, &url, w, h, None);
             if let Some(view) = &view {
                 let _ = view.zoom(zoom);
                 apply_mute(view, muted);
@@ -2244,7 +2518,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             let zoom = self.zoom_for_tab(kind, url, 1.0, true);
             let id = self.next_id;
             self.next_id += 1;
-            let (view, ctx, data_dir) = self.make_view(window, id, kind, url, w, h);
+            let (view, ctx, data_dir) = self.make_view(window, id, kind, url, w, h, None);
             if let Some(view) = &view {
                 let _ = view.zoom(zoom);
             }
@@ -2328,7 +2602,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             self.clear_suggestions();
             let id = self.next_id;
             self.next_id += 1;
-            let (view, ctx, data_dir) = self.make_view(window, id, Kind::Private, &url, w, h);
+            let (view, ctx, data_dir) = self.make_view(window, id, Kind::Private, &url, w, h, None);
             if let Some(view) = &view {
                 let _ = view.zoom(1.0);
             }
@@ -2412,7 +2686,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             let id = self.next_id;
             self.next_id += 1;
             let (view, ctx, data_dir) =
-                self.make_view(window, id, Kind::SekaliPakai, &url, w, h);
+                self.make_view(window, id, Kind::SekaliPakai, &url, w, h, None);
             if let Some(view) = &view {
                 let _ = view.zoom(1.0);
             }
@@ -2534,9 +2808,9 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             self.close_panel();
             self.tabs[index].last_active = Instant::now();
             if self.tabs[index].view.is_none() && self.tabs[index].url != HOME_URL {
-                let (id, kind, url) = {
+                let (id, kind, url, reuse_dir) = {
                     let t = &self.tabs[index];
-                    (t.id, t.kind, t.url.clone())
+                    (t.id, t.kind, t.url.clone(), t.data_dir.clone())
                 };
                 // Tab tidur dibangunkan memakai zoom tersimpan
                 // terbaru origin-nya, bukan snapshot sebelum tidur
@@ -2544,7 +2818,8 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 // pakai tetap zoom tab-nya sendiri.
                 let zoom = self.zoom_for_tab(kind, &url, self.tabs[index].zoom, true);
                 self.tabs[index].zoom = zoom;
-                let (view, ctx, data_dir) = self.make_view(window, id, kind, &url, w, h);
+                let (view, ctx, data_dir) =
+                    self.make_view(window, id, kind, &url, w, h, reuse_dir);
                 let tab = &mut self.tabs[index];
                 tab.view = view;
                 if tab.ctx.is_none() {
@@ -3088,7 +3363,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             let zoom = self.zoom_for_tab(kind, &url, 1.0, true);
             let id = self.next_id;
             self.next_id += 1;
-            let (view, ctx, data_dir) = self.make_view(window, id, kind, &url, w, h);
+            let (view, ctx, data_dir) = self.make_view(window, id, kind, &url, w, h, None);
             if let Some(view) = &view {
                 let _ = view.zoom(zoom);
             }
@@ -3189,7 +3464,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             let zoom = self.zoom_for_tab(kind, &url, zoom_src, true);
             let id = self.next_id;
             self.next_id += 1;
-            let (view, ctx, data_dir) = self.make_view(window, id, kind, &url, w, h);
+            let (view, ctx, data_dir) = self.make_view(window, id, kind, &url, w, h, None);
             if let Some(view) = &view {
                 let _ = view.zoom(zoom);
                 apply_mute(view, muted);
@@ -3556,7 +3831,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             let id = self.next_id;
             self.next_id += 1;
             let (view, ctx, data_dir) =
-                self.make_view(window, id, Kind::Normal, &closed.url, w, h);
+                self.make_view(window, id, Kind::Normal, &closed.url, w, h, None);
             if let Some(view) = &view {
                 let _ = view.zoom(zoom);
                 apply_mute(view, closed.muted);

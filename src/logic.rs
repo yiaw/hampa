@@ -15,13 +15,130 @@ pub fn profile_slug(name: &str) -> String {
 /// Folder data tab sekali pakai yang tertinggal karena Hampa
 /// berhenti tidak normal dibersihkan diam-diam pada mulai
 /// berikutnya, sebelum sesi dipulihkan dan sebelum tab sekali
-/// pakai baru dibuat. Masa tenggang 24 jam melindungi folder
-/// milik instans lain yang mungkin sedang berjalan, dan batas
-/// 20 folder per mulai menjaga jendela pertama tidak tertahan;
-/// sisanya dicoba lagi pada mulai berikutnya. Tanpa dialog,
-/// jendela, proses, atau renderer baru.
+/// pakai baru dibuat, tanpa dialog, jendela, proses, atau
+/// renderer baru. Folder yang dibuat versi ini membawa berkas
+/// penanda kepemilikan instans di dalamnya: bila proses pemilik
+/// terbukti sudah mati, folder yatimnya dibuang segera tanpa
+/// menunggu masa tenggang; bila pemiliknya masih hidup atau
+/// tidak bisa dipastikan, folder ditahan berapa pun umurnya,
+/// jadi folder instans lain yang berjalan lama tidak tersapu.
+/// Folder lama tanpa penanda (atau penandanya rusak) tetap
+/// mengikuti masa tenggang 24 jam seperti sebelumnya. Batas 20
+/// folder per mulai menjaga jendela pertama tidak tertahan;
+/// sisanya dicoba lagi pada mulai berikutnya, tertua dulu.
 pub const ORPHAN_DISPOSABLE_MIN_AGE_SECS: u64 = 24 * 60 * 60;
 pub const ORPHAN_DISPOSABLE_MAX_PER_START: usize = 20;
+
+/// Nama berkas penanda kepemilikan di dalam folder sekali
+/// pakai. Isinya kecil dan tetap; berkas yang lebih besar dari
+/// batas ini tidak dipercaya sebagai penanda.
+pub const DISPOSABLE_OWNER_MARKER_FILE: &str = "hampa-owner.txt";
+pub const DISPOSABLE_OWNER_MARKER_MAX_BYTES: u64 = 256;
+
+/// Penanda kepemilikan satu folder sekali pakai: identitas
+/// instans acak (32 heksadesimal kecil), nomor proses pemilik,
+/// dan waktu mulai proses pemilik sebagai nilai platform yang
+/// tidak ditafsirkan di sini (di Windows FILETIME pembuatan
+/// proses). Nomor proses saja bukan identitas karena sistem
+/// operasi memakainya ulang sesudah proses mati; pasangan nomor
+/// proses + waktu mulai membedakan pemilik asli dari proses
+/// lain yang kebetulan memakai nomor yang sama.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DisposableOwnerMarker {
+    pub instance: String,
+    pub pid: u32,
+    pub process_started: u64,
+}
+
+/// Tulis penanda sebagai teks tetap empat baris. Bentuk ini
+/// yang ditulis saat folder sekali pakai dibuat, sebelum folder
+/// dipakai mesin web.
+pub fn format_disposable_owner_marker(marker: &DisposableOwnerMarker) -> String {
+    format!(
+        "hampa-owner v1\ninstance={}\npid={}\nstarted={}\n",
+        marker.instance, marker.pid, marker.process_started
+    )
+}
+
+/// Angka desimal ketat: hanya digit, tanpa tanda, spasi, atau
+/// nol di depan, dan muat di u64.
+fn parse_strict_decimal(text: &str) -> Option<u64> {
+    if text.is_empty()
+        || (text.len() > 1 && text.starts_with('0'))
+        || !text.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    text.parse().ok()
+}
+
+/// Baca penanda kepemilikan. Hanya bentuk persis hasil
+/// format_disposable_owner_marker yang diterima; penanda
+/// rusak, terpotong, atau berisi nilai tidak masuk akal
+/// ditolak utuh dan diperlakukan tidak dikenal, bukan bukti
+/// pemilik mati.
+pub fn parse_disposable_owner_marker(text: &str) -> Option<DisposableOwnerMarker> {
+    if text.len() as u64 > DISPOSABLE_OWNER_MARKER_MAX_BYTES {
+        return None;
+    }
+    let mut lines = text.lines();
+    if lines.next()? != "hampa-owner v1" {
+        return None;
+    }
+    let instance = lines.next()?.strip_prefix("instance=")?;
+    if instance.len() != 32
+        || !instance
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return None;
+    }
+    let pid = u32::try_from(parse_strict_decimal(lines.next()?.strip_prefix("pid=")?)?).ok()?;
+    let process_started = parse_strict_decimal(lines.next()?.strip_prefix("started=")?)?;
+    if pid == 0 || process_started == 0 || lines.next().is_some() {
+        return None;
+    }
+    Some(DisposableOwnerMarker {
+        instance: instance.to_string(),
+        pid,
+        process_started,
+    })
+}
+
+/// Keadaan proses pemilik menurut pemeriksaan platform:
+/// terbukti hidup, terbukti mati (termasuk nomor proses yang
+/// sudah dipakai proses lain dengan waktu mulai berbeda), atau
+/// tidak bisa dipastikan. Yang tidak bisa dipastikan selalu
+/// ditahan, tidak pernah dibuang.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DisposableOwnerState {
+    Alive,
+    Dead,
+    Unknown,
+}
+
+/// Keadaan penanda di satu folder: tidak ada, rusak, milik
+/// instans ini sendiri, atau milik instans lain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DisposableMarkerState {
+    Missing,
+    Corrupt,
+    Own,
+    Foreign,
+}
+
+/// Satu entri anak langsung folder lokal profil yang dinilai
+/// sapuan folder yatim. `owner` hanya berarti bila penandanya
+/// milik instans lain.
+#[derive(Clone, Debug)]
+pub struct OrphanDisposableEntry {
+    pub name: String,
+    pub is_dir: bool,
+    pub is_symlink: bool,
+    pub age_secs: Option<u64>,
+    pub marker: DisposableMarkerState,
+    pub owner: DisposableOwnerState,
+}
 
 /// Nama folder tab sekali pakai persis `sekali-pakai-<id>`
 /// dengan id 1 sampai 10 digit tanpa nol di depan, sama
@@ -37,40 +154,47 @@ pub fn is_disposable_folder_name(name: &str) -> bool {
         && id.bytes().all(|b| b.is_ascii_digit())
 }
 
-/// Keputusan layak hapus satu entri anak langsung folder
-/// lokal profil: nama persis pola folder sekali pakai, benar
-/// folder, bukan symlink/junction, dan umur mtime minimal
-/// masa tenggang. Umur tidak diketahui (mtime tidak terbaca
-/// atau di masa depan) berarti tidak dihapus.
-pub fn orphan_disposable_folder_eligible(
-    name: &str,
-    is_dir: bool,
-    is_symlink: bool,
-    age_secs: Option<u64>,
-) -> bool {
-    is_disposable_folder_name(name)
-        && is_dir
-        && !is_symlink
-        && age_secs.is_some_and(|age| age >= ORPHAN_DISPOSABLE_MIN_AGE_SECS)
+/// Keputusan layak hapus satu entri: nama persis pola folder
+/// sekali pakai, benar folder, bukan symlink/junction, lalu
+/// menurut penandanya. Milik instans ini tidak pernah dihapus
+/// sapuan. Milik instans lain hanya dihapus bila pemiliknya
+/// terbukti mati, berapa pun umurnya; pemilik hidup atau tidak
+/// bisa dipastikan ditahan berapa pun umurnya. Tanpa penanda
+/// atau penanda rusak mengikuti masa tenggang lama: umur
+/// mtime minimal 24 jam, dan umur tidak diketahui (mtime tidak
+/// terbaca atau di masa depan) berarti tidak dihapus.
+pub fn orphan_disposable_folder_eligible(entry: &OrphanDisposableEntry) -> bool {
+    if !is_disposable_folder_name(&entry.name) || !entry.is_dir || entry.is_symlink {
+        return false;
+    }
+    match entry.marker {
+        DisposableMarkerState::Own => false,
+        DisposableMarkerState::Foreign => entry.owner == DisposableOwnerState::Dead,
+        DisposableMarkerState::Missing | DisposableMarkerState::Corrupt => entry
+            .age_secs
+            .is_some_and(|age| age >= ORPHAN_DISPOSABLE_MIN_AGE_SECS),
+    }
 }
 
-/// Pilih nama folder yatim yang dicoba dihapus pada mulai ini
-/// dari daftar (nama, folder?, symlink?, umur detik) anak
-/// langsung folder lokal profil, urutan dipertahankan. Entri
-/// tidak layak tidak memakan jatah; paling banyak
+/// Pilih nama folder yatim yang dicoba dihapus pada mulai ini,
+/// tertua dulu (umur tidak diketahui dianggap paling muda),
+/// nama sebagai penentu seri yang tetap. Entri tidak layak
+/// tidak memakan jatah; paling banyak
 /// ORPHAN_DISPOSABLE_MAX_PER_START nama dikembalikan, sisanya
 /// menunggu mulai berikutnya.
-pub fn select_orphan_disposable_folders(
-    entries: &[(String, bool, bool, Option<u64>)],
-) -> Vec<String> {
-    entries
+pub fn select_orphan_disposable_folders(entries: &[OrphanDisposableEntry]) -> Vec<String> {
+    let mut picked: Vec<&OrphanDisposableEntry> = entries
         .iter()
-        .filter(|(name, is_dir, is_symlink, age)| {
-            orphan_disposable_folder_eligible(name, *is_dir, *is_symlink, *age)
-        })
-        .take(ORPHAN_DISPOSABLE_MAX_PER_START)
-        .map(|(name, _, _, _)| name.clone())
-        .collect()
+        .filter(|entry| orphan_disposable_folder_eligible(entry))
+        .collect();
+    picked.sort_by(|a, b| {
+        b.age_secs
+            .unwrap_or(0)
+            .cmp(&a.age_secs.unwrap_or(0))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    picked.truncate(ORPHAN_DISPOSABLE_MAX_PER_START);
+    picked.into_iter().map(|entry| entry.name.clone()).collect()
 }
 
 /// URL terjemahan halaman lewat Google Translate (auto -> bahasa UI).
@@ -14431,7 +14555,7 @@ mod tests {
             "sekali-pakai-1 ",
             " sekali-pakai-1",
             "Sekali-pakai-1",
-            "sekali-pakai-١",
+            "sekali-pakai-\u{661}",
             "WebView2",
             "profiles",
             "sekali-pakai",
@@ -14440,81 +14564,245 @@ mod tests {
         }
     }
 
-    #[test]
-    fn folder_yatim_layak_hanya_folder_tua_bukan_symlink() {
-        let day = ORPHAN_DISPOSABLE_MIN_AGE_SECS;
-        assert!(orphan_disposable_folder_eligible(
-            "sekali-pakai-3",
-            true,
-            false,
-            Some(day)
-        ));
-        assert!(orphan_disposable_folder_eligible(
-            "sekali-pakai-3",
-            true,
-            false,
-            Some(day + 1)
-        ));
-        // Masih dalam masa tenggang: bisa milik instans lain
-        // yang sedang jalan, jangan disentuh.
-        assert!(!orphan_disposable_folder_eligible(
-            "sekali-pakai-3",
-            true,
-            false,
-            Some(day - 1)
-        ));
-        assert!(!orphan_disposable_folder_eligible(
-            "sekali-pakai-3",
-            true,
-            false,
-            Some(0)
-        ));
-        // Umur tidak diketahui atau mtime di masa depan.
-        assert!(!orphan_disposable_folder_eligible(
-            "sekali-pakai-3",
-            true,
-            false,
-            None
-        ));
-        // Symlink/junction dan berkas biasa ditolak walau tua.
-        assert!(!orphan_disposable_folder_eligible(
-            "sekali-pakai-3",
-            true,
-            true,
-            Some(day + 1)
-        ));
-        assert!(!orphan_disposable_folder_eligible(
-            "sekali-pakai-3",
-            false,
-            false,
-            Some(day + 1)
-        ));
-        // Folder profil normal tidak pernah disentuh.
-        assert!(!orphan_disposable_folder_eligible(
-            "WebView2",
-            true,
-            false,
-            Some(day + 1)
-        ));
+    fn entri_yatim(
+        name: &str,
+        age_secs: Option<u64>,
+        marker: DisposableMarkerState,
+        owner: DisposableOwnerState,
+    ) -> OrphanDisposableEntry {
+        OrphanDisposableEntry {
+            name: name.to_string(),
+            is_dir: true,
+            is_symlink: false,
+            age_secs,
+            marker,
+            owner,
+        }
     }
 
     #[test]
-    fn sapuan_folder_yatim_maks_dua_puluh_per_mulai() {
+    fn penanda_kepemilikan_bulat_balik_dan_ketat() {
+        let marker = DisposableOwnerMarker {
+            instance: "0123456789abcdef0123456789abcdef".to_string(),
+            pid: 4242,
+            process_started: 133_500_000_000_000_000,
+        };
+        let text = format_disposable_owner_marker(&marker);
+        assert_eq!(parse_disposable_owner_marker(&text), Some(marker));
+        // Tanpa baris baru terakhir tetap terbaca.
+        assert!(parse_disposable_owner_marker(text.trim_end()).is_some());
+        for rusak in [
+            "",
+            "hampa-owner v1\n",
+            // Terpotong di tengah penulisan.
+            "hampa-owner v1\ninstance=0123456789abcdef0123456789abcdef\npid=42",
+            // Versi skema lain tidak ditebak.
+            "hampa-owner v2\ninstance=0123456789abcdef0123456789abcdef\npid=4242\nstarted=9\n",
+            // Identitas instans harus 32 heksadesimal kecil persis.
+            "hampa-owner v1\ninstance=0123\npid=4242\nstarted=9\n",
+            "hampa-owner v1\ninstance=0123456789ABCDEF0123456789ABCDEF\npid=4242\nstarted=9\n",
+            "hampa-owner v1\ninstance=0123456789abcdef0123456789abcdeg\npid=4242\nstarted=9\n",
+            // Nomor proses dan waktu mulai harus masuk akal.
+            "hampa-owner v1\ninstance=0123456789abcdef0123456789abcdef\npid=0\nstarted=9\n",
+            "hampa-owner v1\ninstance=0123456789abcdef0123456789abcdef\npid=-1\nstarted=9\n",
+            "hampa-owner v1\ninstance=0123456789abcdef0123456789abcdef\npid=04242\nstarted=9\n",
+            "hampa-owner v1\ninstance=0123456789abcdef0123456789abcdef\npid=4242 \nstarted=9\n",
+            "hampa-owner v1\ninstance=0123456789abcdef0123456789abcdef\npid=4294967296\nstarted=9\n",
+            "hampa-owner v1\ninstance=0123456789abcdef0123456789abcdef\npid=4242\nstarted=0\n",
+            "hampa-owner v1\ninstance=0123456789abcdef0123456789abcdef\npid=4242\nstarted=99999999999999999999\n",
+            // Baris tambahan apa pun menolak penanda utuh.
+            "hampa-owner v1\ninstance=0123456789abcdef0123456789abcdef\npid=4242\nstarted=9\nextra=1\n",
+            "hampa-owner v1\ninstance=0123456789abcdef0123456789abcdef\npid=4242\nstarted=9\n\n",
+            // Urutan baris tertukar tidak diterima.
+            "hampa-owner v1\npid=4242\ninstance=0123456789abcdef0123456789abcdef\nstarted=9\n",
+        ] {
+            assert_eq!(parse_disposable_owner_marker(rusak), None, "{rusak:?}");
+        }
+    }
+
+    #[test]
+    fn folder_berpenanda_pemilik_mati_dibuang_segera() {
+        // Pemilik terbukti mati: dibuang tanpa menunggu 24 jam,
+        // bahkan folder yang baru dibuat atau umurnya tidak
+        // terbaca.
+        for age in [Some(0), Some(60), None] {
+            assert!(orphan_disposable_folder_eligible(&entri_yatim(
+                "sekali-pakai-3",
+                age,
+                DisposableMarkerState::Foreign,
+                DisposableOwnerState::Dead,
+            )));
+        }
+        // Pemilik masih hidup: ditahan berapa pun umurnya,
+        // termasuk melewati masa tenggang lama.
+        for age in [Some(0), Some(ORPHAN_DISPOSABLE_MIN_AGE_SECS + 1)] {
+            assert!(!orphan_disposable_folder_eligible(&entri_yatim(
+                "sekali-pakai-3",
+                age,
+                DisposableMarkerState::Foreign,
+                DisposableOwnerState::Alive,
+            )));
+        }
+        // Pemilik tidak bisa dipastikan: tahan, jangan buang.
+        assert!(!orphan_disposable_folder_eligible(&entri_yatim(
+            "sekali-pakai-3",
+            Some(ORPHAN_DISPOSABLE_MIN_AGE_SECS + 1),
+            DisposableMarkerState::Foreign,
+            DisposableOwnerState::Unknown,
+        )));
+        // Milik instans ini sendiri tidak pernah disapu.
+        assert!(!orphan_disposable_folder_eligible(&entri_yatim(
+            "sekali-pakai-3",
+            Some(ORPHAN_DISPOSABLE_MIN_AGE_SECS + 1),
+            DisposableMarkerState::Own,
+            DisposableOwnerState::Dead,
+        )));
+    }
+
+    #[test]
+    fn folder_tanpa_penanda_atau_rusak_tetap_aturan_lama() {
         let day = ORPHAN_DISPOSABLE_MIN_AGE_SECS;
-        let mut entries: Vec<(String, bool, bool, Option<u64>)> = vec![
-            ("WebView2".into(), true, false, Some(day + 5)),
-            ("sekali-pakai-1".into(), true, false, Some(60)),
-            ("sekali-pakai-2".into(), true, true, Some(day + 5)),
+        for marker in [
+            DisposableMarkerState::Missing,
+            DisposableMarkerState::Corrupt,
+        ] {
+            assert!(orphan_disposable_folder_eligible(&entri_yatim(
+                "sekali-pakai-3",
+                Some(day),
+                marker,
+                DisposableOwnerState::Unknown,
+            )));
+            assert!(orphan_disposable_folder_eligible(&entri_yatim(
+                "sekali-pakai-3",
+                Some(day + 1),
+                marker,
+                DisposableOwnerState::Unknown,
+            )));
+            // Masih dalam masa tenggang: bisa milik instans
+            // versi lama yang sedang jalan, jangan disentuh.
+            assert!(!orphan_disposable_folder_eligible(&entri_yatim(
+                "sekali-pakai-3",
+                Some(day - 1),
+                marker,
+                DisposableOwnerState::Unknown,
+            )));
+            assert!(!orphan_disposable_folder_eligible(&entri_yatim(
+                "sekali-pakai-3",
+                Some(0),
+                marker,
+                DisposableOwnerState::Unknown,
+            )));
+            // Umur tidak diketahui atau mtime di masa depan.
+            assert!(!orphan_disposable_folder_eligible(&entri_yatim(
+                "sekali-pakai-3",
+                None,
+                marker,
+                DisposableOwnerState::Unknown,
+            )));
+        }
+    }
+
+    #[test]
+    fn symlink_dan_bukan_folder_selalu_ditolak() {
+        let day = ORPHAN_DISPOSABLE_MIN_AGE_SECS;
+        // Symlink/junction ditolak walau tua dan pemilik mati.
+        let mut symlink = entri_yatim(
+            "sekali-pakai-3",
+            Some(day + 1),
+            DisposableMarkerState::Foreign,
+            DisposableOwnerState::Dead,
+        );
+        symlink.is_symlink = true;
+        assert!(!orphan_disposable_folder_eligible(&symlink));
+        // Berkas biasa ditolak.
+        let mut berkas = entri_yatim(
+            "sekali-pakai-3",
+            Some(day + 1),
+            DisposableMarkerState::Foreign,
+            DisposableOwnerState::Dead,
+        );
+        berkas.is_dir = false;
+        assert!(!orphan_disposable_folder_eligible(&berkas));
+        // Folder profil normal tidak pernah disentuh.
+        assert!(!orphan_disposable_folder_eligible(&entri_yatim(
+            "WebView2",
+            Some(day + 1),
+            DisposableMarkerState::Foreign,
+            DisposableOwnerState::Dead,
+        )));
+    }
+
+    #[test]
+    fn sapuan_folder_yatim_maks_dua_puluh_tertua_dulu() {
+        let day = ORPHAN_DISPOSABLE_MIN_AGE_SECS;
+        let mut entries = vec![
+            entri_yatim(
+                "WebView2",
+                Some(day + 5),
+                DisposableMarkerState::Foreign,
+                DisposableOwnerState::Dead,
+            ),
+            // Muda tanpa penanda dan symlink tidak memakan jatah.
+            entri_yatim(
+                "sekali-pakai-1",
+                Some(60),
+                DisposableMarkerState::Missing,
+                DisposableOwnerState::Unknown,
+            ),
+            entri_yatim(
+                "sekali-pakai-2",
+                Some(day + 5),
+                DisposableMarkerState::Foreign,
+                DisposableOwnerState::Dead,
+            ),
         ];
-        for id in 10..40 {
-            entries.push((format!("sekali-pakai-{id}"), true, false, Some(day + id)));
+        entries[2].is_symlink = true;
+        // 30 folder layak dengan umur menaik mengikuti id,
+        // campuran pemilik mati dan tanpa penanda tua.
+        for id in 10..40u64 {
+            let (marker, owner) = if id % 2 == 0 {
+                (
+                    DisposableMarkerState::Foreign,
+                    DisposableOwnerState::Dead,
+                )
+            } else {
+                (
+                    DisposableMarkerState::Missing,
+                    DisposableOwnerState::Unknown,
+                )
+            };
+            entries.push(entri_yatim(
+                &format!("sekali-pakai-{id}"),
+                Some(day + id),
+                marker,
+                owner,
+            ));
         }
         let picked = select_orphan_disposable_folders(&entries);
-        // Entri tidak layak tidak memakan jatah; urutan
-        // dipertahankan dan sisanya menunggu mulai berikutnya.
+        // Tertua dulu: id terbesar paling tua, batas 20 per
+        // mulai, sisanya menunggu mulai berikutnya.
         assert_eq!(picked.len(), ORPHAN_DISPOSABLE_MAX_PER_START);
-        assert_eq!(picked.first().map(String::as_str), Some("sekali-pakai-10"));
-        assert_eq!(picked.last().map(String::as_str), Some("sekali-pakai-29"));
+        assert_eq!(picked.first().map(String::as_str), Some("sekali-pakai-39"));
+        assert_eq!(picked.last().map(String::as_str), Some("sekali-pakai-20"));
         assert!(select_orphan_disposable_folders(&[]).is_empty());
+        // Umur sama: nama menentukan urutan secara tetap.
+        let seri = vec![
+            entri_yatim(
+                "sekali-pakai-8",
+                Some(10),
+                DisposableMarkerState::Foreign,
+                DisposableOwnerState::Dead,
+            ),
+            entri_yatim(
+                "sekali-pakai-7",
+                Some(10),
+                DisposableMarkerState::Foreign,
+                DisposableOwnerState::Dead,
+            ),
+        ];
+        assert_eq!(
+            select_orphan_disposable_folders(&seri),
+            vec!["sekali-pakai-7".to_string(), "sekali-pakai-8".to_string()]
+        );
     }
 }
