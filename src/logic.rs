@@ -8123,11 +8123,19 @@ pub const READER_MAX_LIST_DEPTH: usize = 6;
 pub const READER_MAX_PAYLOAD_BYTES: usize = 1024 * 1024;
 /// Ambang ketersediaan: artikel dianggap layak dibaca
 /// kalau punya minimal 2 blok paragraf (p, li, atau
-/// blockquote) dan total minimal 280 huruf blok. Di bawah
-/// itu panel jujur bilang isi utama tidak ditemukan,
-/// bukan overlay kosong atau potongan menu.
+/// blockquote) dan total minimal 400 huruf blok teks
+/// utama (tautan dan alt gambar tidak menghitung). Di
+/// bawah itu panel jujur bilang mode baca tidak tersedia
+/// untuk halaman ini, bukan overlay kosong atau potongan
+/// menu/beranda.
 pub const READER_MIN_PARAGRAPH_BLOCKS: usize = 2;
-pub const READER_MIN_TOTAL_CHARS: usize = 280;
+pub const READER_MIN_TOTAL_CHARS: usize = 400;
+/// Tautan artikel yang dipertahankan sebagai baris bisa
+/// diklik: jumlah, teks, dan alamatnya dibatasi terpisah
+/// supaya halaman penuh tautan tidak membengkakkan panel.
+pub const READER_MAX_LINKS: usize = 200;
+pub const READER_MAX_LINK_TEXT_CHARS: usize = 300;
+pub const READER_MAX_LINK_URL_CHARS: usize = 2_048;
 
 /// Alasan mode baca tidak tersedia, dari script ekstraksi
 /// (allowlist, divalidasi host) atau keadaan tab. Labelnya
@@ -8152,9 +8160,15 @@ pub struct ReaderBlock {
     /// Jenis blok allowlist: h1-h6, p, li, blockquote, pre,
     /// img (penanda gambar dihilangkan, teks = alt yang
     /// sudah disanitasi, boleh kosong; gambarnya sendiri
-    /// tidak pernah dimuat/di-fetch).
+    /// tidak pernah dimuat/di-fetch), dan a (tautan artikel
+    /// yang bisa diklik, teks tautannya, alamat di `url`).
     pub kind: String,
     pub text: String,
+    /// Alamat tujuan hanya buat blok a yang sudah lolos
+    /// reader_link_url; jenis lain selalu kosong. Userinfo
+    /// tidak pernah ikut, jadi kata sandi/nama pengguna di
+    /// alamat halaman tidak terbawa ke panel atau navigasi.
+    pub url: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -8231,8 +8245,9 @@ pub fn sanitize_reader_text(raw: &str, max_chars: usize, keep_lines: bool) -> (S
 /// judul/blok/total/jumlah dipotong sesuai batas dengan
 /// penanda truncated. Gambar hanya jadi penanda dengan alt
 /// tersanitasi; gambarnya tidak pernah dimuat. Tautan
-/// tampil sebagai teks bloknya saja, tidak pernah jadi
-/// tautan yang bisa diklik dari panel. Alasan tidak
+/// artikel jadi baris a tersendiri hanya kalau alamatnya
+/// lolos reader_link_url (http/https berhost, tanpa
+/// userinfo); skema lain dibuang jadi bukan tautan. Alasan tidak
 /// tersedia dan penanda media aktif allowlist boolean/
 /// enum pendek dari script, bukan teks bebas halaman.
 /// Mengembalikan (id tab, token permintaan, dokumen).
@@ -8278,7 +8293,7 @@ pub fn parse_reader_payload(body: &str) -> Option<(u64, u64, ReaderDoc)> {
             if !matches!(
                 kind,
                 "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "p" | "li"
-                    | "blockquote" | "pre" | "img"
+                    | "blockquote" | "pre" | "img" | "a"
             ) {
                 continue;
             }
@@ -8290,11 +8305,38 @@ pub fn parse_reader_payload(body: &str) -> Option<(u64, u64, ReaderDoc)> {
             // gambarnya.
             let max_chars = if kind == "img" {
                 READER_MAX_TITLE_CHARS
+            } else if kind == "a" {
+                READER_MAX_LINK_TEXT_CHARS
             } else {
                 READER_MAX_BLOCK_CHARS
             };
-            let (text, cut) =
+            let (mut text, cut) =
                 sanitize_reader_text(text_raw, max_chars, kind == "pre");
+            // Tautan: alamat wajib lolos validasi host,
+            // teks kosong diganti host tujuannya yang
+            // sebenarnya, jumlahnya dibatasi. Tautan yang
+            // gagal validasi dibuang, tidak jadi baris
+            // yang bisa diklik.
+            let mut url = String::new();
+            if kind == "a" {
+                let Some(valid) = raw
+                    .get("u")
+                    .and_then(|u| u.as_str())
+                    .and_then(reader_link_url)
+                else {
+                    continue;
+                };
+                if doc.blocks.iter().filter(|b| b.kind == "a").count()
+                    >= READER_MAX_LINKS
+                {
+                    doc.truncated = true;
+                    continue;
+                }
+                if text.is_empty() {
+                    text = host_of(&valid).unwrap_or_default();
+                }
+                url = valid;
+            }
             if text.is_empty() && kind != "img" {
                 continue;
             }
@@ -8306,7 +8348,9 @@ pub fn parse_reader_payload(body: &str) -> Option<(u64, u64, ReaderDoc)> {
                 continue;
             }
             if kind != "img"
-                && doc.blocks.last().map(|b| b.text.as_str()) == Some(text.as_str())
+                && doc.blocks.last().is_some_and(|b| {
+                    b.text == text && (kind != "a" || b.url == url)
+                })
             {
                 continue;
             }
@@ -8322,6 +8366,7 @@ pub fn parse_reader_payload(body: &str) -> Option<(u64, u64, ReaderDoc)> {
                     doc.blocks.push(ReaderBlock {
                         kind: kind.to_string(),
                         text: potong,
+                        url: url.clone(),
                     });
                 }
                 doc.truncated = true;
@@ -8334,17 +8379,63 @@ pub fn parse_reader_payload(body: &str) -> Option<(u64, u64, ReaderDoc)> {
             doc.blocks.push(ReaderBlock {
                 kind: kind.to_string(),
                 text,
+                url,
             });
         }
     }
     Some((id, token, doc))
 }
 
+/// Validasi alamat tautan artikel dari halaman: hanya
+/// http/https absolut berhost yang boleh jadi baris bisa
+/// diklik. javascript:/data:/file:/blob: dan skema lain
+/// ditolak (tautannya jadi teks biasa di bloknya), spasi
+/// dan karakter kontrol ditolak, panjang dibatasi, dan
+/// seluruh userinfo dibuang supaya nama pengguna/kata
+/// sandi tidak terbawa dan host tujuan sebenarnya yang
+/// tampil. Mengembalikan alamat bersih siap navigasi di
+/// tab yang sama.
+pub fn reader_link_url(raw: &str) -> Option<String> {
+    let url = raw.trim();
+    if url.is_empty()
+        || url.chars().count() > READER_MAX_LINK_URL_CHARS
+        || url.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return None;
+    }
+    let lower = url.to_ascii_lowercase();
+    if !lower.starts_with("http://") && !lower.starts_with("https://") {
+        return None;
+    }
+    host_of(url)?;
+    let (clean, _) = strip_url_userinfo(url);
+    let clean = clean.into_owned();
+    // Sesudah userinfo dibuang host wajib tetap ada;
+    // alamat yang hostnya cuma userinfo samaran gugur.
+    host_of(&clean)?;
+    Some(clean)
+}
+
+/// Label baris tautan mode baca: teks tautan plus host
+/// tujuan sebenarnya dalam kurung, jadi teks yang
+/// menyamar jadi nama bank/situs lain tidak menipu
+/// sebelum diklik. Teks yang sudah persis hostnya tidak
+/// diulang.
+pub fn reader_link_label(text: &str, url: &str) -> String {
+    match host_of(url) {
+        Some(host) if !text.eq_ignore_ascii_case(&host) => {
+            format!("↗ {text} ({host})")
+        }
+        _ => format!("↗ {text}"),
+    }
+}
+
 /// Artikel layak ditampilkan di mode baca menurut ambang:
 /// minimal READER_MIN_PARAGRAPH_BLOCKS blok paragraf
 /// (p/li/blockquote) dan total blok minimal
-/// READER_MIN_TOTAL_CHARS huruf. Alt penanda gambar tidak
-/// menghitung, jadi halaman galeri/menu pendek jujur
+/// READER_MIN_TOTAL_CHARS huruf. Alt penanda gambar dan
+/// teks tautan tidak menghitung, jadi halaman galeri/menu
+/// pendek jujur
 /// tidak tersedia.
 pub fn reader_available(doc: &ReaderDoc) -> bool {
     let paragraphs = doc
@@ -8355,7 +8446,7 @@ pub fn reader_available(doc: &ReaderDoc) -> bool {
     let total: usize = doc
         .blocks
         .iter()
-        .filter(|b| b.kind != "img")
+        .filter(|b| b.kind != "img" && b.kind != "a")
         .map(|b| b.text.chars().count())
         .sum();
     paragraphs >= READER_MIN_PARAGRAPH_BLOCKS && total >= READER_MIN_TOTAL_CHARS
@@ -8400,10 +8491,10 @@ pub fn reader_unavailable_label(reason: ReaderUnavailable, en: bool) -> &'static
             "Mode baca tidak tersedia untuk halaman ini."
         }
         (ReaderUnavailable::NoArticle, true) => {
-            "The main content was not found on this page."
+            "Reader mode is not available for this page."
         }
         (ReaderUnavailable::NoArticle, false) => {
-            "Isi utama tidak ditemukan di halaman ini."
+            "Mode baca tidak tersedia untuk halaman ini."
         }
     }
 }
@@ -8417,15 +8508,15 @@ pub fn reader_truncated_label(en: bool) -> &'static str {
     }
 }
 
-/// Catatan potret sesaat: mode baca hanya menampilkan teks
-/// yang sudah terbuka di tab ini, tidak mengambil isi di
-/// balik paywall/login/iframe dan tidak mengikuti perubahan
-/// halaman sesudahnya.
+/// Label jujur tampilan lokal di kepala panel: yang
+/// disederhanakan hanya tampilan di perangkat ini, isi di
+/// situs asal tidak berubah dan tidak ada isi di balik
+/// paywall/login/iframe yang diambil.
 pub fn reader_snapshot_label(en: bool) -> &'static str {
     if en {
-        "Reader mode only shows text already open on this page."
+        "Local reader mode — a simplified view on this device"
     } else {
-        "Mode baca hanya menampilkan teks yang sudah terbuka di halaman ini."
+        "Mode baca lokal — tampilan disederhanakan di perangkat ini"
     }
 }
 
@@ -8479,12 +8570,17 @@ pub fn reader_result_current(
 /// teks paragraf + heading dengan penalti kepadatan
 /// tautan, elemen semantik menang bila skornya minimal
 /// 70% kandidat generik terbaik; blok allowlist h1-h6, p,
-/// li (kedalaman daftar maks 6), blockquote, pre, dan
-/// penanda img (alt saja, gambar tidak dimuat);
+/// li (kedalaman daftar maks 6), blockquote, pre, baris
+/// tabel (sel digabung, jadi pre), keterangan gambar/
+/// tabel (jadi p), penanda img (alt saja, gambar tidak
+/// dimuat), dan tautan http/https di dalam blok teks
+/// sebagai baris a sesudah bloknya (maks 8 per blok, 200
+/// total; skema lain tidak pernah jadi tautan);
 /// nav/header/footer/aside/form/dialog/iframe, elemen
 /// tersembunyi, dan blok iklan/berbagi/rekomendasi menurut
 /// class/id dilewati; blok yang mayoritas tautan dibuang;
-/// blok bersarang di li/blockquote/pre tidak dobel.
+/// blok bersarang di li/blockquote/pre/baris tabel/
+/// keterangan tidak dobel.
 /// Pindai maks 25.000 node, hasil maks 1.500 blok/
 /// 200.000 huruf/20.000 per blok dengan penanda terpotong.
 /// Halaman masuk dan isi iframe dilaporkan sebagai alasan
@@ -8529,7 +8625,14 @@ else if(bestSem)root=bestSem;
 if(!root){send(document.title||'',[],'none',false,false);return;}
 var media=false;var medias=document.querySelectorAll('video,audio');
 for(var m=0;m<medias.length;m++){if(!medias[m].paused&&!medias[m].ended){media=true;break;}}
-var els=root.querySelectorAll('h1,h2,h3,h4,h5,h6,p,li,blockquote,pre,img');
+var els=root.querySelectorAll('h1,h2,h3,h4,h5,h6,p,li,blockquote,pre,img,figcaption,caption,tr');
+var linkCount=0;
+function pushLinks(el){if(linkCount>=200)return;var as=el.querySelectorAll('a[href]');var added=0;
+for(var i=0;i<as.length&&added<8&&linkCount<200&&blocks.length<1500;i++){var a=as[i];
+var href='';try{href=a.href||'';}catch(e){}
+if(!/^https?:\/\//i.test(href))continue;
+if(a.closest(skip)||inJunk(a,root)||!visible(a))continue;
+blocks.push({k:'a',t:textOf(a,false).slice(0,300),u:href.slice(0,2048)});linkCount++;added++;}}
 var blocks=[];var total=0;var paras=0;var prev='';var trunc=false;var title='';
 for(var j2=0;j2<els.length;j2++){if(++scanned>25000){trunc=true;break;}
 if(blocks.length>=1500){trunc=true;break;}
@@ -8537,7 +8640,7 @@ var el=els[j2];var tag=el.tagName.toLowerCase();
 if(el.closest(skip)||inJunk(el,root))continue;
 var anc=el.parentElement;var nested=false;var depth=0;
 while(anc&&anc!==root){var tn=anc.tagName.toLowerCase();
-if(tn==='li'||tn==='blockquote'||tn==='pre')nested=true;
+if(tn==='li'||tn==='blockquote'||tn==='pre'||tn==='tr'||tn==='figcaption'||tn==='caption')nested=true;
 if(tn==='ul'||tn==='ol')depth++;anc=anc.parentElement;}
 if(nested&&tag!=='img')continue;
 if(tag==='li'&&depth>6)continue;
@@ -8546,19 +8649,25 @@ if(tag==='img'){var r=el.getBoundingClientRect();
 if(r.width<8&&r.height<8)continue;
 if(el.getAttribute('role')==='presentation')continue;
 blocks.push({k:'img',t:(el.getAttribute('alt')||'').slice(0,300)});continue;}
-var t=textOf(el,tag==='pre');if(!t||t===prev)continue;
+var kind=tag==='tr'?'pre':(tag==='figcaption'||tag==='caption')?'p':tag;
+var t='';
+if(tag==='tr'){var cells=el.querySelectorAll('th,td');var parts=[];
+for(var ci=0;ci<cells.length;ci++){var ct=textOf(cells[ci],false);if(ct)parts.push(ct);}
+t=parts.join(' | ');}else{t=textOf(el,tag==='pre');}
+if(!t||t===prev)continue;
 if(tag==='p'||tag==='li'){var la=el.querySelectorAll('a');var lt=0;
 for(var a=0;a<la.length;a++)lt+=textOf(la[a],false).length;
 if(lt>t.length*0.6)continue;}
 if(tag==='h1'&&!title)title=t.slice(0,300);
 if(t.length>20000){t=t.slice(0,20000);trunc=true;}
 if(total+t.length>200000){t=t.slice(0,200000-total);trunc=true;
-if(t){blocks.push({k:tag,t:t});}break;}
-blocks.push({k:tag,t:t});total+=t.length;prev=t;
-if(tag==='p'||tag==='li'||tag==='blockquote')paras++;}
+if(t){blocks.push({k:kind,t:t});}break;}
+blocks.push({k:kind,t:t});total+=t.length;prev=t;
+if(kind==='p'||kind==='li'||kind==='blockquote')paras++;
+if(kind==='p'||kind==='li'||kind==='blockquote'||/^h[1-6]$/.test(kind))pushLinks(el);}
 if(!title)title=(document.title||'').slice(0,300);
 var reason='none';
-if(total<280||paras<2){
+if(total<400||paras<2){
 var pw=document.querySelectorAll('input[type="password"]');var hasPw=false;
 for(var p=0;p<pw.length;p++){if(visible(pw[p])){hasPw=true;break;}}
 if(hasPw)reason='login';
@@ -8566,7 +8675,7 @@ else{var fr=document.querySelectorAll('iframe');var area=0;
 for(var f=0;f<fr.length;f++){var fr2=fr[f].getBoundingClientRect();
 area+=Math.max(0,fr2.width)*Math.max(0,fr2.height);}
 var view=Math.max(1,window.innerWidth*window.innerHeight);
-if(fr.length&&(area>view*0.4||total<280))reason='iframe';}}
+if(fr.length&&(area>view*0.4||total<400))reason='iframe';}}
 send(title,blocks,reason,media,trunc);
 }catch(e){send('',[],'none',false,false);}
 })();"#;
@@ -15428,27 +15537,29 @@ mod tests {
                 .map(|(i, (kind, n))| ReaderBlock {
                     kind: kind.into(),
                     text: format!("{i}") + &"a".repeat(n.saturating_sub(1)),
+                    url: String::new(),
                 })
                 .collect(),
             ..ReaderDoc::default()
         };
-        // pas ambang: 2 paragraf, total tepat 280
-        assert!(reader_available(&doc(vec![("p", 140), ("p", 140)])));
-        // total 279 kurang
-        assert!(!reader_available(&doc(vec![("p", 140), ("p", 139)])));
+        // pas ambang: 2 paragraf, total tepat 400
+        assert!(reader_available(&doc(vec![("p", 200), ("p", 200)])));
+        // total 399 kurang
+        assert!(!reader_available(&doc(vec![("p", 200), ("p", 199)])));
         // satu paragraf panjang tetap kurang blok paragraf
         assert!(!reader_available(&doc(vec![("p", 500)])));
-        // heading/pre/alt gambar tidak menghitung
+        // heading/pre/alt gambar/tautan tidak menghitung
         assert!(!reader_available(&doc(vec![
             ("h1", 300),
             ("pre", 300),
             ("img", 300),
+            ("a", 300),
             ("p", 300)
         ])));
         // li dan blockquote menghitung
         assert!(reader_available(&doc(vec![
-            ("li", 140),
-            ("blockquote", 140)
+            ("li", 200),
+            ("blockquote", 200)
         ])));
         assert!(!reader_available(&ReaderDoc::default()));
     }
@@ -15501,9 +15612,12 @@ mod tests {
         assert!(script.contains("var ID=7,TOKEN=42"));
         assert!(script.contains("window.ipc.postMessage"));
         assert!(script.contains("article,main,[role=\"main\"]"));
-        assert!(script.contains("h1,h2,h3,h4,h5,h6,p,li,blockquote,pre,img"));
+        assert!(script.contains("h1,h2,h3,h4,h5,h6,p,li,blockquote,pre,img,figcaption,caption,tr"));
         // batas pindai/hasil dan penalti tautan ada di script
-        for wajib in ["25000", "1500", "200000", "20000", "0.7", "depth>6"] {
+        for wajib in [
+            "25000", "1500", "200000", "20000", "0.7", "depth>6", "total<400",
+            "pushLinks", "linkCount>=200",
+        ] {
             assert!(script.contains(wajib), "{wajib}");
         }
         // tidak mengunduh dan tidak menyuntik/mengubah halaman
@@ -15534,7 +15648,7 @@ mod tests {
         // label jujur per alasan, dua bahasa
         assert_eq!(
             reader_unavailable_label(ReaderUnavailable::NoArticle, false),
-            "Isi utama tidak ditemukan di halaman ini."
+            "Mode baca tidak tersedia untuk halaman ini."
         );
         assert_eq!(
             reader_unavailable_label(ReaderUnavailable::Login, false),
@@ -15562,6 +15676,75 @@ mod tests {
         let body = body.replace("login", "karangan");
         let (_, _, doc) = parse_reader_payload(&body).unwrap();
         assert_eq!(doc.unavailable, ReaderUnavailable::NoArticle);
+    }
+
+    #[test]
+    fn mode_baca_tautan_host_asli_dan_skema_berbahaya_ditolak() {
+        // http/https berhost lolos; userinfo (termasuk kata
+        // sandi) dibuang dan host sebenarnya yang tampil
+        assert_eq!(
+            reader_link_url("https://bank.example@jahat.example/masuk"),
+            Some("https://jahat.example/masuk".into())
+        );
+        assert_eq!(
+            reader_link_url("https://nama:sandi@contoh.id/a?b=1"),
+            Some("https://contoh.id/a?b=1".into())
+        );
+        assert_eq!(
+            reader_link_label("Bank Aman", "https://jahat.example/masuk"),
+            "↗ Bank Aman (jahat.example)"
+        );
+        assert_eq!(
+            reader_link_label("contoh.id", "https://contoh.id/a"),
+            "↗ contoh.id"
+        );
+        // skema berbahaya/relatif/spasi/host kosong ditolak
+        for buruk in [
+            "javascript:alert(1)",
+            "data:text/html,halo",
+            "file:///C:/rahasia.txt",
+            "blob:https://contoh.id/x",
+            "//contoh.id/a",
+            "/relatif",
+            "https://",
+            "https://contoh .id/a",
+            "https://contoh.id/a b",
+            "",
+        ] {
+            assert!(reader_link_url(buruk).is_none(), "{buruk}");
+        }
+        // payload: tautan sah jadi blok a beralamat bersih,
+        // tautan javascript dibuang, teks kosong jadi host
+        let body = concat!(
+            "{\"cmd\":\"reader\",\"id\":7,\"token\":42,\"title\":\"T\",\"blocks\":[",
+            "{\"k\":\"p\",\"t\":\"Paragraf pembuka artikel.\"},",
+            "{\"k\":\"a\",\"t\":\"Sumber\",\"u\":\"https://u:p@sumber.example/x\"},",
+            "{\"k\":\"a\",\"t\":\"Klik\",\"u\":\"javascript:alert(1)\"},",
+            "{\"k\":\"a\",\"t\":\"\",\"u\":\"https://kosong.example/y\"}]}"
+        );
+        let (_, _, doc) = parse_reader_payload(body).unwrap();
+        let tautan: Vec<(&str, &str)> = doc
+            .blocks
+            .iter()
+            .filter(|b| b.kind == "a")
+            .map(|b| (b.text.as_str(), b.url.as_str()))
+            .collect();
+        assert_eq!(
+            tautan,
+            [
+                ("Sumber", "https://sumber.example/x"),
+                ("kosong.example", "https://kosong.example/y")
+            ]
+        );
+        // label lokal persis, dua bahasa
+        assert_eq!(
+            reader_snapshot_label(false),
+            "Mode baca lokal — tampilan disederhanakan di perangkat ini"
+        );
+        assert_eq!(
+            reader_snapshot_label(true),
+            "Local reader mode — a simplified view on this device"
+        );
     }
 
     #[test]

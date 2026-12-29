@@ -403,6 +403,16 @@ struct Shared {
     /// roda mouse dan tombol gulir. Cell karena paint
     /// memegang &Shared.
     reader_scroll_max: std::cell::Cell<i32>,
+    /// Area klik baris tautan mode baca hasil lukisan
+    /// terakhir: (nomor baris panel, rect layar). Diisi
+    /// ulang tiap paint_reader dari baris yang benar-benar
+    /// terlihat, jadi klik tidak pernah menebak geometri
+    /// teks membungkus. RefCell karena paint memegang
+    /// &Shared.
+    reader_link_rects: RefCell<Vec<(usize, RECT)>>,
+    /// Huruf tautan mode baca 18px bergaris bawah, dibuat
+    /// sekali di install.
+    font_reader_link: HFONT,
     /// Some(nama grup lama) selama kolom alamat dipakai
     /// mengedit nama grup; Enter menerapkan, Esc batal.
     rename_mode: Option<String>,
@@ -1046,7 +1056,9 @@ unsafe fn wrapped_text_height(hdc: HDC, width: i32, txt: &str) -> i32 {
 /// aksen, isi 18px rata kiri satu kolom. Baris panel =
 /// (teks, jenis): title/h1 font judul, h2-h6 aksen, li
 /// berpenanda titik, blockquote garis kiri + redup, pre
-/// dan note redup. Tombol Tutup berlabel jelas, area klik
+/// dan note redup, a tautan aksen bergaris bawah yang
+/// area kliknya dicatat buat on_click. Tombol Tutup
+/// berlabel jelas, area klik
 /// 88x44, tetap di kanan atas tidak ikut gulir.
 /// Semua teks polos dari host yang sudah disanitasi; tidak
 /// ada HTML yang digambar. Gulir maksimum hasil ukur
@@ -1071,7 +1083,11 @@ unsafe fn paint_reader(hdc: HDC, w: i32, h: i32, sh: &Shared, p: &Palette) {
     for (main, kind) in &snap.panel_rows {
         let big = matches!(kind.as_str(), "title" | "h1");
         SelectObject(hdc, if big { sh.font_reader_title } else { sh.font_reader } as _);
-        let indent = if kind == "li" || kind == "blockquote" { s(scale, 18) } else { 0 };
+        let indent = if kind == "li" || kind == "blockquote" || kind == "a" {
+            s(scale, 18)
+        } else {
+            0
+        };
         heights.push(wrapped_text_height(hdc, col_w - indent, main));
     }
     let content_h: i32 = heights.iter().sum::<i32>()
@@ -1081,13 +1097,29 @@ unsafe fn paint_reader(hdc: HDC, w: i32, h: i32, sh: &Shared, p: &Palette) {
     sh.reader_scroll_max.set(max_scroll);
     let scroll = sh.panel_scroll.clamp(0, max_scroll);
 
+    sh.reader_link_rects.borrow_mut().clear();
     let mut y = top - scroll;
-    for ((main, kind), height) in snap.panel_rows.iter().zip(heights.iter()) {
+    for (row, ((main, kind), height)) in
+        snap.panel_rows.iter().zip(heights.iter()).enumerate()
+    {
         let bottom = y + height;
         if bottom >= top && y < h {
             let big = matches!(kind.as_str(), "title" | "h1");
-            SelectObject(hdc, if big { sh.font_reader_title } else { sh.font_reader } as _);
-            let indent = if kind == "li" || kind == "blockquote" { s(scale, 18) } else { 0 };
+            SelectObject(
+                hdc,
+                if big {
+                    sh.font_reader_title
+                } else if kind == "a" {
+                    sh.font_reader_link
+                } else {
+                    sh.font_reader
+                } as _,
+            );
+            let indent = if kind == "li" || kind == "blockquote" || kind == "a" {
+                s(scale, 18)
+            } else {
+                0
+            };
             if kind == "li" {
                 let dot = RECT { left: x0, top: y, right: x0 + indent, bottom };
                 text(hdc, &dot, "•", p.accent, DT_SINGLELINE);
@@ -1097,11 +1129,16 @@ unsafe fn paint_reader(hdc: HDC, w: i32, h: i32, sh: &Shared, p: &Palette) {
                 fill(hdc, &bar, p.accent);
             }
             let color = match kind.as_str() {
-                "h2" | "h3" | "h4" | "h5" | "h6" => p.accent,
+                "h2" | "h3" | "h4" | "h5" | "h6" | "a" => p.accent,
                 "blockquote" | "pre" | "note" => p.muted,
                 _ => p.fg,
             };
             let r = RECT { left: x0 + indent, top: y, right: x0 + col_w, bottom };
+            if kind == "a" {
+                // Area klik persis rect lukisan baris ini;
+                // main memetakan nomor baris ke alamatnya.
+                sh.reader_link_rects.borrow_mut().push((row, r));
+            }
             text(hdc, &r, main, color, DT_WORDBREAK | DT_NOPREFIX);
         }
         y = bottom + gap;
@@ -2053,10 +2090,28 @@ unsafe fn on_click(hwnd: HWND, x: i32, y: i32) {
                 return;
             }
         }
-        if snap.panel == Panel::Reader || snap.panel == Panel::QrAddress {
-            // Klik isi mode baca/panel QR tidak navigasi
-            // dan tidak melakukan apa-apa; hanya tombol
-            // tutup/Esc.
+        if snap.panel == Panel::Reader {
+            // Hanya baris tautan yang bisa diklik, pada
+            // rect persis lukisan terakhir; klik teks biasa
+            // tidak melakukan apa-apa. Main yang menilai
+            // nomor barisnya dan navigasi di tab sama.
+            let row = SHARED.with(|cell| {
+                cell.borrow().as_ref().and_then(|sh| {
+                    sh.reader_link_rects
+                        .borrow()
+                        .iter()
+                        .find(|(_, r)| in_rect(r, x, y))
+                        .map(|(i, _)| *i)
+                })
+            });
+            if let Some(i) = row {
+                push_action(Action::PanelRow(i));
+            }
+            return;
+        }
+        if snap.panel == Panel::QrAddress {
+            // Klik isi panel QR tidak navigasi dan tidak
+            // melakukan apa-apa; hanya tombol tutup/Esc.
             return;
         }
         let scroll = SHARED.with(|cell| cell.borrow().as_ref().map(|sh| sh.panel_scroll).unwrap_or(0));
@@ -2872,6 +2927,12 @@ pub fn install(hwnd_isize: isize, scale: f64, wake: Box<dyn Fn()>) {
             -s(scale, 30), 0, 0, 0, 600, 0, 0, 0, 0, 0, 0, 5, 0,
             wide("Segoe UI").as_ptr(),
         );
+        // CreateFontW: parameter sesudah italic adalah
+        // underline; tautan mode baca 18px bergaris bawah.
+        let font_reader_link = CreateFontW(
+            -s(scale, 18), 0, 0, 0, 400, 0, 1, 0, 0, 0, 0, 5, 0,
+            wide("Segoe UI").as_ptr(),
+        );
         let mut client: RECT = std::mem::zeroed();
         GetClientRect(hwnd, &mut client);
         let r = edit_rect(client.right, scale, "");
@@ -2935,6 +2996,8 @@ pub fn install(hwnd_isize: isize, scale: f64, wake: Box<dyn Fn()>) {
                 brush_field: CreateSolidBrush(palette(true).field),
                 find_mode: false,
                 reader_scroll_max: std::cell::Cell::new(0),
+                reader_link_rects: RefCell::new(Vec::new()),
+                font_reader_link,
                 rename_mode: None,
                 bookmark_edit: false,
                 bookmark_search: false,

@@ -1842,6 +1842,11 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
         /// ketemu, halaman masuk, atau isi iframe).
         reader_reason: ReaderUnavailable,
         reader_seq: u64,
+        /// Peta baris panel mode baca yang bisa diklik:
+        /// (nomor baris lukisan, alamat tautan bersih),
+        /// dibangun ulang tiap panel_rows dari dokumen
+        /// memori yang sama dan dibersihkan bersamanya.
+        reader_link_rows: Vec<(usize, String)>,
         /// Picture-in-picture video: tab pemilik PiP menurut
         /// status terakhir dari halaman (`pip_tab`, token
         /// permintaan masuknya di `pip_token` buat mencocokkan
@@ -4126,6 +4131,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             self.reader_pending = None;
             self.reader_unavailable = false;
             self.reader_reason = ReaderUnavailable::NoArticle;
+            self.reader_link_rows.clear();
         }
 
         /// Satu pintu ganti panel: meninggalkan panel cari
@@ -4276,6 +4282,40 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             }
         }
 
+
+        /// Klik baris tautan mode baca: keluar mode baca
+        /// dan navigasi ke tujuannya di tab yang sama
+        /// (satu navigasi nyata, tercatat sekali seperti
+        /// klik tautan biasa; tombol Kembali memulihkan
+        /// halaman asal). Baris bukan tautan, peta basi,
+        /// atau tab aktif bukan pemilik dokumen: diam.
+        fn click_reader_row(
+            &mut self,
+            window: &tao::window::Window,
+            row: usize,
+            w: f64,
+            h: f64,
+        ) {
+            let Some(url) = self
+                .reader_link_rows
+                .iter()
+                .find(|(i, _)| *i == row)
+                .map(|(_, u)| u.clone())
+            else {
+                return;
+            };
+            let Some(tab) = self.tabs.get(self.active) else {
+                return;
+            };
+            if self.reader_tab != Some(tab.id) || tab.view.is_none() {
+                return;
+            }
+            // navigate_active menutup panel (dokumen mode
+            // baca ikut dibersihkan set_panel) lalu memuat
+            // tujuan di webview tab yang sama; tidak ada
+            // tab/proses/renderer baru.
+            self.navigate_active(window, &url, w, h);
+        }
 
         fn clear_site_info(&mut self) {
             self.site_info_tab = None;
@@ -8850,6 +8890,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                     // penanda terpotong baris terakhir.
                     let title = if en { "Reader mode" } else { "Mode baca" }.into();
                     if self.reader_unavailable {
+                        self.reader_link_rows.clear();
                         return (
                             title,
                             vec![(
@@ -8860,6 +8901,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                         );
                     }
                     let Some(doc) = &self.reader_doc else {
+                        self.reader_link_rows.clear();
                         return (
                             title,
                             vec![(
@@ -8890,19 +8932,28 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                     if doc.media_active {
                         rows.push((reader_media_label(en).into(), "note".into()));
                     }
-                    rows.extend(doc.blocks.iter().map(|b| {
+                    // Baris tautan tampil dengan host tujuan
+                    // sebenarnya dan nomor barisnya dipetakan
+                    // buat klik; peta dibangun dari dokumen
+                    // yang sama persis dengan yang dilukis.
+                    let mut link_rows: Vec<(usize, String)> = Vec::new();
+                    for b in &doc.blocks {
                         if b.kind == "img" {
-                            (reader_image_label(&b.text, en), "note".into())
+                            rows.push((reader_image_label(&b.text, en), "note".into()));
+                        } else if b.kind == "a" {
+                            link_rows.push((rows.len(), b.url.clone()));
+                            rows.push((reader_link_label(&b.text, &b.url), "a".into()));
                         } else {
-                            (b.text.clone(), b.kind.clone())
+                            rows.push((b.text.clone(), b.kind.clone()));
                         }
-                    }));
+                    }
                     if doc.truncated {
                         rows.push((
                             reader_truncated_label(en).into(),
                             "note".into(),
                         ));
                     }
+                    self.reader_link_rows = link_rows;
                     (title, rows)
                 }
                 Panel::SiteInfo => {
@@ -10279,6 +10330,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             reader_unavailable: false,
             reader_reason: ReaderUnavailable::NoArticle,
             reader_seq: 0,
+            reader_link_rows: Vec::new(),
             pip_tab: None,
             pip_token: 0,
             pip_url: String::new(),
@@ -11337,8 +11389,10 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 Panel::Settings => app.cycle_setting(i),
                 Panel::Extensions => app.toggle_extension_row(i),
                 Panel::Tabs => app.click_tab_search_row(window, i, w, h),
-                // Klik isi mode baca tidak navigasi.
-                Panel::Reader => {}
+                // Klik baris tautan mode baca keluar mode
+                // baca dan navigasi di tab yang sama; baris
+                // teks biasa tidak melakukan apa-apa.
+                Panel::Reader => app.click_reader_row(window, i, w, h),
                 // Klik isi panel QR tidak navigasi.
                 Panel::QrAddress => {}
                 Panel::SiteInfo => app.click_site_info_row(i),
