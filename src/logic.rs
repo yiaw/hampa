@@ -8139,6 +8139,116 @@ pub fn open_disposable_status_label(en: bool, outcome: &str) -> String {
     }
 }
 
+/// Batas persetujuan klik pertama bookmark tab privat/
+/// sekali pakai (Pangu): lewat 30 detik keadaan yakin
+/// batal sendiri, klik berikutnya adalah klik pertama
+/// lagi dengan peringatan ulang, bukan penyimpanan.
+pub const PRIVATE_BOOKMARK_CONFIRM_SECS: u64 = 30;
+
+/// Persetujuan klik pertama yang sedang menunggu klik
+/// kedua, memori saja dan tidak pernah ditulis ke disk.
+/// Terikat tab, profil, jenis tab, dan alamat persis
+/// saat peringatan tampil (Hermod): ganti tab, alamat
+/// berubah (termasuk redirect dan parameter pelacak
+/// yang beda, Urd), tab ditutup, atau profil berganti
+/// membatalkannya, jadi klik kedua hanya pernah
+/// menyimpan alamat yang benar-benar diperingatkan.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrivateBookmarkPending {
+    pub tab_id: u64,
+    pub kind: String,
+    pub url: String,
+    pub profile: String,
+}
+
+impl PrivateBookmarkPending {
+    pub fn matches(&self, tab_id: u64, kind: &str, url: &str, profile: &str) -> bool {
+        self.tab_id == tab_id
+            && self.kind == kind
+            && self.url == url
+            && self.profile == profile
+    }
+}
+
+/// Keputusan satu klik bintang/Ctrl+D pada tab aktif.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrivateBookmarkAction {
+    /// Klik pertama tab privat/sekali pakai: tampilkan
+    /// peringatan saja, tidak menyimpan apa pun dan
+    /// bintang belum terisi.
+    Warn,
+    /// Klik kedua yang sah sesudah peringatan: simpan
+    /// lalu toast tersimpan.
+    SaveConfirmed,
+    /// Tab normal: simpan langsung seperti perilaku lama.
+    SaveNormal,
+    /// Alamat sudah ter-bookmark: hapus langsung tanpa
+    /// peringatan di jenis tab apa pun (Urd), karena
+    /// menghapus mengurangi jejak di profil.
+    Remove,
+}
+
+/// Nilai klik bintang/Ctrl+D (Sif/Hermod/Urd/Skadi):
+/// menambah bookmark dari tab privat/sekali pakai wajib
+/// dua langkah karena alamatnya keluar dari janji
+/// privat/sekali pakai dan menetap di profil; klik
+/// pertama hanya peringatan, klik kedua pada tab,
+/// profil, jenis, dan alamat persis yang sama dalam
+/// PRIVATE_BOOKMARK_CONFIRM_SECS baru menyimpan.
+/// Menghapus bookmark yang sudah ada selalu satu klik
+/// tanpa peringatan, dan menambah lagi sesudah dihapus
+/// di sesi privat yang sama kembali dua langkah karena
+/// persetujuan lama sudah habis dipakai. Tab normal
+/// persis perilaku lama. Bintang dan Ctrl+D lewat
+/// jalur yang sama, tanpa shortcut baru.
+pub fn private_bookmark_decision(
+    kind: &str,
+    already_bookmarked: bool,
+    pending: Option<(&PrivateBookmarkPending, u64)>,
+    tab_id: u64,
+    url: &str,
+    profile: &str,
+) -> PrivateBookmarkAction {
+    if already_bookmarked {
+        return PrivateBookmarkAction::Remove;
+    }
+    if kind != "private" && kind != "sekali-pakai" {
+        return PrivateBookmarkAction::SaveNormal;
+    }
+    match pending {
+        Some((armed, elapsed_secs))
+            if elapsed_secs < PRIVATE_BOOKMARK_CONFIRM_SECS
+                && armed.matches(tab_id, kind, url, profile) =>
+        {
+            PrivateBookmarkAction::SaveConfirmed
+        }
+        _ => PrivateBookmarkAction::Warn,
+    }
+}
+
+/// Teks peringatan klik pertama (Sif): menyebut akibat
+/// sebenarnya, alamat tersimpan di profil dan tetap ada
+/// sesudah tab ditutup, label jenis tabnya dibedakan
+/// (Forseti), tanpa kata menakutkan dan tanpa judul
+/// atau alamat tab di dalam teksnya.
+pub fn private_bookmark_warning_label(en: bool, kind: &str) -> &'static str {
+    match (en, kind) {
+        (true, "sekali-pakai") => "One-time tab: this address will be saved as a bookmark in your profile and will remain after the tab is closed. Click the star again to save it.",
+        (true, _) => "Private tab: this address will be saved as a bookmark in your profile and will remain after the tab is closed. Click the star again to save it.",
+        (false, "sekali-pakai") => "Tab sekali pakai: alamat ini akan tersimpan sebagai bookmark di profil dan tetap ada setelah tab ditutup. Klik bintang sekali lagi untuk menyimpan.",
+        (false, _) => "Tab privat: alamat ini akan tersimpan sebagai bookmark di profil dan tetap ada setelah tab ditutup. Klik bintang sekali lagi untuk menyimpan.",
+    }
+}
+
+/// Toast sesudah klik kedua benar-benar menyimpan (Sif).
+pub fn private_bookmark_saved_label(en: bool) -> &'static str {
+    if en {
+        "Bookmark saved to your profile."
+    } else {
+        "Bookmark tersimpan di profil."
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -14068,6 +14178,174 @@ mod tests {
         assert_eq!(
             open_disposable_status_label(false, "unavailable"),
             "Alamat ini tidak bisa dibuka di tab sekali pakai."
+        );
+    }
+
+    #[test]
+    fn bookmark_privat_dua_langkah_klik_pertama_tidak_simpan() {
+        // Klik pertama tab privat/sekali pakai hanya
+        // peringatan (Sif), klik kedua persis sama baru
+        // simpan; tanpa persetujuan tidak pernah simpan.
+        for kind in ["private", "sekali-pakai"] {
+            assert_eq!(
+                private_bookmark_decision(kind, false, None, 7, "https://a.id/", "Utama"),
+                PrivateBookmarkAction::Warn,
+                "{kind}"
+            );
+            let armed = PrivateBookmarkPending {
+                tab_id: 7,
+                kind: kind.into(),
+                url: "https://a.id/".into(),
+                profile: "Utama".into(),
+            };
+            assert_eq!(
+                private_bookmark_decision(
+                    kind,
+                    false,
+                    Some((&armed, 1)),
+                    7,
+                    "https://a.id/",
+                    "Utama"
+                ),
+                PrivateBookmarkAction::SaveConfirmed,
+                "{kind}"
+            );
+        }
+    }
+
+    #[test]
+    fn bookmark_privat_ganti_tab_alamat_jenis_profil_batal() {
+        // Persetujuan terikat tab+profil+jenis+alamat
+        // persis (Hermod): klik di tab lain (termasuk tab
+        // privat lain beralamat sama), alamat berubah
+        // termasuk parameter pelacak beda (Urd), jenis
+        // beda, atau profil beda semuanya peringatan ulang.
+        let armed = PrivateBookmarkPending {
+            tab_id: 7,
+            kind: "private".into(),
+            url: "https://a.id/?utm_source=x".into(),
+            profile: "Utama".into(),
+        };
+        for (tab_id, kind, url, profile) in [
+            (8, "private", "https://a.id/?utm_source=x", "Utama"),
+            (7, "private", "https://a.id/?utm_source=y", "Utama"),
+            (7, "private", "https://b.id/", "Utama"),
+            (7, "sekali-pakai", "https://a.id/?utm_source=x", "Utama"),
+            (7, "private", "https://a.id/?utm_source=x", "Kerja"),
+        ] {
+            assert_eq!(
+                private_bookmark_decision(kind, false, Some((&armed, 1)), tab_id, url, profile),
+                PrivateBookmarkAction::Warn,
+                "{tab_id} {kind} {url} {profile}"
+            );
+        }
+    }
+
+    #[test]
+    fn bookmark_privat_kedaluwarsa_tiga_puluh_detik() {
+        // Tepat sebelum batas masih sah, pas batas dan
+        // sesudahnya peringatan ulang (Pangu).
+        let armed = PrivateBookmarkPending {
+            tab_id: 7,
+            kind: "sekali-pakai".into(),
+            url: "https://a.id/".into(),
+            profile: "Utama".into(),
+        };
+        let nilai = |elapsed| {
+            private_bookmark_decision(
+                "sekali-pakai",
+                false,
+                Some((&armed, elapsed)),
+                7,
+                "https://a.id/",
+                "Utama",
+            )
+        };
+        assert_eq!(nilai(0), PrivateBookmarkAction::SaveConfirmed);
+        assert_eq!(
+            nilai(PRIVATE_BOOKMARK_CONFIRM_SECS - 1),
+            PrivateBookmarkAction::SaveConfirmed
+        );
+        assert_eq!(nilai(PRIVATE_BOOKMARK_CONFIRM_SECS), PrivateBookmarkAction::Warn);
+        assert_eq!(nilai(3600), PrivateBookmarkAction::Warn);
+    }
+
+    #[test]
+    fn bookmark_hapus_tanpa_peringatan_dan_normal_langsung() {
+        // Sudah ter-bookmark: hapus satu klik tanpa
+        // peringatan di semua jenis, ada persetujuan atau
+        // tidak (Urd). Tab normal belum ter-bookmark:
+        // simpan langsung perilaku lama, persetujuan basi
+        // dari tab privat tidak menghalangi.
+        let armed = PrivateBookmarkPending {
+            tab_id: 7,
+            kind: "private".into(),
+            url: "https://a.id/".into(),
+            profile: "Utama".into(),
+        };
+        for kind in ["normal", "private", "sekali-pakai"] {
+            assert_eq!(
+                private_bookmark_decision(kind, true, None, 7, "https://a.id/", "Utama"),
+                PrivateBookmarkAction::Remove,
+                "{kind}"
+            );
+            assert_eq!(
+                private_bookmark_decision(
+                    kind,
+                    true,
+                    Some((&armed, 1)),
+                    7,
+                    "https://a.id/",
+                    "Utama"
+                ),
+                PrivateBookmarkAction::Remove,
+                "{kind}"
+            );
+        }
+        assert_eq!(
+            private_bookmark_decision("normal", false, None, 7, "https://a.id/", "Utama"),
+            PrivateBookmarkAction::SaveNormal
+        );
+        assert_eq!(
+            private_bookmark_decision(
+                "normal",
+                false,
+                Some((&armed, 1)),
+                9,
+                "https://a.id/",
+                "Utama"
+            ),
+            PrivateBookmarkAction::SaveNormal
+        );
+    }
+
+    #[test]
+    fn bookmark_privat_label_peringatan_dan_tersimpan() {
+        // Teks Sif persis, label jenis dibedakan, dua
+        // bahasa, tanpa judul/alamat tab di dalamnya.
+        assert_eq!(
+            private_bookmark_warning_label(false, "private"),
+            "Tab privat: alamat ini akan tersimpan sebagai bookmark di profil dan tetap ada setelah tab ditutup. Klik bintang sekali lagi untuk menyimpan."
+        );
+        assert_eq!(
+            private_bookmark_warning_label(false, "sekali-pakai"),
+            "Tab sekali pakai: alamat ini akan tersimpan sebagai bookmark di profil dan tetap ada setelah tab ditutup. Klik bintang sekali lagi untuk menyimpan."
+        );
+        assert_eq!(
+            private_bookmark_warning_label(true, "private"),
+            "Private tab: this address will be saved as a bookmark in your profile and will remain after the tab is closed. Click the star again to save it."
+        );
+        assert_eq!(
+            private_bookmark_warning_label(true, "sekali-pakai"),
+            "One-time tab: this address will be saved as a bookmark in your profile and will remain after the tab is closed. Click the star again to save it."
+        );
+        assert_eq!(
+            private_bookmark_saved_label(false),
+            "Bookmark tersimpan di profil."
+        );
+        assert_eq!(
+            private_bookmark_saved_label(true),
+            "Bookmark saved to your profile."
         );
     }
 }

@@ -1683,6 +1683,14 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
         /// dan lewat batas waktu membatalkannya. Memori
         /// saja.
         bookmark_delete_confirm: Option<(usize, String, String, Instant)>,
+        /// Persetujuan klik pertama menambah bookmark dari
+        /// tab privat/sekali pakai yang sedang menunggu
+        /// klik kedua (Sif/Hermod): terikat tab, profil,
+        /// jenis, dan alamat persis plus waktunya. Ganti
+        /// tab, alamat berubah, tab ditutup, dan lewat 30
+        /// detik membatalkannya. Memori saja, tidak pernah
+        /// masuk disk/riwayat/sesi/log.
+        private_bookmark_pending: Option<(PrivateBookmarkPending, Instant)>,
         /// Konfirmasi hapus satu entri daftar unduhan
         /// yang sedang dipersenjatai: (indeks asli,
         /// nama, path, state, url, waktu klik pertama)
@@ -2444,7 +2452,14 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             if index >= self.tabs.len() {
                 return;
             }
-            // Ganti tab menutup daftar saran tab sebelumnya.
+            // Ganti tab menutup daftar saran tab sebelumnya
+            // dan membatalkan persetujuan klik pertama
+            // bookmark privat/sekali pakai (Hermod): kembali
+            // ke tab itu sesudahnya mulai dari peringatan
+            // lagi, bukan klik kedua.
+            if index != self.active {
+                self.private_bookmark_pending = None;
+            }
             self.clear_suggestions();
             // Klik label grup terlipat (anggota pertamanya) atau
             // mengaktifkan anggota tersembunyi membuka lipatan
@@ -3532,6 +3547,17 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 return false;
             }
             let tab = self.tabs.remove(index);
+            // Tab pemilik persetujuan klik pertama bookmark
+            // privat/sekali pakai tertutup: persetujuannya
+            // ikut batal, tidak ada yang tersimpan (Hermod).
+            if self
+                .private_bookmark_pending
+                .as_ref()
+                .map(|(armed, _)| armed.tab_id)
+                == Some(tab.id)
+            {
+                self.private_bookmark_pending = None;
+            }
             // Tutup tab pemilik PiP membersihkan status PiP
             // host; permintaan menu yang masih terbang buat
             // tab itu ikut dibuang biar hasilnya basi.
@@ -5562,6 +5588,11 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
         }
 
         fn navigate_active(&mut self, window: &tao::window::Window, input: &str, w: f64, h: f64) {
+            // Navigasi yang diketik membatalkan persetujuan
+            // klik pertama bookmark privat/sekali pakai:
+            // alamat tujuan bukan alamat yang diperingatkan
+            // (Hermod), walau nanti kembali ke alamat lama.
+            self.private_bookmark_pending = None;
             self.clear_suggestions();
             // view-source: skema selain http/https yang diketik
             // manual ditolak di tempat: toast singkat, tab dan
@@ -5679,10 +5710,65 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             self.set_panel(Panel::Bookmarks);
         }
 
+        /// Bintang dan Ctrl+D lewat sini (Skadi, tanpa
+        /// shortcut baru): tab normal persis perilaku lama,
+        /// menghapus bookmark yang sudah ada selalu satu
+        /// klik tanpa peringatan (Urd), dan menambah dari
+        /// tab privat/sekali pakai wajib dua langkah
+        /// (Sif/Hermod) — klik pertama hanya toast
+        /// peringatan jujur dua bahasa dan tidak menyimpan
+        /// apa pun, klik kedua pada tab, profil, jenis, dan
+        /// alamat persis yang sama dalam 30 detik baru
+        /// menyimpan + toast tersimpan. Persetujuan klik
+        /// pertama memori saja; ganti tab, alamat berubah,
+        /// tab ditutup, dan kedaluwarsa membatalkannya.
+        /// Nol proses/renderer/fetch baru.
         fn toggle_bookmark_active(&mut self) {
-            if let Some(tab) = self.tabs.get(self.active) {
-                let (title, url) = (tab.title.clone(), tab.url.clone());
-                if url != HOME_URL {
+            let Some(tab) = self.tabs.get(self.active) else {
+                return;
+            };
+            let (tab_id, kind, title, url) =
+                (tab.id, tab.kind, tab.title.clone(), tab.url.clone());
+            if url == HOME_URL {
+                return;
+            }
+            let pending = self
+                .private_bookmark_pending
+                .as_ref()
+                .map(|(armed, armed_at)| (armed, armed_at.elapsed().as_secs()));
+            let action = private_bookmark_decision(
+                kind.as_str(),
+                self.store.is_bookmarked(&url),
+                pending,
+                tab_id,
+                &url,
+                &self.profile,
+            );
+            let en = self.store.settings.lang == "en";
+            match action {
+                PrivateBookmarkAction::Warn => {
+                    self.private_bookmark_pending = Some((
+                        PrivateBookmarkPending {
+                            tab_id,
+                            kind: kind.as_str().into(),
+                            url,
+                            profile: self.profile.clone(),
+                        },
+                        Instant::now(),
+                    ));
+                    native::show_toast(
+                        self.hwnd,
+                        private_bookmark_warning_label(en, kind.as_str()),
+                    );
+                }
+                PrivateBookmarkAction::SaveConfirmed => {
+                    self.private_bookmark_pending = None;
+                    self.store.toggle_bookmark(&title, &url);
+                    self.store.save_bookmarks();
+                    native::show_toast(self.hwnd, private_bookmark_saved_label(en));
+                }
+                PrivateBookmarkAction::SaveNormal | PrivateBookmarkAction::Remove => {
+                    self.private_bookmark_pending = None;
                     self.store.toggle_bookmark(&title, &url);
                     self.store.save_bookmarks();
                 }
@@ -9799,6 +9885,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             history_delete_confirm: None,
             history_export_confirm: false,
             bookmark_delete_confirm: None,
+            private_bookmark_pending: None,
             download_delete_confirm: None,
             download_cancel_confirm: None,
             download_clear_confirm: None,
@@ -10065,6 +10152,19 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                             tab.favicon_origin = favicon_origin.clone();
                         }
                     }
+                }
+                // Alamat tab pemilik persetujuan klik pertama
+                // bookmark privat/sekali pakai berubah karena
+                // navigasi/redirect: persetujuan batal, klik
+                // berikutnya peringatan ulang buat alamat
+                // barunya (Hermod).
+                if app
+                    .private_bookmark_pending
+                    .as_ref()
+                    .map(|(armed, _)| armed.tab_id == id && armed.url != canonical_url(&url))
+                    .unwrap_or(false)
+                {
+                    app.private_bookmark_pending = None;
                 }
                 if let Some(tab) = app.tabs.iter_mut().find(|t| t.id == id) {
                     if !url.starts_with("about:") && !url.starts_with("data:") {
