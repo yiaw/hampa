@@ -1,6 +1,7 @@
 //! Penyimpanan JSON lokal: settings, bookmark, riwayat, sesi.
 use crate::logic::{
-    bookmark_dedupe_key, canonicalize_stored_url, clean_untrusted_text,
+    bookmark_dedupe_key, canonicalize_stored_url, clean_stored_url_password,
+    clean_untrusted_text,
     export_bookmarks_html, export_history_html,
     host_of,
     parse_bookmark_import, parse_settings, reading_list_url_ok, resolve_bookmark_index,
@@ -142,6 +143,17 @@ pub struct StartupInfo {
     pub crashed: bool,
     pub from_backup: bool,
     pub corrupt: bool,
+    /// Kata sandi plaintext benar-benar ditemukan dan
+    /// dibersihkan dari alamat tersimpan lama profil
+    /// ini (riwayat, bookmark, sesi tab termasuk
+    /// cadangannya) dan setiap berkas yang berubah
+    /// berhasil ditulis ulang. Gagal menulis satu saja
+    /// berarti false: tidak ada klaim selesai, dan
+    /// pembersihan dicoba lagi pada muat berikutnya.
+    /// Sekali saja secara alami: muat berikutnya tidak
+    /// menemukan kata sandi lagi, dan jalur simpan
+    /// baru tidak memasukkannya kembali.
+    pub passwords_cleaned: bool,
 }
 
 /// Penanda berjalan per profil: isinya run id + waktu saja,
@@ -192,38 +204,58 @@ fn should_rotate_backup(now: u64, last_backup_unix: u64, changed: bool, force: b
 }
 
 /// Pemberitahuan awal sekali per launch, pendek buat toast
-/// chrome native. None = start bersih tanpa masalah sesi.
+/// chrome native. None = start bersih tanpa masalah sesi
+/// dan tanpa pembersihan kata sandi. Pembersihan kata
+/// sandi alamat tersimpan lama (sif) diberitahukan satu
+/// kali hanya bila benar-benar ada kata sandi yang
+/// dibersihkan dan tertulis (passwords_cleaned), tanpa
+/// alamat, nama pengguna, kata sandi, atau jumlahnya;
+/// digabung pendek dengan kabar sesi bila dua-duanya
+/// terjadi pada launch yang sama supaya tidak ada yang
+/// hilang diam-diam.
 pub fn startup_notice(info: StartupInfo, restored_tabs: usize, lang: &str) -> Option<&'static str> {
     let en = lang == "en";
+    let cleaned = info.passwords_cleaned;
     if info.corrupt {
-        Some(if en {
-            "Session file damaged"
-        } else {
-            "Berkas sesi rusak"
+        Some(match (en, cleaned) {
+            (true, true) => "Session damaged; passwords removed",
+            (true, false) => "Session file damaged",
+            (false, true) => "Sesi rusak; sandi lama dibersihkan",
+            (false, false) => "Berkas sesi rusak",
         })
     } else if info.from_backup && info.crashed {
-        Some(if en {
-            "Crash: session from backup"
-        } else {
-            "Crash: sesi dari cadangan"
+        Some(match (en, cleaned) {
+            (true, true) => "Crash, backup session; passwords removed",
+            (true, false) => "Crash: session from backup",
+            (false, true) => "Crash, sesi cadangan; sandi dibersihkan",
+            (false, false) => "Crash: sesi dari cadangan",
         })
     } else if info.from_backup {
-        Some(if en {
-            "Session restored from backup"
-        } else {
-            "Sesi dipulihkan dari cadangan"
+        Some(match (en, cleaned) {
+            (true, true) => "Backup session; passwords removed",
+            (true, false) => "Session restored from backup",
+            (false, true) => "Sesi cadangan; sandi dibersihkan",
+            (false, false) => "Sesi dipulihkan dari cadangan",
         })
     } else if info.crashed && restored_tabs > 0 {
-        Some(if en {
-            "Session restored after a crash"
-        } else {
-            "Sesi dipulihkan sesudah crash"
+        Some(match (en, cleaned) {
+            (true, true) => "Session restored; passwords removed",
+            (true, false) => "Session restored after a crash",
+            (false, true) => "Sesi dipulihkan; sandi dibersihkan",
+            (false, false) => "Sesi dipulihkan sesudah crash",
         })
     } else if info.crashed {
+        Some(match (en, cleaned) {
+            (true, true) => "Unclean close; passwords removed",
+            (true, false) => "Hampa did not close cleanly",
+            (false, true) => "Tutup tidak bersih; sandi dibersihkan",
+            (false, false) => "Hampa tidak ditutup bersih",
+        })
+    } else if cleaned {
         Some(if en {
-            "Hampa did not close cleanly"
+            "Saved-address passwords removed"
         } else {
-            "Hampa tidak ditutup bersih"
+            "Kata sandi tersimpan dibersihkan"
         })
     } else {
         None
@@ -238,7 +270,10 @@ fn now_unix() -> u64 {
 }
 
 /// Tulis kecil atomik: berkas sementara di folder sama lalu
-/// rename, jadi pembaca tidak pernah melihat isi separuh.
+/// rename, jadi pembaca tidak pernah melihat isi separuh
+/// dan gagal di tengah meninggalkan berkas lama utuh.
+/// Berkas sementara dibersihkan pada jalur gagal, jadi
+/// tidak ada sisa salinan isi di folder profil.
 fn write_text_atomic(path: &Path, text: &str) -> bool {
     if let Some(parent) = path.parent() {
         if std::fs::create_dir_all(parent).is_err() {
@@ -249,7 +284,15 @@ fn write_text_atomic(path: &Path, text: &str) -> bool {
         "{}.tmp",
         path.file_name().unwrap_or_default().to_string_lossy()
     ));
-    std::fs::write(&tmp, text).is_ok() && std::fs::rename(&tmp, path).is_ok()
+    if std::fs::write(&tmp, text).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return false;
+    }
+    if std::fs::rename(&tmp, path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return false;
+    }
+    true
 }
 
 /// Tulis berkas ekspor pilihan pengguna (masukan Maat):
@@ -283,27 +326,61 @@ pub fn write_export_file(path: &Path, text: &str) -> bool {
     true
 }
 
-fn read_json<T: for<'de> Deserialize<'de> + Default>(path: &Path) -> T {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
-}
-
 /// Tulis JSON atomik; true hanya kalau berkas tujuan
 /// benar-benar terganti, supaya pemanggil yang mengklaim
 /// "tersimpan" ke pengguna tidak berbohong saat disk gagal.
 fn write_json<T: Serialize>(path: &Path, value: &T) -> bool {
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
     match serde_json::to_string_pretty(value) {
-        Ok(s) => {
-            let tmp = path.with_extension("json.tmp");
-            std::fs::write(&tmp, s).is_ok() && std::fs::rename(&tmp, path).is_ok()
-        }
+        Ok(s) => write_text_atomic(path, &s),
         Err(_) => false,
     }
+}
+
+/// Tulis ulang berkas profil hasil pembersihan kata
+/// sandi (skadi): hanya bila isi berkas di disk masih
+/// persis isi yang dibaca saat muat, jadi perubahan
+/// instans lain di antara baca dan ganti tidak
+/// ditimpa diam-diam. Berkas yang tidak ada saat muat,
+/// sudah berubah, atau tidak terbaca berarti false
+/// dan berkas lama dibiarkan utuh; versi bersih tetap
+/// dipakai di memori dan pembersihan dicoba lagi pada
+/// muat berikutnya. Tidak ada cadangan isi lama yang
+/// dibuat, karena itu mempertahankan kata sandi.
+fn rewrite_text_if_unchanged(path: &Path, original: Option<&str>, text: &str) -> bool {
+    let Some(original) = original else {
+        return false;
+    };
+    match std::fs::read_to_string(path) {
+        Ok(now) if now == original => write_text_atomic(path, text),
+        _ => false,
+    }
+}
+
+fn rewrite_json_if_unchanged<T: Serialize>(
+    path: &Path,
+    original: Option<&str>,
+    value: &T,
+) -> bool {
+    match serde_json::to_string_pretty(value) {
+        Ok(text) => rewrite_text_if_unchanged(path, original, &text),
+        Err(_) => false,
+    }
+}
+
+/// Hasil muat sesi beserta isi asli berkas utama dan
+/// cadangan yang terbaca, buat pembersihan kata sandi
+/// yang hanya menulis ulang berkas yang berubah dan
+/// masih persis seperti saat dibaca.
+struct LoadedSession {
+    session: Session,
+    from_backup: bool,
+    corrupt: bool,
+    /// Isi session.json bila sah dan dipakai.
+    primary_text: Option<String>,
+    /// Isi session.json.bak bila terbaca, sah atau
+    /// tidak; cadangan lama ikut dibersihkan kata
+    /// sandinya walau sesi utama yang dipakai.
+    backup_text: Option<String>,
 }
 
 /// Muat sesi: utama sah dipakai; utama rusak memakai
@@ -313,74 +390,224 @@ fn write_json<T: Serialize>(path: &Path, value: &T) -> bool {
 /// slot karantina sudah terisi berarti berkas rusak dibiarkan
 /// dan pemanggil memberi tahu sekali. Utama tidak ada sama
 /// sekali = profil baru, bukan kerusakan.
-fn load_session(dir: &Path) -> (Session, bool, bool) {
+fn load_session(dir: &Path) -> LoadedSession {
     let primary = dir.join("session.json");
+    let backup_text = std::fs::read_to_string(dir.join(SESSION_BACKUP)).ok();
     let text = match std::fs::read_to_string(&primary) {
         Ok(t) => t,
-        Err(_) if !primary.exists() => return (Session::default(), false, false),
+        Err(_) if !primary.exists() => {
+            return LoadedSession {
+                session: Session::default(),
+                from_backup: false,
+                corrupt: false,
+                primary_text: None,
+                backup_text,
+            }
+        }
         Err(_) => String::new(),
     };
     if let Ok(session) = serde_json::from_str::<Session>(&text) {
-        return (session, false, false);
+        return LoadedSession {
+            session,
+            from_backup: false,
+            corrupt: false,
+            primary_text: Some(text),
+            backup_text,
+        };
     }
     let quarantine = dir.join(SESSION_CORRUPT);
     if !quarantine.exists() {
         let _ = std::fs::rename(&primary, &quarantine);
     }
-    match std::fs::read_to_string(dir.join(SESSION_BACKUP))
-        .ok()
-        .and_then(|t| serde_json::from_str::<Session>(&t).ok())
+    match backup_text
+        .as_deref()
+        .and_then(|t| serde_json::from_str::<Session>(t).ok())
     {
-        Some(session) => (session, true, false),
-        None => (Session::default(), false, true),
+        Some(session) => LoadedSession {
+            session,
+            from_backup: true,
+            corrupt: false,
+            primary_text: None,
+            backup_text,
+        },
+        None => LoadedSession {
+            session: Session::default(),
+            from_backup: false,
+            corrupt: true,
+            primary_text: None,
+            backup_text,
+        },
     }
 }
 
 /// Bookmark lama dikanonisasi host IDN-nya, lalu ganda
-/// menurut kunci dedupe bookmark yang sama seperti impor
-/// (URL kanonis penuh, garis miring ekor dibuang) digabung
-/// ke posisi paling awal supaya susunan user tidak berubah.
-/// Judul kosong di posisi awal diisi judul non-kosong dari
-/// gandanya; judul non-kosong tidak pernah ditimpa.
+/// unicode lawan xn-- untuk URL kanonis yang sama
+/// digabung ke posisi paling awal supaya susunan user
+/// tidak berubah. Judul kosong di posisi awal diisi
+/// judul non-kosong dari gandanya; judul non-kosong
+/// tidak pernah ditimpa. Ganda persis yang dua-duanya
+/// sudah kanonis tidak digabung: itu entri tersimpan
+/// pengguna, termasuk dobel yang muncul sesudah kata
+/// sandi alamat lama dibersihkan (pangu), dan muat
+/// berikutnya tidak boleh menghapusnya diam-diam.
 fn canonicalize_loaded_bookmarks(bookmarks: Vec<Bookmark>) -> Vec<Bookmark> {
-    let mut out: Vec<Bookmark> = Vec::with_capacity(bookmarks.len());
+    let mut out: Vec<(Bookmark, bool)> = Vec::with_capacity(bookmarks.len());
     for mut bookmark in bookmarks {
-        bookmark.url = canonicalize_stored_url(&bookmark.url);
+        let canonical = canonicalize_stored_url(&bookmark.url);
+        let changed = canonical != bookmark.url;
+        bookmark.url = canonical;
         let key = bookmark_dedupe_key(&bookmark.url);
-        if let Some(kept) = out
+        if let Some((kept, kept_changed)) = out
             .iter_mut()
-            .find(|b| bookmark_dedupe_key(&b.url) == key)
+            .find(|(b, _)| bookmark_dedupe_key(&b.url) == key)
+            .filter(|(_, kept_changed)| *kept_changed || changed)
         {
             if kept.title.trim().is_empty() && !bookmark.title.trim().is_empty() {
                 kept.title = bookmark.title;
             }
+            *kept_changed = true;
             continue;
         }
-        out.push(bookmark);
+        out.push((bookmark, changed));
     }
-    out
+    out.into_iter().map(|(bookmark, _)| bookmark).collect()
 }
 
 /// Riwayat lama dikanonisasi host IDN-nya, lalu kunjungan
-/// berurutan ke URL kanonis yang sama digabung persis
-/// aturan add_history (judul non-kosong terakhir menang,
-/// waktu kunjungan terakhir dipakai). Kunjungan yang
-/// terpisah entri lain tetap entri sendiri: itu catatan
-/// kunjungan, bukan ganda yang harus dihapus.
+/// berurutan unicode lawan xn-- ke URL kanonis yang sama
+/// digabung (judul non-kosong terakhir menang, waktu
+/// kunjungan terakhir dipakai). Kunjungan yang terpisah
+/// entri lain tetap entri sendiri, dan kunjungan
+/// berurutan yang dua-duanya sudah kanonis juga tetap
+/// dua catatan, termasuk yang jadi sama sesudah kata
+/// sandi alamat lama dibersihkan (pangu).
 fn canonicalize_loaded_history(history: Vec<HistoryEntry>) -> Vec<HistoryEntry> {
-    let mut out: Vec<HistoryEntry> = Vec::with_capacity(history.len());
+    let mut out: Vec<(HistoryEntry, bool)> = Vec::with_capacity(history.len());
     for mut entry in history {
-        entry.url = canonicalize_stored_url(&entry.url);
-        if let Some(last) = out.last_mut().filter(|h| h.url == entry.url) {
+        let canonical = canonicalize_stored_url(&entry.url);
+        let changed = canonical != entry.url;
+        entry.url = canonical;
+        if let Some((last, last_changed)) = out
+            .last_mut()
+            .filter(|(h, last_changed)| {
+                h.url == entry.url && (*last_changed || changed)
+            })
+        {
             if !entry.title.trim().is_empty() {
                 last.title = entry.title;
             }
             last.at_unix = last.at_unix.max(entry.at_unix);
+            *last_changed = true;
             continue;
         }
-        out.push(entry);
+        out.push((entry, changed));
     }
-    out
+    out.into_iter().map(|(entry, _)| entry).collect()
+}
+
+/// Alamat tanpa awalan skema http/https, buat judul
+/// cadangan bookmark semua tab yang memang menyimpan
+/// bentuk itu.
+fn strip_http_scheme(url: &str) -> Option<&str> {
+    let lower = url.get(..8).unwrap_or("");
+    if lower.eq_ignore_ascii_case("https://") {
+        Some(&url[8..])
+    } else if url
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+    {
+        Some(&url[7..])
+    } else {
+        None
+    }
+}
+
+/// Judul yang persis salinan alamat lama (judul
+/// cadangan saat judul halaman kosong, atau bentuk
+/// tanpa skemanya) ikut dibersihkan, supaya kata
+/// sandi tidak tertinggal di field judul berkas yang
+/// sama. Judul pilihan pengguna yang bukan salinan
+/// persis alamatnya tidak disentuh.
+fn cleaned_title_copy(title: &str, old_url: &str, clean_url: &str) -> Option<String> {
+    if title == old_url {
+        return Some(clean_url.to_string());
+    }
+    if let Some(rest) = strip_http_scheme(old_url) {
+        if title == rest {
+            return Some(
+                strip_http_scheme(clean_url)
+                    .unwrap_or(clean_url)
+                    .to_string(),
+            );
+        }
+    }
+    // Judul salinan bentuk mentah sebelum kanonisasi
+    // host IDN: hanya diterima bila hasil bersihnya
+    // persis alamat bersih entri ini.
+    let (clean_title, _) = clean_stored_url_password(title);
+    if clean_title != title && canonicalize_stored_url(&clean_title) == clean_url {
+        return Some(clean_url.to_string());
+    }
+    None
+}
+
+/// Bersihkan kata sandi dari alamat satu entri di
+/// tempat: entri tidak dihapus/digabung/ditata ulang
+/// (pangu), urutan dan field lain persis. Mengembali-
+/// kan (berubah, kata sandi tidak kosong dibuang).
+fn clean_entry_password(title: &mut String, url: &mut String) -> (bool, bool) {
+    let (cleaned, password_removed) = clean_stored_url_password(url);
+    if cleaned == *url {
+        return (false, false);
+    }
+    let cleaned = cleaned.into_owned();
+    if let Some(new_title) = cleaned_title_copy(title, url, &cleaned) {
+        *title = new_title;
+    }
+    *url = cleaned;
+    (true, password_removed)
+}
+
+/// Salinan alamat+judul yang mau disimpan dari alamat
+/// yang sedang dibuka: kata sandi dibuang dari
+/// salinannya saja, alamat aslinya tidak diubah, dan
+/// judul salinan persis alamat ikut bersih.
+fn clean_stored_copy(title: &str, url: &str) -> (String, String) {
+    let (cleaned, _) = clean_stored_url_password(url);
+    let cleaned = cleaned.into_owned();
+    let title = cleaned_title_copy(title, url, &cleaned)
+        .unwrap_or_else(|| title.to_string());
+    (title, cleaned)
+}
+
+fn clean_bookmark_passwords(bookmarks: &mut [Bookmark]) -> (bool, bool) {
+    let (mut changed, mut removed) = (false, false);
+    for bookmark in bookmarks {
+        let (c, r) = clean_entry_password(&mut bookmark.title, &mut bookmark.url);
+        changed |= c;
+        removed |= r;
+    }
+    (changed, removed)
+}
+
+fn clean_history_passwords(history: &mut [HistoryEntry]) -> (bool, bool) {
+    let (mut changed, mut removed) = (false, false);
+    for entry in history {
+        let (c, r) = clean_entry_password(&mut entry.title, &mut entry.url);
+        changed |= c;
+        removed |= r;
+    }
+    (changed, removed)
+}
+
+fn clean_session_passwords(session: &mut Session) -> (bool, bool) {
+    let (mut changed, mut removed) = (false, false);
+    for tab in &mut session.tabs {
+        let (c, r) = clean_entry_password(&mut tab.title, &mut tab.url);
+        changed |= c;
+        removed |= r;
+    }
+    (changed, removed)
 }
 
 impl Store {
@@ -411,7 +638,9 @@ impl Store {
             &marker,
             &format!("run {}-{}\n{}\n", std::process::id(), now, now),
         );
-        let (mut session, from_backup, corrupt) = load_session(&dir);
+        let loaded = load_session(&dir);
+        let (mut session, from_backup, corrupt) =
+            (loaded.session, loaded.from_backup, loaded.corrupt);
         // Data lama yang masih menyimpan host IDN unicode
         // mentah dikanonisasi jadi xn-- saat dimuat, dan
         // ganda unicode lawan xn-- untuk URL kanonis yang
@@ -424,6 +653,105 @@ impl Store {
         for tab in &mut session.tabs {
             tab.url = canonicalize_stored_url(&tab.url);
         }
+        // Kata sandi plaintext di alamat tersimpan lama
+        // dibersihkan saat profil dimuat, sesudah
+        // kanonisasi/dedupe IDN di atas supaya entri yang
+        // hanya beda kata sandi tetap dobel, tidak
+        // digabung atau dihapus (pangu). Hanya kata
+        // sandi yang dibuang, nama pengguna dipertahankan
+        // (hermod); entri, tab, urutan, judul, waktu, dan
+        // keadaan tab dipertahankan. Saran alamat turunan
+        // membaca daftar yang sama jadi ikut bersih, dan
+        // unduhan tidak menyimpan alamat ke disk (hanya
+        // memori sesi) jadi tidak ada salinan unduhan
+        // lama yang dibersihkan. Alamat tab yang sedang
+        // dibuka tidak diubah di sini: belum ada tab yang
+        // dibuka saat muat, dan jalur simpan sesudahnya
+        // membersihkan salinannya saja.
+        // Berkas ditulis ulang hanya bila pembersihan
+        // benar-benar mengubahnya, atomik, tanpa cadangan
+        // berisi kata sandi lama, dan hanya bila isinya
+        // masih persis seperti saat dibaca (skadi).
+        // Gagal menulis: versi bersih tetap di memori,
+        // berkas lama utuh, tidak ada klaim selesai, dan
+        // muat berikutnya mencoba lagi.
+        let mut passwords_removed = false;
+        let mut rewrites_ok = true;
+        let (session_changed, session_removed) = clean_session_passwords(&mut session);
+        passwords_removed |= session_removed;
+        if session_changed {
+            // Sesi dari cadangan menulis ulang berkas
+            // cadangannya; sesi utama menulis ulang
+            // session.json. Berkas utama rusak yang
+            // dikarantina dibiarkan apa adanya.
+            let (path, original) = if from_backup {
+                (dir.join(SESSION_BACKUP), loaded.backup_text.as_deref())
+            } else {
+                (dir.join("session.json"), loaded.primary_text.as_deref())
+            };
+            rewrites_ok &= rewrite_json_if_unchanged(&path, original, &session);
+        }
+        if !from_backup {
+            // Cadangan sesi lama ikut dibersihkan walau
+            // sesi utama yang dipakai, supaya kata sandi
+            // tidak tertinggal di salinan cadangan dan
+            // tidak kembali saat cadangan dipakai.
+            // Cadangan rusak tidak bisa diparse dan
+            // dibiarkan apa adanya.
+            if let Some(backup) = loaded
+                .backup_text
+                .as_deref()
+                .and_then(|t| serde_json::from_str::<Session>(t).ok())
+            {
+                let mut backup = backup;
+                for tab in &mut backup.tabs {
+                    tab.url = canonicalize_stored_url(&tab.url);
+                }
+                let (backup_changed, backup_removed) =
+                    clean_session_passwords(&mut backup);
+                passwords_removed |= backup_removed;
+                if backup_changed {
+                    rewrites_ok &= rewrite_json_if_unchanged(
+                        &dir.join(SESSION_BACKUP),
+                        loaded.backup_text.as_deref(),
+                        &backup,
+                    );
+                }
+            }
+        }
+        let bookmarks_text = std::fs::read_to_string(dir.join("bookmarks.json")).ok();
+        let mut bookmarks = canonicalize_loaded_bookmarks(
+            bookmarks_text
+                .as_deref()
+                .and_then(|t| serde_json::from_str(t).ok())
+                .unwrap_or_default(),
+        );
+        let (bookmarks_changed, bookmarks_removed) =
+            clean_bookmark_passwords(&mut bookmarks);
+        passwords_removed |= bookmarks_removed;
+        if bookmarks_changed {
+            rewrites_ok &= rewrite_json_if_unchanged(
+                &dir.join("bookmarks.json"),
+                bookmarks_text.as_deref(),
+                &bookmarks,
+            );
+        }
+        let history_text = std::fs::read_to_string(dir.join("history.json")).ok();
+        let mut history = canonicalize_loaded_history(
+            history_text
+                .as_deref()
+                .and_then(|t| serde_json::from_str(t).ok())
+                .unwrap_or_default(),
+        );
+        let (history_changed, history_removed) = clean_history_passwords(&mut history);
+        passwords_removed |= history_removed;
+        if history_changed {
+            rewrites_ok &= rewrite_json_if_unchanged(
+                &dir.join("history.json"),
+                history_text.as_deref(),
+                &history,
+            );
+        }
         let last_backup_unix = now;
         // parse_settings toleran per entri site_zoom rusak
         // (termasuk token NaN/Infinity), bukan default se-file.
@@ -432,18 +760,15 @@ impl Store {
             .unwrap_or_default();
         Self {
             settings,
-            bookmarks: canonicalize_loaded_bookmarks(read_json(
-                &dir.join("bookmarks.json"),
-            )),
-            history: canonicalize_loaded_history(read_json(
-                &dir.join("history.json"),
-            )),
+            bookmarks,
+            history,
             reading_list: load_reading_list(&dir.join("reading-list.json")),
             session,
             startup: StartupInfo {
                 crashed,
                 from_backup,
                 corrupt,
+                passwords_cleaned: passwords_removed && rewrites_ok,
             },
             last_backup_unix,
             dir,
@@ -493,7 +818,14 @@ impl Store {
         if self.dir.as_os_str().is_empty() {
             return;
         }
-        let Ok(text) = serde_json::to_string_pretty(&self.session) else {
+        // Salinan sesi yang disimpan dibersihkan kata
+        // sandinya (hermod): alamat tab yang sedang
+        // dibuka tidak diubah, tetapi session.json dan
+        // cadangannya tidak pernah menerima kata sandi
+        // plaintext lagi sesudah pembersihan saat muat.
+        let mut session = self.session.clone();
+        clean_session_passwords(&mut session);
+        let Ok(text) = serde_json::to_string_pretty(&session) else {
             return;
         };
         // Utama ditulis atomik dulu; cadangan hanya diputar
@@ -519,21 +851,22 @@ impl Store {
             return;
         }
         // Host IDN selalu tersimpan kanonis xn--, apa pun
-        // bentuk yang dilaporkan pemanggil.
-        let url = canonicalize_stored_url(url);
-        let url = url.as_str();
-        if self.history.last().map(|h| h.url.as_str()) == Some(url) {
+        // bentuk yang dilaporkan pemanggil, dan kata
+        // sandi alamat yang dibuka tidak ikut tersimpan.
+        let canonical = canonicalize_stored_url(url);
+        let (title, url) = clean_stored_copy(title, &canonical);
+        if self.history.last().map(|h| h.url.as_str()) == Some(url.as_str()) {
             if let Some(last) = self.history.last_mut() {
                 if !title.is_empty() {
-                    last.title = title.to_string();
+                    last.title = title;
                 }
                 last.at_unix = at_unix;
             }
             return;
         }
         self.history.push(HistoryEntry {
-            title: if title.is_empty() { url.into() } else { title.into() },
-            url: url.into(),
+            title: if title.is_empty() { url.clone() } else { title },
+            url,
             at_unix,
         });
         if self.history.len() > 500 {
@@ -543,16 +876,20 @@ impl Store {
     }
 
     /// Toggle bookmark, true bila sekarang ter-bookmark.
+    /// Alamat tab yang dibuka boleh berkredensial;
+    /// bookmark tersimpannya bersih kata sandi, dan
+    /// toggle dari alamat berkredensial yang sama tetap
+    /// menemukan bookmark bersihnya buat dihapus.
     pub fn toggle_bookmark(&mut self, title: &str, url: &str) -> bool {
-        let url = canonicalize_stored_url(url);
-        let url = url.as_str();
+        let canonical = canonicalize_stored_url(url);
+        let (title, url) = clean_stored_copy(title, &canonical);
         if let Some(pos) = self.bookmarks.iter().position(|b| b.url == url) {
             self.bookmarks.remove(pos);
             false
         } else {
             self.bookmarks.push(Bookmark {
-                title: if title.is_empty() { url.into() } else { title.into() },
-                url: url.into(),
+                title: if title.is_empty() { url.clone() } else { title },
+                url,
             });
             true
         }
@@ -569,9 +906,12 @@ impl Store {
     pub fn bookmark_tabs(&mut self, tabs: &[(String, String)]) -> (usize, usize) {
         let (mut added, mut skipped) = (0, 0);
         for (title, url) in tabs {
+            // Salinan tersimpan bersih kata sandi; tab
+            // aslinya tidak diubah.
+            let (title, url) = clean_stored_copy(title, url);
             if self.bookmarks.len() >= 1000
                 || !(url.starts_with("https://") || url.starts_with("http://"))
-                || self.bookmarks.iter().any(|b| bookmark_dedupe_key(&b.url) == bookmark_dedupe_key(url))
+                || self.bookmarks.iter().any(|b| bookmark_dedupe_key(&b.url) == bookmark_dedupe_key(&url))
             {
                 skipped += 1;
                 continue;
@@ -584,9 +924,9 @@ impl Store {
                         .trim_start_matches("http://")
                         .to_string()
                 } else {
-                    title.clone()
+                    title
                 },
-                url: url.clone(),
+                url,
             });
             added += 1;
         }
@@ -603,8 +943,11 @@ impl Store {
         let mut added = 0;
         for (title, url) in parse_bookmark_import(html) {
             // Impor host IDN unicode disimpan kanonis xn--,
-            // jadi tidak menggandakan bookmark yang sama.
-            let url = canonicalize_stored_url(&url);
+            // jadi tidak menggandakan bookmark yang sama,
+            // dan kata sandi dari berkas impor tidak ikut
+            // tersimpan.
+            let canonical = canonicalize_stored_url(&url);
+            let (title, url) = clean_stored_copy(&title, &canonical);
             if self.bookmarks.iter().any(|b| bookmark_dedupe_key(&b.url) == bookmark_dedupe_key(&url)) {
                 continue;
             }
@@ -926,7 +1269,11 @@ impl Store {
     }
 
     pub fn is_bookmarked(&self, url: &str) -> bool {
-        let url = canonicalize_stored_url(url);
+        // Bookmark tersimpan bersih kata sandi, jadi
+        // alamat tab berkredensial dicocokkan bentuk
+        // bersihnya.
+        let canonical = canonicalize_stored_url(url);
+        let (_, url) = clean_stored_copy("", &canonical);
         self.bookmarks.iter().any(|b| b.url == url)
     }
 }
@@ -1702,13 +2049,278 @@ mod tests {
             startup_notice(cadangan, 2, "en"),
             Some("Session restored from backup")
         );
-        let crash_cadangan = StartupInfo { crashed: true, from_backup: true, corrupt: false };
+        let crash_cadangan =
+            StartupInfo { crashed: true, from_backup: true, ..Default::default() };
         assert_eq!(
             startup_notice(crash_cadangan, 2, "id"),
             Some("Crash: sesi dari cadangan")
         );
-        let rusak = StartupInfo { crashed: true, from_backup: false, corrupt: true };
+        let rusak = StartupInfo { crashed: true, corrupt: true, ..Default::default() };
         assert_eq!(startup_notice(rusak, 0, "id"), Some("Berkas sesi rusak"));
+        // Pembersihan kata sandi diberitahukan satu kali
+        // hanya bila benar-benar terjadi, tanpa alamat,
+        // nama pengguna, atau jumlahnya; gabung dengan
+        // kabar sesi bila bersamaan.
+        let dibersihkan =
+            StartupInfo { passwords_cleaned: true, ..Default::default() };
+        assert_eq!(
+            startup_notice(dibersihkan, 3, "id"),
+            Some("Kata sandi tersimpan dibersihkan")
+        );
+        assert_eq!(
+            startup_notice(dibersihkan, 3, "en"),
+            Some("Saved-address passwords removed")
+        );
+        let crash_dibersihkan = StartupInfo {
+            crashed: true,
+            passwords_cleaned: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            startup_notice(crash_dibersihkan, 2, "id"),
+            Some("Sesi dipulihkan; sandi dibersihkan")
+        );
+    }
+
+    #[test]
+    fn muat_profil_membersihkan_kata_sandi_tersimpan_lama() {
+        use crate::logic::address_suggestions;
+        let dir = dir_tes("bersihkan-sandi");
+        // Dua bookmark hanya beda kata sandi: sesudah
+        // dibersihkan jadi sama dan tetap dobel (pangu),
+        // judul salinan alamat ikut bersih, hanya nama
+        // dan kata sandi kosong dipertahankan bentuk
+        // bersihnya, alamat rusak jadi penanda.
+        std::fs::write(
+            dir.join("bookmarks.json"),
+            r#"[
+              {"title":"Satu","url":"https://nama:sandi-satu@contoh.id/"},
+              {"title":"Dua","url":"https://nama:sandi-dua@contoh.id/"},
+              {"title":"https://nama:sandi-tiga@lain.id/","url":"https://nama:sandi-tiga@lain.id/"},
+              {"title":"Tetap","url":"https://nama@tetap.id/"},
+              {"title":"Kosong","url":"https://nama:@kosong.id/"},
+              {"title":"Rusak","url":"nama:sandi-rusak@rusak.id"}
+            ]"#,
+        )
+        .unwrap();
+        // Riwayat berurutan yang jadi sama sesudah
+        // dibersihkan tetap dua kejadian.
+        std::fs::write(
+            dir.join("history.json"),
+            r#"[
+              {"title":"A","url":"https://nama:sandi-a@contoh.id/","at_unix":10},
+              {"title":"B","url":"https://nama:sandi-b@contoh.id/","at_unix":20},
+              {"title":"https://nama:sandi-c@lain.id/","url":"https://nama:sandi-c@lain.id/","at_unix":30}
+            ]"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("session.json"),
+            r#"{"tabs":[
+              {"title":"Tab Satu","url":"https://nama:sandi-tab@contoh.id/","pinned":true,"muted":true},
+              {"title":"Tab Dua","url":"https://nama:sandi-tab2@contoh.id/","group":"Grup 1"}
+            ],"active":1,"collapsed_groups":["Grup 1"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join(SESSION_BACKUP),
+            r#"{"tabs":[{"title":"Cadangan","url":"https://nama:sandi-cadangan@cadangan.id/"}],"active":0}"#,
+        )
+        .unwrap();
+
+        let s = Store::load(dir.clone());
+        assert!(s.startup.passwords_cleaned);
+        assert_eq!(
+            startup_notice(s.startup, s.session.tabs.len(), "id"),
+            Some("Kata sandi tersimpan dibersihkan")
+        );
+        let bookmark_urls: Vec<&str> =
+            s.bookmarks.iter().map(|b| b.url.as_str()).collect();
+        assert_eq!(
+            bookmark_urls,
+            [
+                "https://nama@contoh.id/",
+                "https://nama@contoh.id/",
+                "https://nama@lain.id/",
+                "https://nama@tetap.id/",
+                "https://nama@kosong.id/",
+                "hampa:redacted-address",
+            ]
+        );
+        assert_eq!(s.bookmarks[2].title, "https://nama@lain.id/");
+        assert_eq!(s.history.len(), 3);
+        assert_eq!(s.history[0].url, "https://nama@contoh.id/");
+        assert_eq!(s.history[1].url, "https://nama@contoh.id/");
+        assert_eq!(s.history[0].at_unix, 10);
+        assert_eq!(s.history[1].at_unix, 20);
+        assert_eq!(s.history[2].title, "https://nama@lain.id/");
+        // Tab sesi tetap ada urutan/keadaannya, alamat
+        // simpannya bersih, tab aktif sama.
+        assert_eq!(s.session.tabs.len(), 2);
+        assert_eq!(s.session.tabs[0].url, "https://nama@contoh.id/");
+        assert_eq!(s.session.tabs[1].url, "https://nama@contoh.id/");
+        assert!(s.session.tabs[0].pinned);
+        assert!(s.session.tabs[0].muted);
+        assert_eq!(s.session.tabs[1].group.as_deref(), Some("Grup 1"));
+        assert_eq!(s.session.active, 1);
+        // Tidak ada sisa kata sandi di berkas profil
+        // termasuk cadangan sesi, dan saran alamat
+        // turunan ikut bersih.
+        for berkas in ["bookmarks.json", "history.json", "session.json", SESSION_BACKUP] {
+            let isi = std::fs::read_to_string(dir.join(berkas)).unwrap();
+            assert!(!isi.contains("sandi-"), "{berkas}: {isi}");
+        }
+        let bookmark_refs: Vec<(&str, &str)> =
+            s.bookmarks.iter().map(|b| (b.title.as_str(), b.url.as_str())).collect();
+        let history_refs: Vec<(&str, &str, u64)> = s
+            .history
+            .iter()
+            .map(|h| (h.title.as_str(), h.url.as_str(), h.at_unix))
+            .collect();
+        let saran = address_suggestions("contoh", &bookmark_refs, &history_refs, 8);
+        assert!(!saran.is_empty());
+        assert!(saran.iter().all(|x| !x.url.contains("sandi-")));
+
+        // Muat kedua: tidak ada kata sandi lagi, tidak
+        // ada pemberitahuan, berkas tidak ditulis ulang.
+        let sebelum: Vec<Vec<u8>> = ["bookmarks.json", "history.json", "session.json", SESSION_BACKUP]
+            .iter()
+            .map(|b| std::fs::read(dir.join(b)).unwrap())
+            .collect();
+        let lagi = Store::load(dir.clone());
+        assert!(!lagi.startup.passwords_cleaned);
+        assert_eq!(lagi.bookmarks, s.bookmarks);
+        assert_eq!(lagi.history, s.history);
+        assert_eq!(lagi.session, s.session);
+        let sesudah: Vec<Vec<u8>> = ["bookmarks.json", "history.json", "session.json", SESSION_BACKUP]
+            .iter()
+            .map(|b| std::fs::read(dir.join(b)).unwrap())
+            .collect();
+        assert_eq!(sesudah, sebelum);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn berkas_tanpa_kata_sandi_tidak_ditulis_ulang() {
+        let dir = dir_tes("tanpa-sandi");
+        // Bentuk ringkas hasil edit tangan: muat tanpa
+        // pembersihan tidak menulis ulang berkasnya.
+        let bookmark_ringkas = r#"[{"title":"Tetap","url":"https://nama@tetap.id/"}]"#;
+        std::fs::write(dir.join("bookmarks.json"), bookmark_ringkas).unwrap();
+        // Kata sandi kosong saja: berkas berubah dan
+        // ditulis ulang, tetapi bukan pemberitahuan
+        // kata sandi dibersihkan.
+        std::fs::write(
+            dir.join("history.json"),
+            r#"[{"title":"Kosong","url":"https://nama:@kosong.id/","at_unix":1}]"#,
+        )
+        .unwrap();
+        let s = Store::load(dir.clone());
+        assert!(!s.startup.passwords_cleaned);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("bookmarks.json")).unwrap(),
+            bookmark_ringkas
+        );
+        assert_eq!(s.history[0].url, "https://nama@kosong.id/");
+        assert!(
+            !std::fs::read_to_string(dir.join("history.json"))
+                .unwrap()
+                .contains("nama:@")
+        );
+        // Tulis ulang bersyarat: isi berubah oleh pihak
+        // lain atau berkas tidak ada saat muat berarti
+        // berkas lama dibiarkan utuh.
+        let tujuan = dir.join("uji.json");
+        std::fs::write(&tujuan, "lama").unwrap();
+        assert!(!rewrite_text_if_unchanged(&tujuan, Some("beda"), "baru"));
+        assert_eq!(std::fs::read_to_string(&tujuan).unwrap(), "lama");
+        assert!(!rewrite_text_if_unchanged(&tujuan, None, "baru"));
+        assert!(rewrite_text_if_unchanged(&tujuan, Some("lama"), "baru"));
+        assert_eq!(std::fs::read_to_string(&tujuan).unwrap(), "baru");
+        // Gagal rename meninggalkan tujuan lama utuh dan
+        // tanpa sisa berkas sementara.
+        let folder_tujuan = dir.join("folder-tujuan");
+        std::fs::create_dir_all(&folder_tujuan).unwrap();
+        std::fs::write(folder_tujuan.join("isi.txt"), "utuh").unwrap();
+        assert!(!write_text_atomic(&folder_tujuan, "baru"));
+        assert_eq!(
+            std::fs::read_to_string(folder_tujuan.join("isi.txt")).unwrap(),
+            "utuh"
+        );
+        assert!(!dir.join("folder-tujuan.tmp").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn jalur_simpan_baru_tidak_memasukkan_kata_sandi() {
+        let dir = dir_tes("simpan-bersih");
+        let mut s = Store { dir: dir.clone(), ..Default::default() };
+        // Riwayat: judul cadangan dan alamat bersih.
+        s.add_history("", "https://nama:sandi@contoh.id/", 1);
+        assert_eq!(s.history[0].url, "https://nama@contoh.id/");
+        assert_eq!(s.history[0].title, "https://nama@contoh.id/");
+        s.add_history("Judul", "https://nama:sandi-lain@contoh.id/", 2);
+        assert_eq!(s.history.len(), 1);
+        assert_eq!(s.history[0].title, "Judul");
+        // Bookmark: toggle dari alamat berkredensial
+        // menyimpan bersih dan toggle berikutnya dengan
+        // kata sandi beda tetap menghapusnya.
+        assert!(s.toggle_bookmark("", "https://nama:sandi@contoh.id/"));
+        assert_eq!(s.bookmarks[0].url, "https://nama@contoh.id/");
+        assert!(s.is_bookmarked("https://nama:sandi-apa-pun@contoh.id/"));
+        assert!(!s.toggle_bookmark("Judul", "https://nama:sandi-beda@contoh.id/"));
+        assert!(s.bookmarks.is_empty());
+        // Bookmark semua tab dan impor ikut bersih.
+        let (ditambah, dilewati) = s.bookmark_tabs(&[(
+            String::new(),
+            "https://nama:sandi@tab.id/x".to_string(),
+        )]);
+        assert_eq!((ditambah, dilewati), (1, 0));
+        assert_eq!(s.bookmarks[0].url, "https://nama@tab.id/x");
+        assert_eq!(s.bookmarks[0].title, "nama@tab.id/x");
+        assert_eq!(
+            s.import_bookmarks(
+                r#"<A HREF="https://nama:sandi@impor.id/">Impor</A>"#
+            ),
+            1
+        );
+        assert_eq!(s.bookmarks[1].url, "https://nama@impor.id/");
+        s.save_history();
+        s.save_bookmarks();
+        // Sesi: salinan tersimpan bersih, sesi di memori
+        // (alamat tab yang dibuka) tidak diubah.
+        s.session = sesi_satu_tab("https://nama:sandi@contoh.id/");
+        s.save_session_clean();
+        assert_eq!(s.session.tabs[0].url, "https://nama:sandi@contoh.id/");
+        for berkas in ["history.json", "bookmarks.json", "session.json", SESSION_BACKUP] {
+            let isi = std::fs::read_to_string(dir.join(berkas)).unwrap();
+            assert!(!isi.contains("sandi"), "{berkas}: {isi}");
+            assert!(isi.contains("nama@"), "{berkas}: {isi}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sesi_dari_cadangan_dibersihkan_dan_cadangannya_ditulis() {
+        let dir = dir_tes("cadangan-bersih");
+        std::fs::write(dir.join("session.json"), "{rusak").unwrap();
+        std::fs::write(
+            dir.join(SESSION_BACKUP),
+            r#"{"tabs":[{"title":"Cadangan","url":"https://nama:sandi@cadangan.id/"}],"active":0}"#,
+        )
+        .unwrap();
+        let s = Store::load(dir.clone());
+        assert!(s.startup.from_backup);
+        assert!(s.startup.passwords_cleaned);
+        assert_eq!(s.session.tabs[0].url, "https://nama@cadangan.id/");
+        let cadangan = std::fs::read_to_string(dir.join(SESSION_BACKUP)).unwrap();
+        assert!(!cadangan.contains("sandi"), "{cadangan}");
+        // Berkas utama rusak tetap dikarantina apa adanya.
+        assert_eq!(
+            std::fs::read_to_string(dir.join(SESSION_CORRUPT)).unwrap(),
+            "{rusak"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
