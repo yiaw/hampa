@@ -5997,24 +5997,40 @@ pub fn site_info_menu_label(state: &str, en: bool) -> &'static str {
     }
 }
 
+/// Judul bagian izin panel Info situs di tab privat/
+/// Sekali Pakai: izin tab itu tidak disimpan, jadi
+/// tidak ada daftar izin tersimpan yang ditinjau atau
+/// dicabut di panel ini. None buat tab normal.
+pub fn site_info_session_permissions_title(kind: &str, en: bool) -> Option<&'static str> {
+    match (kind, en) {
+        ("private" | "sekali-pakai", false) => Some("Izin situs tidak disimpan"),
+        ("private" | "sekali-pakai", true) => {
+            Some("Site permissions are not saved")
+        }
+        _ => None,
+    }
+}
+
 /// Catatan izin panel Info situs di tab privat/Sekali
-/// Pakai: panel keamanan boleh dilihat, tapi keputusan
-/// tersimpan profil normal tidak ditampilkan, tidak
-/// diubah, dan jawaban izin tab ini tidak pernah
-/// disimpan ke profil. None buat tab normal.
+/// Pakai: panel keamanan boleh dilihat, tapi izin tab
+/// ini hanya berlaku sesaat dan tidak disimpan,
+/// sehingga tidak ada izin tersimpan yang bisa ditinjau
+/// atau dicabut di sini. Catatan ini tidak menampilkan
+/// dan tidak menyebut izin tersimpan profil mana pun.
+/// None buat tab normal.
 pub fn site_info_session_permissions_label(kind: &str, en: bool) -> Option<&'static str> {
     match (kind, en) {
         ("private", false) => Some(
-            "Hanya untuk sesi privat ini. Izin tersimpan profil normal tidak ditampilkan atau diubah dari tab ini, dan jawaban izin di tab ini tidak disimpan.",
+            "Izin di tab privat hanya berlaku untuk sesi ini dan tidak disimpan. Karena itu, tidak ada izin tersimpan yang bisa ditinjau atau dicabut di sini.",
         ),
         ("private", true) => Some(
-            "Only for this private session. The normal profile's saved permissions are not shown or changed from this tab, and permission answers here are not saved.",
+            "Permissions in a private tab apply only to this session and are not saved. There are no saved permissions to review or revoke here.",
         ),
         ("sekali-pakai", false) => Some(
-            "Hanya untuk tab sekali pakai ini. Izin tersimpan profil normal tidak ditampilkan atau diubah dari tab ini, dan jawaban izin di tab ini tidak disimpan.",
+            "Izin di tab sekali pakai hanya berlaku untuk tab ini dan dibuang saat tab ditutup. Karena itu, tidak ada izin tersimpan yang bisa ditinjau atau dicabut di sini.",
         ),
         ("sekali-pakai", true) => Some(
-            "Only for this single-use tab. The normal profile's saved permissions are not shown or changed from this tab, and permission answers here are not saved.",
+            "Permissions in a single-use tab apply only to this tab and are discarded when it closes. There are no saved permissions to review or revoke here.",
         ),
         _ => None,
     }
@@ -6038,6 +6054,123 @@ pub fn site_info_revoke_all_label(count: usize, en: bool) -> String {
     } else {
         format!("Cabut semua izin situs ini ({count})")
     }
+}
+
+/// Keadaan satu baris izin panel Info situs. AskAgain
+/// adalah izin yang baru dicabut dari panel yang sama:
+/// keputusannya sudah tidak tersimpan dan situs akan
+/// bertanya lagi lain kali. Ini beda dari Denied, yang
+/// keputusannya tersimpan menolak. Baris AskAgain hanya
+/// label status di memori panel, tidak bisa diklik
+/// untuk memberi izin (memberi izin tetap lewat
+/// pertanyaan situs) dan tidak pernah ditulis ke disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SitePermissionRowState {
+    Allowed,
+    Denied,
+    AskAgain,
+}
+
+/// Label pendek baris izin yang baru dicabut.
+pub fn site_permission_ask_again_label(en: bool) -> &'static str {
+    if en {
+        "Ask again"
+    } else {
+        "Tanya dulu"
+    }
+}
+
+/// Detail baris izin yang baru dicabut: jujur bahwa
+/// situs bertanya lagi lain kali, dan buat kamera/
+/// mikrofon sesi yang sedang jalan berhenti sesudah
+/// halaman dimuat ulang (panel tidak tahu dan tidak
+/// mengklaim ada sesi yang sedang jalan).
+pub fn site_info_ask_again_detail(
+    kind: SitePermissionKind,
+    en: bool,
+) -> &'static str {
+    match (kind, en) {
+        (SitePermissionKind::Camera, false) => {
+            "Izin dicabut \u{b7} situs akan bertanya lagi lain kali \u{b7} sesi kamera yang sedang jalan berhenti sesudah halaman dimuat ulang"
+        }
+        (SitePermissionKind::Camera, true) => {
+            "Permission revoked \u{b7} the site will ask again next time \u{b7} a camera session already running stops after the page reloads"
+        }
+        (SitePermissionKind::Microphone, false) => {
+            "Izin dicabut \u{b7} situs akan bertanya lagi lain kali \u{b7} sesi mikrofon yang sedang jalan berhenti sesudah halaman dimuat ulang"
+        }
+        (SitePermissionKind::Microphone, true) => {
+            "Permission revoked \u{b7} the site will ask again next time \u{b7} a microphone session already running stops after the page reloads"
+        }
+        (_, false) => {
+            "Izin dicabut \u{b7} situs akan bertanya lagi lain kali"
+        }
+        (_, true) => {
+            "Permission revoked \u{b7} the site will ask again next time"
+        }
+    }
+}
+
+/// Catatan jujur pencabutan di panel Info situs:
+/// berlaku permintaan berikutnya, sesi kamera/
+/// mikrofon yang sedang jalan berhenti sesudah
+/// halaman dimuat ulang, dan data yang sudah diterima
+/// situs tidak terhapus.
+pub fn site_info_revoke_note_label(en: bool) -> &'static str {
+    if en {
+        "Click a row to revoke it right away; it applies from the next request, a camera or microphone session already running stops after the page reloads, and data the site already received is not deleted"
+    } else {
+        "Klik baris untuk mencabut langsung; berlaku permintaan berikutnya, sesi kamera atau mikrofon yang sedang jalan berhenti sesudah halaman dimuat ulang, dan data yang sudah diterima situs tidak terhapus"
+    }
+}
+
+/// Catatan yang sama tanpa ajakan klik, buat keadaan
+/// semua izin origin ini sudah dicabut dari panel ini
+/// dan tidak ada baris tersimpan yang bisa diklik.
+pub fn site_info_revoked_note_label(en: bool) -> &'static str {
+    if en {
+        "Revoking applies from the next request; a camera or microphone session already running stops after the page reloads, and data the site already received is not deleted"
+    } else {
+        "Pencabutan berlaku permintaan berikutnya; sesi kamera atau mikrofon yang sedang jalan berhenti sesudah halaman dimuat ulang, dan data yang sudah diterima situs tidak terhapus"
+    }
+}
+
+/// Gabungkan keputusan tersimpan origin aktif dengan
+/// jenis yang baru dicabut dari panel yang sama jadi
+/// baris panel, urutan jenis tetap SITE_PERMISSION_ORDER
+/// (baris tidak berpindah sesudah dicabut). Hanya jenis
+/// dikenal yang memang tercatat yang jadi baris:
+/// jenis asing tidak mengarang baris, dan keputusan
+/// tersimpan yang masih ada menang atas catatan cabut
+/// (mis. situs bertanya lagi dan dijawab selalu).
+/// `revoked` adalah state memori panel saja; pemanggil
+/// membersihkannya saat panel tutup, ganti tab,
+/// navigasi, atau ganti profil.
+pub fn site_info_permission_rows(
+    saved: &[(SitePermissionKind, bool)],
+    revoked: &[SitePermissionKind],
+) -> Vec<(SitePermissionKind, SitePermissionRowState)> {
+    SITE_PERMISSION_ORDER
+        .iter()
+        .filter_map(|kind| {
+            if let Some((_, allowed)) =
+                saved.iter().find(|(k, _)| k == kind)
+            {
+                Some((
+                    *kind,
+                    if *allowed {
+                        SitePermissionRowState::Allowed
+                    } else {
+                        SitePermissionRowState::Denied
+                    },
+                ))
+            } else if revoked.contains(kind) {
+                Some((*kind, SitePermissionRowState::AskAgain))
+            } else {
+                None
+            }
+        })
+        .collect()
 }
 
 /// Satu cookie situs dari CookieManager host, tanpa nilai:
@@ -11289,17 +11422,184 @@ mod tests {
             false
         )
         .contains("tidak bisa dipastikan aman"));
-        // Privat/sekali pakai: izin profil tidak bocor.
+        // Privat/sekali pakai: izin tidak disimpan, tidak
+        // ada izin tersimpan yang ditinjau/dicabut di
+        // sini, dan izin profil mana pun tidak disebut.
+        assert_eq!(
+            site_info_session_permissions_title("private", false),
+            Some("Izin situs tidak disimpan")
+        );
+        assert_eq!(
+            site_info_session_permissions_title("sekali-pakai", true),
+            Some("Site permissions are not saved")
+        );
+        assert_eq!(site_info_session_permissions_title("normal", false), None);
         let privat = site_info_session_permissions_label("private", false)
             .expect("privat");
-        assert!(privat.contains("Hanya untuk sesi privat ini"));
-        assert!(privat.contains("tidak ditampilkan atau diubah"));
+        assert!(privat.contains("hanya berlaku untuk sesi ini"));
         assert!(privat.contains("tidak disimpan"));
+        assert!(privat
+            .contains("tidak ada izin tersimpan yang bisa ditinjau atau dicabut"));
+        assert!(!privat.contains("profil normal"));
         let sekali = site_info_session_permissions_label("sekali-pakai", false)
             .expect("sekali pakai");
-        assert!(sekali.contains("tab sekali pakai ini"));
-        assert!(sekali.contains("tidak ditampilkan atau diubah"));
+        assert!(sekali.contains("hanya berlaku untuk tab ini"));
+        assert!(sekali.contains("dibuang saat tab ditutup"));
+        assert!(sekali
+            .contains("tidak ada izin tersimpan yang bisa ditinjau atau dicabut"));
+        assert!(!sekali.contains("profil normal"));
+        let privat_en = site_info_session_permissions_label("private", true)
+            .expect("private");
+        assert!(privat_en.contains("not saved"));
+        assert!(privat_en.contains("no saved permissions to review or revoke"));
+        assert!(!privat_en.contains("normal profile"));
         assert_eq!(site_info_session_permissions_label("normal", false), None);
+    }
+
+    #[test]
+    fn info_situs_baris_tanya_dulu_sesudah_cabut() {
+        use SitePermissionKind as K;
+        use SitePermissionRowState as R;
+        let mut s = Settings::default();
+        assert!(s.set_site_permission("https://a.com", K::Notifications, false));
+        assert!(s.set_site_permission("https://a.com", K::Camera, true));
+        assert!(s.set_site_permission("https://a.com", K::Microphone, false));
+        assert!(s.set_site_permission("https://a.com", K::Geolocation, true));
+        // Cabut satu (Diizinkan): baris tetap tampil
+        // Tanya dulu di posisi jenisnya, yang lain utuh,
+        // urutan tetap.
+        assert!(s.revoke_site_permission("https://a.com", K::Camera));
+        let saved = s.site_permissions_for_origin("https://a.com/");
+        assert_eq!(
+            site_info_permission_rows(&saved, &[K::Camera]),
+            vec![
+                (K::Camera, R::AskAgain),
+                (K::Microphone, R::Denied),
+                (K::Geolocation, R::Allowed),
+                (K::Notifications, R::Denied),
+            ]
+        );
+        // Cabut izin Ditolak: kembali Tanya dulu, bukan
+        // Diizinkan. Cabut berurutan tidak menggeser
+        // urutan.
+        assert!(s.revoke_site_permission("https://a.com", K::Microphone));
+        assert!(s.revoke_site_permission("https://a.com", K::Notifications));
+        let saved = s.site_permissions_for_origin("https://a.com/");
+        assert_eq!(
+            site_info_permission_rows(
+                &saved,
+                &[K::Camera, K::Microphone, K::Notifications]
+            ),
+            vec![
+                (K::Camera, R::AskAgain),
+                (K::Microphone, R::AskAgain),
+                (K::Geolocation, R::Allowed),
+                (K::Notifications, R::AskAgain),
+            ]
+        );
+        // Cabut semua: semua baris yang memang tercatat
+        // tampil Tanya dulu, tidak ada yang hilang dan
+        // tidak ada baris karangan.
+        assert_eq!(s.revoke_site_permissions_for_origin("https://a.com/"), 1);
+        let saved = s.site_permissions_for_origin("https://a.com/");
+        assert!(saved.is_empty());
+        assert_eq!(
+            site_info_permission_rows(
+                &saved,
+                &[K::Camera, K::Microphone, K::Geolocation, K::Notifications]
+            ),
+            vec![
+                (K::Camera, R::AskAgain),
+                (K::Microphone, R::AskAgain),
+                (K::Geolocation, R::AskAgain),
+                (K::Notifications, R::AskAgain),
+            ]
+        );
+        // Tanpa catatan cabut panel, tidak ada baris:
+        // state ini memori panel saja, bukan tersimpan.
+        assert!(site_info_permission_rows(&saved, &[]).is_empty());
+        // Jenis asing dan dobel tidak mengarang baris;
+        // keputusan tersimpan yang masih ada menang atas
+        // catatan cabut.
+        assert_eq!(
+            site_info_permission_rows(
+                &[(K::Camera, true)],
+                &[K::Camera, K::Camera, K::Unknown(99)]
+            ),
+            vec![(K::Camera, R::Allowed)]
+        );
+        // Label persis dua bahasa, bukan "Ditolak".
+        assert_eq!(site_permission_ask_again_label(false), "Tanya dulu");
+        assert_eq!(site_permission_ask_again_label(true), "Ask again");
+        let kamera = site_info_ask_again_detail(K::Camera, false);
+        assert!(kamera.contains("situs akan bertanya lagi lain kali"));
+        assert!(kamera
+            .contains("sesi kamera yang sedang jalan berhenti sesudah halaman dimuat ulang"));
+        let mikrofon = site_info_ask_again_detail(K::Microphone, true);
+        assert!(mikrofon.contains("the site will ask again next time"));
+        assert!(mikrofon.contains(
+            "a microphone session already running stops after the page reloads"
+        ));
+        let lokasi = site_info_ask_again_detail(K::Geolocation, false);
+        assert!(lokasi.contains("bertanya lagi lain kali"));
+        assert!(!lokasi.contains("dimuat ulang"));
+        // Catatan jujur panel: tiga fakta sekaligus.
+        let catatan = site_info_revoke_note_label(false);
+        assert!(catatan.contains("berlaku permintaan berikutnya"));
+        assert!(catatan.contains(
+            "sesi kamera atau mikrofon yang sedang jalan berhenti sesudah halaman dimuat ulang"
+        ));
+        assert!(catatan
+            .contains("data yang sudah diterima situs tidak terhapus"));
+        let note = site_info_revoke_note_label(true);
+        assert!(note.contains("applies from the next request"));
+        assert!(note.contains("stops after the page reloads"));
+        assert!(note.contains("data the site already received is not deleted"));
+        // Sesudah semua dicabut: fakta yang sama, tanpa
+        // ajakan klik baris yang sudah tidak tersimpan.
+        let sudah = site_info_revoked_note_label(false);
+        assert!(sudah.contains("berlaku permintaan berikutnya"));
+        assert!(sudah.contains("tidak terhapus"));
+        assert!(!sudah.contains("Klik baris"));
+        assert!(!site_info_revoked_note_label(true).contains("Click a row"));
+    }
+
+    #[test]
+    fn info_situs_tanya_dulu_hanya_dari_izin_valid_tercatat() {
+        use SitePermissionKind as K;
+        use SitePermissionRowState as R;
+        // Campuran entri valid, rusak, jenis asing, dan
+        // origin lain: cabut semua hanya menghapus yang
+        // valid milik origin ini, dan hanya jenis valid
+        // tercatat itu yang jadi baris Tanya dulu.
+        let mut s = Settings {
+            site_permissions: vec![
+                serde_json::json!(["https://a.com", "camera", true]),
+                serde_json::json!(["https://a.com", "ngawur", true]),
+                serde_json::json!(["https://a.com", "microphone", "ya"]),
+                serde_json::json!("rusak"),
+                serde_json::json!(["https://lain.example", "geolocation", true]),
+                serde_json::json!(["https://a.com", "notifications", false]),
+            ],
+            ..Settings::default()
+        };
+        let recorded: Vec<K> = s
+            .site_permissions_for_origin("https://a.com/")
+            .into_iter()
+            .map(|(kind, _)| kind)
+            .collect();
+        assert_eq!(recorded, vec![K::Camera, K::Notifications]);
+        assert_eq!(s.revoke_site_permissions_for_origin("https://a.com/"), 2);
+        let saved = s.site_permissions_for_origin("https://a.com/");
+        assert_eq!(
+            site_info_permission_rows(&saved, &recorded),
+            vec![(K::Camera, R::AskAgain), (K::Notifications, R::AskAgain)]
+        );
+        // Origin lain tidak ikut berubah.
+        assert_eq!(
+            s.site_permissions_for_origin("https://lain.example/"),
+            vec![(K::Geolocation, true)]
+        );
     }
 
     #[test]

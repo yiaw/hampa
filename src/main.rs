@@ -1550,6 +1550,14 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
         site_info_kind: Kind,
         site_info_perm_rows: Vec<(usize, SitePermissionKind)>,
         site_info_revoke_all_row: Option<usize>,
+        /// Jenis izin yang baru dicabut dari panel Info
+        /// situs ini: barisnya tetap tampil berlabel
+        /// "Tanya dulu" di panel yang sama, urutan jenis
+        /// tetap, tidak bisa diklik untuk memberi izin.
+        /// Memori panel saja, tidak ditulis ke disk;
+        /// dibersihkan saat panel tutup, ganti tab,
+        /// navigasi, atau ganti profil.
+        site_info_revoked: Vec<SitePermissionKind>,
         /// Error sertifikat terakhir per (id tab, host)
         /// dari host; dibuang saat tab navigasi ke host
         /// lain atau ditutup. Memori saja.
@@ -3536,6 +3544,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             self.site_info_kind = Kind::Normal;
             self.site_info_perm_rows.clear();
             self.site_info_revoke_all_row = None;
+            self.site_info_revoked.clear();
         }
 
         /// Kode error sertifikat host buat tab+host ini,
@@ -3647,6 +3656,18 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 let Some(origin) = site_origin(&self.site_info_url) else {
                     return;
                 };
+                // Jenis sah yang memang tercatat buat
+                // origin ini sebelum dicabut: hanya itu
+                // yang boleh jadi baris "Tanya dulu"
+                // sesudahnya, data rusak tidak mengarang
+                // baris.
+                let recorded: Vec<SitePermissionKind> = self
+                    .store
+                    .settings
+                    .site_permissions_for_origin(&self.site_info_url)
+                    .into_iter()
+                    .map(|(kind, _)| kind)
+                    .collect();
                 let changed = match perm_kind {
                     Some(kind) => {
                         self.store.settings.revoke_site_permission(&origin, kind)
@@ -3661,6 +3682,21 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 if changed {
                     self.store.save_settings();
                     self.sync_permission_decisions();
+                    // Baris yang baru dicabut tetap tampil
+                    // di panel yang sama berlabel "Tanya
+                    // dulu" (memori panel saja, dibersihkan
+                    // saat panel tutup/ganti tab/navigasi/
+                    // ganti profil).
+                    let just_revoked: Vec<SitePermissionKind> =
+                        match perm_kind {
+                            Some(kind) => vec![kind],
+                            None => recorded,
+                        };
+                    for kind in just_revoked {
+                        if !self.site_info_revoked.contains(&kind) {
+                            self.site_info_revoked.push(kind);
+                        }
+                    }
                 }
                 return;
             }
@@ -8085,28 +8121,61 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                                 self.site_info_kind.as_str(),
                                 en,
                             );
+                        // Tab privat/Sekali Pakai: judul dan
+                        // catatan jujur izin tidak disimpan,
+                        // tanpa menampilkan atau menyebut
+                        // izin tersimpan profil mana pun, dan
+                        // izin tersimpan tidak dibaca sama
+                        // sekali. Tab normal: catatan
+                        // pencabutan lengkap (permintaan
+                        // berikutnya, sesi berjalan berhenti
+                        // sesudah muat ulang, data yang sudah
+                        // diterima situs tidak terhapus);
+                        // sesudah semua dicabut catatan yang
+                        // sama tanpa ajakan klik.
+                        let saved = if session_note.is_some() {
+                            Vec::new()
+                        } else {
+                            self.store
+                                .settings
+                                .site_permissions_for_origin(&url)
+                        };
                         rows.push((
-                            if en {
-                                "Saved permissions for this site".into()
-                            } else {
-                                "Izin tersimpan untuk situs ini".into()
+                            match site_info_session_permissions_title(
+                                self.site_info_kind.as_str(),
+                                en,
+                            ) {
+                                Some(title) => title.into(),
+                                None if en => {
+                                    "Saved permissions for this site".into()
+                                }
+                                None => {
+                                    "Izin tersimpan untuk situs ini".into()
+                                }
                             },
                             if session_note.is_some() {
                                 String::new()
-                            } else if en {
-                                "Click a row to revoke it right away; it applies from the next request, and a camera or microphone session already running stops after the page reloads".into()
+                            } else if saved.is_empty()
+                                && !self.site_info_revoked.is_empty()
+                            {
+                                site_info_revoked_note_label(en).into()
                             } else {
-                                "Klik baris untuk mencabut langsung; berlaku permintaan berikutnya, sesi kamera atau mikrofon yang sedang jalan berhenti sesudah halaman dimuat ulang".into()
+                                site_info_revoke_note_label(en).into()
                             },
                         ));
                         if let Some(note) = session_note {
                             rows.push((note.into(), String::new()));
                         } else {
-                            let saved = self
-                                .store
-                                .settings
-                                .site_permissions_for_origin(&url);
-                            if saved.is_empty() {
+                            // Baris yang baru dicabut dari
+                            // panel ini tetap tampil berlabel
+                            // "Tanya dulu", urutan jenis tetap,
+                            // dan tidak masuk peta klik (tidak
+                            // bisa diklik untuk memberi izin).
+                            let perm_rows = site_info_permission_rows(
+                                &saved,
+                                &self.site_info_revoked,
+                            );
+                            if perm_rows.is_empty() {
                                 rows.push((
                                     site_info_permissions_empty_label(en).into(),
                                     if en {
@@ -8116,34 +8185,63 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                                     },
                                 ));
                             } else {
-                                for (kind, allowed) in &saved {
-                                    self.site_info_perm_rows
-                                        .push((rows.len(), *kind));
+                                for (kind, state) in &perm_rows {
+                                    match state {
+                                        SitePermissionRowState::AskAgain => {
+                                            rows.push((
+                                                format!(
+                                                    "{} \u{2014} {}",
+                                                    kind.label(en),
+                                                    site_permission_ask_again_label(en)
+                                                ),
+                                                site_info_ask_again_detail(
+                                                    *kind, en,
+                                                )
+                                                .into(),
+                                            ));
+                                        }
+                                        SitePermissionRowState::Allowed
+                                        | SitePermissionRowState::Denied => {
+                                            self.site_info_perm_rows
+                                                .push((rows.len(), *kind));
+                                            rows.push((
+                                                kind.label(en),
+                                                format!(
+                                                    "{} \u{b7} {}",
+                                                    site_permission_decision_label(
+                                                        *state
+                                                            == SitePermissionRowState::Allowed,
+                                                        en
+                                                    ),
+                                                    if en {
+                                                        "click to revoke"
+                                                    } else {
+                                                        "klik untuk cabut"
+                                                    }
+                                                ),
+                                            ));
+                                        }
+                                    }
+                                }
+                                // Cabut semua hanya buat
+                                // keputusan yang masih
+                                // tersimpan; baris "Tanya dulu"
+                                // sudah tidak tersimpan.
+                                if !saved.is_empty() {
+                                    self.site_info_revoke_all_row =
+                                        Some(rows.len());
                                     rows.push((
-                                        kind.label(en),
-                                        format!(
-                                            "{} \u{b7} {}",
-                                            site_permission_decision_label(
-                                                *allowed, en
-                                            ),
-                                            if en {
-                                                "click to revoke"
-                                            } else {
-                                                "klik untuk cabut"
-                                            }
+                                        site_info_revoke_all_label(
+                                            saved.len(),
+                                            en,
                                         ),
+                                        if en {
+                                            "Applies right away from the next request".into()
+                                        } else {
+                                            "Langsung berlaku permintaan berikutnya".into()
+                                        },
                                     ));
                                 }
-                                self.site_info_revoke_all_row =
-                                    Some(rows.len());
-                                rows.push((
-                                    site_info_revoke_all_label(saved.len(), en),
-                                    if en {
-                                        "Applies right away from the next request".into()
-                                    } else {
-                                        "Langsung berlaku permintaan berikutnya".into()
-                                    },
-                                ));
                             }
                         }
                     }
@@ -8601,10 +8699,14 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 // Ganti profil: saringan bookmark, riwayat,
                 // dan daftar bacaan profil lama tidak dibawa (berlaku
                 // sesudah restart, kueri memang hanya di
-                // memori).
+                // memori). Panel Info situs beserta baris
+                // "Tanya dulu"-nya ikut dibatalkan; klik
+                // sesudahnya tidak mencabut izin profil
+                // mana pun.
                 self.clear_bookmark_search();
                 self.clear_history_search();
                 self.clear_reading_search();
+                self.clear_site_info();
             }
             let mut apply_autofill = false;
             let s = &mut self.store.settings;
@@ -9247,6 +9349,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             site_info_kind: Kind::Normal,
             site_info_perm_rows: Vec::new(),
             site_info_revoke_all_row: None,
+            site_info_revoked: Vec::new(),
             cert_errors: Vec::new(),
             perm_shared: std::rc::Rc::new(std::cell::RefCell::new(
                 PermissionSharedInner {
@@ -9621,6 +9724,9 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                         app.site_info_keys.clear();
                         app.site_info_confirm_delete = false;
                         app.site_info_state = SiteInfoState::Unavailable;
+                        // Baris "Tanya dulu" milik halaman
+                        // lama tidak dibawa ke halaman baru.
+                        app.site_info_revoked.clear();
                         app.site_info_url = sekarang;
                     }
                 }
