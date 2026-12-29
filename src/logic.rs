@@ -8540,6 +8540,137 @@ pub fn reader_image_label(alt: &str, en: bool) -> String {
     }
 }
 
+/// Daftar isi mode baca tampil hanya bila artikel punya
+/// minimal sekian heading h2-h6 tidak kosong (Frigg): di
+/// bawah itu artikel cukup digulir langsung dan daftar isi
+/// hanya mendorong isi ke bawah. h1 tidak pernah masuk,
+/// itu judul dokumen yang sudah jadi kepala panel (Bragi).
+pub const READER_TOC_MIN_HEADINGS: usize = 4;
+/// Batas tampil teks satu entri daftar isi (Khonsu): teks
+/// heading tak tepercaya dibatasi, selebihnya elipsis.
+pub const READER_TOC_MAX_TEXT_CHARS: usize = 120;
+/// Di atas sekian entri daftar isi awalnya tertutup supaya
+/// pembaca tidak disambut dinding tautan (Frigg); kepala
+/// daftar isi tetap bisa diklik buat membuka/melipatnya.
+pub const READER_TOC_OPEN_MAX: usize = 10;
+
+/// Satu entri daftar isi mode baca. `block_index` indeks
+/// blok heading di dokumen hasil ekstraksi: klik melompat
+/// ke kemunculan persis itu lewat indeksnya, bukan lewat
+/// pencocokan teks, jadi heading berjudul sama persis
+/// tetap tampil semua dan masing-masing melompat ke
+/// posisinya sendiri (Bragi/Hodr). `indent` langkah
+/// indentasi relatif terhadap heading terdangkal yang ada,
+/// dibatasi 3 (14px per langkah, maks 42px di panel).
+/// Hidup di memori tab saja bersama dokumennya, tidak
+/// pernah ke disk/sesi/riwayat/log (Eir).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReaderTocEntry {
+    pub block_index: usize,
+    pub level: u8,
+    pub indent: usize,
+    pub text: String,
+}
+
+/// Bersihkan teks heading buat baris daftar isi. Teks blok
+/// sudah tersanitasi host (kontrol, override bidi,
+/// zero-width, spasi diringkas); di sini ditambah buang
+/// variation selector, karakter tag, ZWJ/ZWNJ, dan tumpukan
+/// combining mark dibatasi dua berurutan (anti-zalgo),
+/// lalu dibatasi READER_TOC_MAX_TEXT_CHARS huruf dengan
+/// elipsis. Teks halaman tidak pernah dipercaya jadi label
+/// sistem: nomor urut dan kepala daftar isi buatan UI.
+fn clean_reader_toc_text(raw: &str) -> String {
+    let mut cleaned = String::new();
+    let mut combining_run = 0usize;
+    for c in raw.chars() {
+        match c {
+            '\u{200c}' | '\u{200d}' | '\u{fe00}'..='\u{fe0f}'
+            | '\u{e0000}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}' => {}
+            // Combining mark umum: tumpukan di atas dua
+            // berurutan dibuang, huruf dasarnya tetap.
+            '\u{0300}'..='\u{036f}' | '\u{1ab0}'..='\u{1aff}'
+            | '\u{1dc0}'..='\u{1dff}' | '\u{20d0}'..='\u{20ff}'
+            | '\u{fe20}'..='\u{fe2f}' => {
+                combining_run += 1;
+                if combining_run <= 2 {
+                    cleaned.push(c);
+                }
+            }
+            c => {
+                combining_run = 0;
+                cleaned.push(c);
+            }
+        }
+    }
+    let cleaned = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if cleaned.chars().count() > READER_TOC_MAX_TEXT_CHARS {
+        let mut potong: String = cleaned
+            .chars()
+            .take(READER_TOC_MAX_TEXT_CHARS - 1)
+            .collect();
+        potong.push('…');
+        potong
+    } else {
+        cleaned
+    }
+}
+
+/// Entri daftar isi dari dokumen mode baca, urutan dokumen,
+/// heading duplikat dipertahankan semua. Kosong bila
+/// heading h2-h6 tidak kosongnya di bawah
+/// READER_TOC_MIN_HEADINGS (heading yang sesudah dibersihkan
+/// kosong tidak menghitung).
+pub fn reader_toc_entries(doc: &ReaderDoc) -> Vec<ReaderTocEntry> {
+    let mut mentah: Vec<(usize, u8, String)> = Vec::new();
+    for (i, b) in doc.blocks.iter().enumerate() {
+        let level = match b.kind.as_str() {
+            "h2" => 2,
+            "h3" => 3,
+            "h4" => 4,
+            "h5" => 5,
+            "h6" => 6,
+            _ => continue,
+        };
+        let text = clean_reader_toc_text(&b.text);
+        if text.is_empty() {
+            continue;
+        }
+        mentah.push((i, level, text));
+    }
+    if mentah.len() < READER_TOC_MIN_HEADINGS {
+        return Vec::new();
+    }
+    let terdangkal = mentah.iter().map(|(_, level, _)| *level).min().unwrap_or(2);
+    mentah
+        .into_iter()
+        .map(|(block_index, level, text)| ReaderTocEntry {
+            block_index,
+            level,
+            indent: ((level - terdangkal) as usize).min(3),
+            text,
+        })
+        .collect()
+}
+
+/// Kepala daftar isi, mengikuti bahasa UI saja (bukan
+/// dwibahasa sekaligus), dengan jumlah headingnya.
+pub fn reader_toc_label(n: usize, en: bool) -> String {
+    if en {
+        format!("Contents ({n})")
+    } else {
+        format!("Daftar isi ({n})")
+    }
+}
+
+/// Label satu entri daftar isi: nomor urut buatan UI di
+/// depan teks heading tersanitasi, jadi entri tidak bisa
+/// menyamar jadi label sistem dan heading kembar tetap
+/// bisa dibedakan urutannya (Khonsu).
+pub fn reader_toc_entry_label(number: usize, text: &str) -> String {
+    format!("{number}. {text}")
+}
+
 /// Hasil ekstraksi hanya diterima kalau token, id tab, dan
 /// URL saat meminta masih sama persis dengan keadaan
 /// sekarang; hasil basi (tab ganti, navigasi, panel sudah
@@ -15745,6 +15876,143 @@ mod tests {
             reader_snapshot_label(true),
             "Local reader mode — a simplified view on this device"
         );
+    }
+
+    #[test]
+    fn mode_baca_daftar_isi_ambang_h1_dan_label() {
+        let doc = |blocks: Vec<(&str, &str)>| ReaderDoc {
+            title: "Judul".into(),
+            blocks: blocks
+                .into_iter()
+                .map(|(kind, text)| ReaderBlock {
+                    kind: kind.into(),
+                    text: text.into(),
+                    url: String::new(),
+                })
+                .collect(),
+            ..ReaderDoc::default()
+        };
+        // di bawah 4 heading h2-h6: tidak ada daftar isi
+        assert!(reader_toc_entries(&doc(vec![
+            ("h2", "Satu"),
+            ("h2", "Dua"),
+            ("h3", "Tiga"),
+        ]))
+        .is_empty());
+        // h1 judul tidak masuk dan tidak menghitung ambang:
+        // h1 + 3 heading tetap kosong, h1 + 4 heading tampil
+        assert!(reader_toc_entries(&doc(vec![
+            ("h1", "Judul"),
+            ("h2", "Satu"),
+            ("h2", "Dua"),
+            ("h2", "Tiga"),
+        ]))
+        .is_empty());
+        let entri = reader_toc_entries(&doc(vec![
+            ("h1", "Judul"),
+            ("p", "Pembuka."),
+            ("h2", "Satu"),
+            ("h2", "Dua"),
+            ("h3", "Tiga"),
+            ("h2", "Empat"),
+        ]));
+        assert_eq!(entri.len(), 4);
+        assert_eq!(
+            entri.iter().map(|e| e.text.as_str()).collect::<Vec<_>>(),
+            ["Satu", "Dua", "Tiga", "Empat"]
+        );
+        assert_eq!(
+            entri.iter().map(|e| e.block_index).collect::<Vec<_>>(),
+            [2, 3, 4, 5]
+        );
+        // heading kosong/sesudah dibersihkan kosong tidak
+        // menghitung ambang
+        assert!(reader_toc_entries(&doc(vec![
+            ("h2", "Satu"),
+            ("h2", "Dua"),
+            ("h2", "Tiga"),
+            ("h2", "\u{fe0f}\u{e0041}"),
+        ]))
+        .is_empty());
+        // label mengikuti bahasa UI saja + jumlah, entri
+        // bernomor buatan UI
+        assert_eq!(reader_toc_label(4, false), "Daftar isi (4)");
+        assert_eq!(reader_toc_label(12, true), "Contents (12)");
+        assert_eq!(reader_toc_entry_label(3, "Bab"), "3. Bab");
+    }
+
+    #[test]
+    fn mode_baca_daftar_isi_kembar_indentasi_dan_sanitasi() {
+        let doc = |blocks: Vec<(&str, &str)>| ReaderDoc {
+            title: "Judul".into(),
+            blocks: blocks
+                .into_iter()
+                .map(|(kind, text)| ReaderBlock {
+                    kind: kind.into(),
+                    text: text.into(),
+                    url: String::new(),
+                })
+                .collect(),
+            ..ReaderDoc::default()
+        };
+        // tiga heading sama persis: tiga baris, indeks blok
+        // beda-beda supaya klik baris ketiga melompat ke
+        // kemunculan ketiga, bukan yang pertama
+        let entri = reader_toc_entries(&doc(vec![
+            ("h2", "Ringkasan"),
+            ("p", "Isi satu."),
+            ("h2", "Ringkasan"),
+            ("p", "Isi dua."),
+            ("h2", "Ringkasan"),
+            ("p", "Isi tiga."),
+            ("h2", "Penutup"),
+        ]));
+        assert_eq!(entri.len(), 4);
+        assert_eq!(
+            entri.iter().map(|e| e.block_index).collect::<Vec<_>>(),
+            [0, 2, 4, 6]
+        );
+        // indentasi relatif terdangkal, dibatasi 3 langkah:
+        // mulai h3 rata kiri, h6 mentok, balik h3 rata lagi
+        let entri = reader_toc_entries(&doc(vec![
+            ("h3", "A"),
+            ("h4", "B"),
+            ("h6", "C"),
+            ("h3", "D"),
+        ]));
+        assert_eq!(
+            entri.iter().map(|e| e.indent).collect::<Vec<_>>(),
+            [0, 1, 3, 0]
+        );
+        let entri = reader_toc_entries(&doc(vec![
+            ("h2", "A"),
+            ("h3", "B"),
+            ("h4", "C"),
+            ("h5", "D"),
+            ("h6", "E"),
+        ]));
+        assert_eq!(
+            entri.iter().map(|e| e.indent).collect::<Vec<_>>(),
+            [0, 1, 2, 3, 3]
+        );
+        // teks tak tepercaya: variation selector, tag,
+        // ZWJ dibuang, tumpukan combining mark dibatasi
+        // dua, teks sangat panjang dipotong elipsis 120
+        let zalgo = format!("a{}", "\u{0301}".repeat(10));
+        let panjang = "x".repeat(300);
+        let entri = reader_toc_entries(&doc(vec![
+            ("h2", "Satu\u{fe0f}\u{e0041}\u{200d}"),
+            ("h2", &zalgo),
+            ("h2", &panjang),
+            ("h2", "Empat"),
+        ]));
+        assert_eq!(entri[0].text, "Satu");
+        assert_eq!(entri[1].text.chars().count(), 3);
+        assert_eq!(
+            entri[2].text.chars().count(),
+            READER_TOC_MAX_TEXT_CHARS
+        );
+        assert!(entri[2].text.ends_with('…'));
     }
 
     #[test]

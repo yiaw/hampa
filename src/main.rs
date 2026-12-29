@@ -1847,6 +1847,18 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
         /// dibangun ulang tiap panel_rows dari dokumen
         /// memori yang sama dan dibersihkan bersamanya.
         reader_link_rows: Vec<(usize, String)>,
+        /// Peta baris daftar isi mode baca: (nomor baris
+        /// lukisan, baris heading tujuannya); None buat
+        /// kepala daftar isi yang kliknya membuka/melipat.
+        /// Dibangun ulang tiap panel_rows dari dokumen
+        /// memori yang sama dan dibersihkan bersamanya,
+        /// tidak pernah ke disk/sesi/riwayat/log (Eir).
+        reader_toc_rows: Vec<(usize, Option<usize>)>,
+        /// Lipatan daftar isi pilihan user di panel ini:
+        /// None = bawaan jumlah entri (terbuka maks 10
+        /// entri, di atas itu tertutup, Frigg). Memori
+        /// saja, dibuang bersama dokumen mode baca.
+        reader_toc_open: Option<bool>,
         /// Picture-in-picture video: tab pemilik PiP menurut
         /// status terakhir dari halaman (`pip_tab`, token
         /// permintaan masuknya di `pip_token` buat mencocokkan
@@ -4132,6 +4144,8 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             self.reader_unavailable = false;
             self.reader_reason = ReaderUnavailable::NoArticle;
             self.reader_link_rows.clear();
+            self.reader_toc_rows.clear();
+            self.reader_toc_open = None;
         }
 
         /// Satu pintu ganti panel: meninggalkan panel cari
@@ -4283,12 +4297,17 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
         }
 
 
-        /// Klik baris tautan mode baca: keluar mode baca
-        /// dan navigasi ke tujuannya di tab yang sama
-        /// (satu navigasi nyata, tercatat sekali seperti
-        /// klik tautan biasa; tombol Kembali memulihkan
-        /// halaman asal). Baris bukan tautan, peta basi,
-        /// atau tab aktif bukan pemilik dokumen: diam.
+        /// Klik baris mode baca. Baris daftar isi hanya
+        /// menggulir panel native yang sama ke baris
+        /// heading tujuannya (kepala daftar isi membuka/
+        /// melipat daftarnya): tanpa navigasi, URL/
+        /// fragment, riwayat, atau proses/renderer baru
+        /// (Uzume/Eir). Baris tautan keluar mode baca dan
+        /// navigasi ke tujuannya di tab yang sama (satu
+        /// navigasi nyata, tercatat sekali seperti klik
+        /// tautan biasa; tombol Kembali memulihkan halaman
+        /// asal). Baris lain, peta basi, atau tab aktif
+        /// bukan pemilik dokumen: diam.
         fn click_reader_row(
             &mut self,
             window: &tao::window::Window,
@@ -4296,6 +4315,39 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             w: f64,
             h: f64,
         ) {
+            if let Some((_, target)) =
+                self.reader_toc_rows.iter().find(|(i, _)| *i == row)
+            {
+                let target = *target;
+                let Some(tab) = self.tabs.get(self.active) else {
+                    return;
+                };
+                if self.reader_tab != Some(tab.id) {
+                    return;
+                }
+                match target {
+                    Some(target_row) => {
+                        native::scroll_reader_to_row(self.hwnd, target_row);
+                    }
+                    None => {
+                        // Kepala daftar isi: balik lipatan
+                        // dari keadaan tampil sekarang
+                        // (pilihan user, atau bawaan jumlah
+                        // entri). Baris dibangun ulang sync
+                        // berikutnya dari dokumen yang sama.
+                        let n = self
+                            .reader_doc
+                            .as_ref()
+                            .map(|doc| reader_toc_entries(doc).len())
+                            .unwrap_or(0);
+                        let open = self
+                            .reader_toc_open
+                            .unwrap_or(n <= READER_TOC_OPEN_MAX);
+                        self.reader_toc_open = Some(!open);
+                    }
+                }
+                return;
+            }
             let Some(url) = self
                 .reader_link_rows
                 .iter()
@@ -8891,6 +8943,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                     let title = if en { "Reader mode" } else { "Mode baca" }.into();
                     if self.reader_unavailable {
                         self.reader_link_rows.clear();
+                        self.reader_toc_rows.clear();
                         return (
                             title,
                             vec![(
@@ -8902,6 +8955,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                     }
                     let Some(doc) = &self.reader_doc else {
                         self.reader_link_rows.clear();
+                        self.reader_toc_rows.clear();
                         return (
                             title,
                             vec![(
@@ -8932,12 +8986,56 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                     if doc.media_active {
                         rows.push((reader_media_label(en).into(), "note".into()));
                     }
+                    // Daftar isi di awal panel bila heading
+                    // h2-h6 tidak kosongnya minimal 4 (Frigg;
+                    // h1 judul tidak masuk, Bragi): kepala
+                    // berlabel bahasa UI + jumlah, entri
+                    // bernomor buatan UI urutan dokumen
+                    // termasuk kembar, indentasi relatif
+                    // terdangkal dibatasi lewat jenis
+                    // toc0-toc3. Di atas 10 entri awalnya
+                    // tertutup, kepala diklik buat membuka/
+                    // melipat. Klik entri hanya menggulir
+                    // panel ini ke baris heading persisnya
+                    // lewat indeks blok, bukan teksnya.
+                    let toc = reader_toc_entries(doc);
+                    let toc_open = self
+                        .reader_toc_open
+                        .unwrap_or(toc.len() <= READER_TOC_OPEN_MAX);
+                    let mut toc_rows: Vec<(usize, Option<usize>)> = Vec::new();
+                    let mut toc_entry_rows: Vec<(usize, usize)> = Vec::new();
+                    if !toc.is_empty() {
+                        toc_rows.push((rows.len(), None));
+                        rows.push((
+                            format!(
+                                "{} {}",
+                                if toc_open { "▾" } else { "▸" },
+                                reader_toc_label(toc.len(), en)
+                            ),
+                            "tochead".into(),
+                        ));
+                        if toc_open {
+                            for (i, entry) in toc.iter().enumerate() {
+                                toc_entry_rows
+                                    .push((rows.len(), entry.block_index));
+                                rows.push((
+                                    reader_toc_entry_label(i + 1, &entry.text),
+                                    format!("toc{}", entry.indent),
+                                ));
+                            }
+                        }
+                    }
                     // Baris tautan tampil dengan host tujuan
                     // sebenarnya dan nomor barisnya dipetakan
                     // buat klik; peta dibangun dari dokumen
                     // yang sama persis dengan yang dilukis.
+                    // Baris tiap blok dicatat buat tujuan
+                    // lompatan daftar isi.
                     let mut link_rows: Vec<(usize, String)> = Vec::new();
+                    let mut block_rows: Vec<usize> =
+                        Vec::with_capacity(doc.blocks.len());
                     for b in &doc.blocks {
+                        block_rows.push(rows.len());
                         if b.kind == "img" {
                             rows.push((reader_image_label(&b.text, en), "note".into()));
                         } else if b.kind == "a" {
@@ -8953,7 +9051,13 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                             "note".into(),
                         ));
                     }
+                    for (toc_row, block_index) in toc_entry_rows {
+                        if let Some(target) = block_rows.get(block_index) {
+                            toc_rows.push((toc_row, Some(*target)));
+                        }
+                    }
                     self.reader_link_rows = link_rows;
+                    self.reader_toc_rows = toc_rows;
                     (title, rows)
                 }
                 Panel::SiteInfo => {
@@ -9875,6 +9979,19 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 panel: self.panel,
                 panel_title,
                 panel_rows,
+                // Peta daftar isi buat penanda aktif native:
+                // (baris daftar isi, baris heading tujuan),
+                // hanya selama panel mode baca terbuka.
+                reader_toc_targets: if self.panel == Panel::Reader {
+                    self.reader_toc_rows
+                        .iter()
+                        .filter_map(|(row, target)| {
+                            target.map(|target| (*row, target))
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                },
                 panel_highlight: if self.panel == Panel::Tabs {
                     tab_search_highlight_row(
                         &self.tab_search_ids,
@@ -10331,6 +10448,8 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             reader_reason: ReaderUnavailable::NoArticle,
             reader_seq: 0,
             reader_link_rows: Vec::new(),
+            reader_toc_rows: Vec::new(),
+            reader_toc_open: None,
             pip_tab: None,
             pip_token: 0,
             pip_url: String::new(),
@@ -11409,6 +11528,14 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                     if app.tabs.get(app.active).map(|t| t.url == HOME_URL).unwrap_or(false) {
                         native::focus_addr(false);
                     }
+                }
+            }
+            Action::ReaderScrollTop => {
+                // Balik ke atas panel mode baca (daftar isi
+                // di awal panel); hanya gulir panel yang
+                // sama, dokumen tidak disentuh.
+                if app.panel == Panel::Reader {
+                    native::scroll_reader_to_row(app.hwnd, 0);
                 }
             }
             Action::ImportBookmarks => app.import_bookmarks_dialog(),

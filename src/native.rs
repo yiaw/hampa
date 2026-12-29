@@ -40,9 +40,11 @@ pub enum Panel {
     /// baris panel daftar tab sejenis tab aktif.
     Tabs,
     /// Mode baca: overlay native judul + blok teks polos
-    /// hasil ekstraksi DOM tab aktif. Halaman asal tidak
-    /// diubah, klik baris tidak navigasi, Esc/tombol tutup
-    /// kembali ke halaman asal di posisi scroll yang sama.
+    /// hasil ekstraksi DOM tab aktif, dengan daftar isi
+    /// heading di awal panel bila headingnya cukup. Halaman
+    /// asal tidak diubah, klik daftar isi hanya menggulir
+    /// panel ini, Esc/tombol tutup kembali ke halaman asal
+    /// di posisi scroll yang sama.
     Reader,
     /// Info keamanan situs: overlay native status koneksi
     /// + daftar cookie situs aktif dari host. Baris daftar
@@ -83,6 +85,10 @@ pub enum Action {
     Navigate(String),
     PanelRow(usize),
     PanelClose,
+    /// Klik judul panel mode baca yang selalu terlihat:
+    /// gulir panel kembali ke atas/daftar isi (Uzume),
+    /// tanpa tombol atau shortcut baru.
+    ReaderScrollTop,
     ImportBookmarks,
     ExportBookmarks,
     /// Tombol "Ekspor riwayat" panel Riwayat: klik
@@ -211,6 +217,10 @@ pub struct Snap {
     pub panel: Panel,
     pub panel_title: String,
     pub panel_rows: Vec<(String, String)>,
+    /// Peta daftar isi mode baca: (baris daftar isi,
+    /// baris heading tujuannya) buat penanda bagian aktif
+    /// mengikuti gulir. Kosong di panel lain. Memori saja.
+    pub reader_toc_targets: Vec<(usize, usize)>,
     /// Baris panel cari tab yang disorot panah atas/bawah;
     /// None di panel lain atau hasil kosong. Main yang
     /// memetakannya dari TabId yang disorot.
@@ -340,6 +350,7 @@ impl Default for Snap {
             panel: Panel::None,
             panel_title: String::new(),
             panel_rows: Vec::new(),
+            reader_toc_targets: Vec::new(),
             panel_highlight: None,
             downloads_active: 0,
             scale: 1.0,
@@ -403,13 +414,20 @@ struct Shared {
     /// roda mouse dan tombol gulir. Cell karena paint
     /// memegang &Shared.
     reader_scroll_max: std::cell::Cell<i32>,
-    /// Area klik baris tautan mode baca hasil lukisan
-    /// terakhir: (nomor baris panel, rect layar). Diisi
-    /// ulang tiap paint_reader dari baris yang benar-benar
+    /// Area klik baris mode baca yang bisa diklik hasil
+    /// lukisan terakhir (tautan artikel dan baris daftar
+    /// isi): (nomor baris panel, rect layar). Diisi ulang
+    /// tiap paint_reader dari baris yang benar-benar
     /// terlihat, jadi klik tidak pernah menebak geometri
     /// teks membungkus. RefCell karena paint memegang
     /// &Shared.
-    reader_link_rects: RefCell<Vec<(usize, RECT)>>,
+    reader_click_rects: RefCell<Vec<(usize, RECT)>>,
+    /// Posisi y awal tiap baris panel mode baca relatif
+    /// terhadap awal isi (sebelum gulir), hasil ukur
+    /// lukisan terakhir. Klik daftar isi menggulir ke
+    /// posisi baris heading tujuannya dari peta ini;
+    /// baris di luar peta = basi, tidak melompat.
+    reader_row_tops: RefCell<Vec<i32>>,
     /// Huruf tautan mode baca 18px bergaris bawah, dibuat
     /// sekali di install.
     font_reader_link: HFONT,
@@ -1050,6 +1068,50 @@ unsafe fn wrapped_text_height(hdc: HDC, width: i32, txt: &str) -> i32 {
     (r.bottom - r.top).max(1)
 }
 
+/// Indentasi baris mode baca menurut jenisnya: li/
+/// blockquote/tautan 18px, entri daftar isi toc0-toc3
+/// 14px per langkah relatif terdangkal (maks 42px, Frigg),
+/// sisanya rata kiri kolom.
+fn reader_row_indent(kind: &str, scale: f64) -> i32 {
+    match kind {
+        "li" | "blockquote" | "a" => s(scale, 18),
+        "toc1" => s(scale, 14),
+        "toc2" => s(scale, 28),
+        "toc3" => s(scale, 42),
+        _ => 0,
+    }
+}
+
+/// Baris daftar isi yang sedang aktif menurut gulir panel:
+/// heading terakhir yang awalnya sudah dilewati posisi
+/// baca (sedikit di bawah tepi atas isi, sama seperti
+/// posisi mendarat klik daftar isi); di gulir maksimum
+/// heading terakhir aktif walau tidak bisa mencapai atas
+/// panel, tanpa overscroll paksa (Hodr). None bila belum
+/// ada heading yang dilewati.
+fn reader_active_toc_row(
+    targets: &[(usize, usize)],
+    row_tops: &[i32],
+    scroll: i32,
+    max_scroll: i32,
+    scale: f64,
+) -> Option<usize> {
+    if targets.is_empty() {
+        return None;
+    }
+    if max_scroll > 0 && scroll >= max_scroll {
+        return targets.last().map(|(row, _)| *row);
+    }
+    let batas = scroll + s(scale, 12);
+    targets
+        .iter()
+        .filter(|(_, target)| {
+            row_tops.get(*target).is_some_and(|top| *top <= batas)
+        })
+        .last()
+        .map(|(row, _)| *row)
+}
+
 /// Lukisan mode baca: kolom tengah maks 680px (di bawah
 /// batas 720px dan kira-kira 68 karakter huruf isi 18px),
 /// padding samping minimal 24px, judul 30px, subjudul
@@ -1057,7 +1119,13 @@ unsafe fn wrapped_text_height(hdc: HDC, width: i32, txt: &str) -> i32 {
 /// (teks, jenis): title/h1 font judul, h2-h6 aksen, li
 /// berpenanda titik, blockquote garis kiri + redup, pre
 /// dan note redup, a tautan aksen bergaris bawah yang
-/// area kliknya dicatat buat on_click. Tombol Tutup
+/// area kliknya dicatat buat on_click, tochead kepala
+/// daftar isi aksen yang bisa diklik buat melipat, dan
+/// toc0-toc3 entri daftar isi aksen bergaris bawah
+/// berindentasi relatif yang kliknya menggulir panel ini
+/// ke heading-nya; entri aktif mengikuti gulir diberi
+/// garis kiri aksen, bukan cuma beda warna (Hathor).
+/// Tombol Tutup
 /// berlabel jelas, area klik
 /// 88x44, tetap di kanan atas tidak ikut gulir.
 /// Semua teks polos dari host yang sudah disanitasi; tidak
@@ -1083,11 +1151,7 @@ unsafe fn paint_reader(hdc: HDC, w: i32, h: i32, sh: &Shared, p: &Palette) {
     for (main, kind) in &snap.panel_rows {
         let big = matches!(kind.as_str(), "title" | "h1");
         SelectObject(hdc, if big { sh.font_reader_title } else { sh.font_reader } as _);
-        let indent = if kind == "li" || kind == "blockquote" || kind == "a" {
-            s(scale, 18)
-        } else {
-            0
-        };
+        let indent = reader_row_indent(kind, scale);
         heights.push(wrapped_text_height(hdc, col_w - indent, main));
     }
     let content_h: i32 = heights.iter().sum::<i32>()
@@ -1096,8 +1160,25 @@ unsafe fn paint_reader(hdc: HDC, w: i32, h: i32, sh: &Shared, p: &Palette) {
     let max_scroll = (content_h - view_h).max(0);
     sh.reader_scroll_max.set(max_scroll);
     let scroll = sh.panel_scroll.clamp(0, max_scroll);
+    // Peta posisi y tiap baris buat lompatan daftar isi
+    // dan penanda aktif, dari ukur yang sama persis dengan
+    // lukisan ini.
+    let mut row_tops: Vec<i32> = Vec::with_capacity(heights.len());
+    let mut awal = 0i32;
+    for height in &heights {
+        row_tops.push(awal);
+        awal += height + gap;
+    }
+    let active_toc_row = reader_active_toc_row(
+        &snap.reader_toc_targets,
+        &row_tops,
+        scroll,
+        max_scroll,
+        scale,
+    );
+    *sh.reader_row_tops.borrow_mut() = row_tops;
 
-    sh.reader_link_rects.borrow_mut().clear();
+    sh.reader_click_rects.borrow_mut().clear();
     let mut y = top - scroll;
     for (row, ((main, kind), height)) in
         snap.panel_rows.iter().zip(heights.iter()).enumerate()
@@ -1105,21 +1186,18 @@ unsafe fn paint_reader(hdc: HDC, w: i32, h: i32, sh: &Shared, p: &Palette) {
         let bottom = y + height;
         if bottom >= top && y < h {
             let big = matches!(kind.as_str(), "title" | "h1");
+            let toc_entry = matches!(kind.as_str(), "toc0" | "toc1" | "toc2" | "toc3");
             SelectObject(
                 hdc,
                 if big {
                     sh.font_reader_title
-                } else if kind == "a" {
+                } else if kind == "a" || toc_entry {
                     sh.font_reader_link
                 } else {
                     sh.font_reader
                 } as _,
             );
-            let indent = if kind == "li" || kind == "blockquote" || kind == "a" {
-                s(scale, 18)
-            } else {
-                0
-            };
+            let indent = reader_row_indent(kind, scale);
             if kind == "li" {
                 let dot = RECT { left: x0, top: y, right: x0 + indent, bottom };
                 text(hdc, &dot, "•", p.accent, DT_SINGLELINE);
@@ -1128,16 +1206,30 @@ unsafe fn paint_reader(hdc: HDC, w: i32, h: i32, sh: &Shared, p: &Palette) {
                 let bar = RECT { left: x0, top: y, right: x0 + s(scale, 3), bottom };
                 fill(hdc, &bar, p.accent);
             }
+            if active_toc_row == Some(row) {
+                // Penanda aktif daftar isi: garis kiri
+                // aksen di samping entri, terlihat lagi
+                // saat daftar isi digulir kembali ke atas.
+                let bar = RECT {
+                    left: x0 + indent - s(scale, 10),
+                    top: y,
+                    right: x0 + indent - s(scale, 7),
+                    bottom,
+                };
+                fill(hdc, &bar, p.accent);
+            }
             let color = match kind.as_str() {
-                "h2" | "h3" | "h4" | "h5" | "h6" | "a" => p.accent,
+                "h2" | "h3" | "h4" | "h5" | "h6" | "a" | "tochead" | "toc0"
+                | "toc1" | "toc2" | "toc3" => p.accent,
                 "blockquote" | "pre" | "note" => p.muted,
                 _ => p.fg,
             };
             let r = RECT { left: x0 + indent, top: y, right: x0 + col_w, bottom };
-            if kind == "a" {
+            if kind == "a" || kind == "tochead" || toc_entry {
                 // Area klik persis rect lukisan baris ini;
-                // main memetakan nomor baris ke alamatnya.
-                sh.reader_link_rects.borrow_mut().push((row, r));
+                // main memetakan nomor barisnya ke alamat
+                // tautan atau tujuan daftar isi.
+                sh.reader_click_rects.borrow_mut().push((row, r));
             }
             text(hdc, &r, main, color, DT_WORDBREAK | DT_NOPREFIX);
         }
@@ -2091,13 +2183,23 @@ unsafe fn on_click(hwnd: HWND, x: i32, y: i32) {
             }
         }
         if snap.panel == Panel::Reader {
-            // Hanya baris tautan yang bisa diklik, pada
-            // rect persis lukisan terakhir; klik teks biasa
-            // tidak melakukan apa-apa. Main yang menilai
-            // nomor barisnya dan navigasi di tab sama.
+            // Judul panel yang selalu terlihat di kiri atas
+            // (rect sama dengan lukisannya) balik ke atas/
+            // daftar isi.
+            let title_r = RECT { left: s(scale, 24), top: CHROME_H + s(scale, 12), right: w - s(scale, 128), bottom: CHROME_H + s(scale, 48) };
+            if in_rect(&title_r, x, y) {
+                push_action(Action::ReaderScrollTop);
+                return;
+            }
+            // Hanya baris tautan dan daftar isi yang bisa
+            // diklik, pada rect persis lukisan terakhir;
+            // klik teks biasa tidak melakukan apa-apa. Main
+            // yang menilai nomor barisnya: tautan navigasi
+            // di tab sama, daftar isi hanya menggulir
+            // panel ini.
             let row = SHARED.with(|cell| {
                 cell.borrow().as_ref().and_then(|sh| {
-                    sh.reader_link_rects
+                    sh.reader_click_rects
                         .borrow()
                         .iter()
                         .find(|(_, r)| in_rect(r, x, y))
@@ -2996,7 +3098,8 @@ pub fn install(hwnd_isize: isize, scale: f64, wake: Box<dyn Fn()>) {
                 brush_field: CreateSolidBrush(palette(true).field),
                 find_mode: false,
                 reader_scroll_max: std::cell::Cell::new(0),
-                reader_link_rects: RefCell::new(Vec::new()),
+                reader_click_rects: RefCell::new(Vec::new()),
+                reader_row_tops: RefCell::new(Vec::new()),
                 font_reader_link,
                 rename_mode: None,
                 bookmark_edit: false,
@@ -3185,6 +3288,38 @@ pub fn focus_main(hwnd_isize: isize) {
     unsafe {
         SetFocus(hwnd_isize as HWND);
     }
+}
+
+/// Gulir panel mode baca ke baris `row` (klik daftar isi):
+/// panel_scroll diubah ke posisi y baris itu hasil ukur
+/// lukisan terakhir, heading berhenti sedikit di bawah
+/// tepi atas isi (Uzume) dan tidak pernah melewati gulir
+/// maksimum, jadi heading terakhir berhenti di gulir
+/// maksimum tanpa overscroll paksa (Hodr). Hanya gulir
+/// panel native yang sama: tanpa navigasi, URL/fragment,
+/// riwayat, atau proses/renderer baru. Baris di luar peta
+/// lukisan terakhir atau panel bukan mode baca: diam,
+/// mengembalikan false.
+pub fn scroll_reader_to_row(hwnd_isize: isize, row: usize) -> bool {
+    let digulir = SHARED.with(|cell| {
+        cell.borrow_mut().as_mut().is_some_and(|sh| {
+            if sh.snap.panel != Panel::Reader {
+                return false;
+            }
+            let Some(top) = sh.reader_row_tops.borrow().get(row).copied() else {
+                return false;
+            };
+            let max = sh.reader_scroll_max.get();
+            sh.panel_scroll = (top - s(sh.snap.scale, 12)).clamp(0, max);
+            true
+        })
+    });
+    if digulir {
+        unsafe {
+            InvalidateRect(hwnd_isize as HWND, std::ptr::null(), 0);
+        }
+    }
+    digulir
 }
 
 pub fn focus_addr(select: bool) {
