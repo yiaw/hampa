@@ -668,19 +668,120 @@ fn idn_search_alias(url: &str) -> String {
     }
 }
 
+/// Nama pengguna alamat buat pencarian panel: bentuk
+/// tersimpan dan hasil decode persen satu kali, dilipat
+/// kapital/diakritik, jadi "bank.example" menemukan
+/// nama pengguna tersimpan "bank%2Eexample" juga. Hanya
+/// nama pengguna (sebelum ':' pertama userinfo, '@'
+/// terakhir pemisah authority): kata sandi tidak pernah
+/// ikut dicari. Kosong bila tidak ada nama pengguna.
+fn username_search_fold(url: &str) -> String {
+    let Some((_, rest)) = url.split_once("://") else {
+        return String::new();
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let Some((userinfo, _)) = authority.rsplit_once('@') else {
+        return String::new();
+    };
+    let Some(name) = display_username(userinfo) else {
+        return String::new();
+    };
+    format!(
+        "{}\n{}",
+        fold_bookmark_search_text(name),
+        fold_bookmark_search_text(&percent_decode_once(name))
+    )
+}
+
+/// Cocok tidaknya satu entri panel dengan semua token,
+/// dan apakah kecocokannya hanya lewat nama pengguna
+/// yang menyerupai domain tepercaya (uzume): entri
+/// seperti itu tetap ditemukan lewat nama penggunanya,
+/// termasuk bentuk persen-encoded, tetapi peringkatnya
+/// di bawah entri yang host aslinya cocok. Token yang
+/// juga cocok di judul, host asli, atau alamat tanpa
+/// userinfo bukan kecocokan nama-pengguna-saja. Kata
+/// sandi tidak pernah ikut dicari. None bila tidak
+/// cocok. Dihitung di memori saat tampil saja (guanyin):
+/// berkas profil tidak ditulis ulang buat penanda ini.
+fn panel_search_match(
+    title: &str,
+    url: &str,
+    tokens: &[String],
+) -> Option<bool> {
+    let title_fold = fold_bookmark_search_text(title);
+    let host_fold = host_of(url)
+        .map(|h| fold_bookmark_search_text(&h))
+        .unwrap_or_default();
+    // Alamat tanpa userinfo sama sekali: kecocokan di
+    // sini adalah judul/host/path, bukan nama pengguna.
+    let url_fold =
+        fold_bookmark_search_text(&strip_url_userinfo(url).0);
+    let alias = idn_search_alias(url);
+    let alias_fold =
+        fold_bookmark_search_text(&strip_url_userinfo(&alias).0);
+    let username_fold = username_search_fold(url);
+    let non_username = |t: &str| {
+        title_fold.contains(t)
+            || host_fold.contains(t)
+            || url_fold.contains(t)
+            || alias_fold.contains(t)
+    };
+    if !tokens
+        .iter()
+        .all(|t| non_username(t) || username_fold.contains(t.as_str()))
+    {
+        return None;
+    }
+    let username_only = deceptive_username_host(url).is_some()
+        && tokens.iter().any(|t| {
+            !non_username(t) && username_fold.contains(t.as_str())
+        });
+    Some(username_only)
+}
+
+/// Apakah entri ini, buat kueri panel ini, hanya cocok
+/// lewat nama pengguna mirip domain tepercaya, jadi
+/// harus tampil di bawah kecocokan host asli (uzume).
+/// Pemanggil panel Bookmark memakainya sesudah urutan
+/// tampilan pilihan pengguna diterapkan, sebagai
+/// partisi stabil: urutan pilihan tetap berlaku di
+/// dalam tiap kelompok.
+pub fn deceptive_username_only_match(
+    title: &str,
+    url: &str,
+    query: &str,
+) -> bool {
+    let capped: String = query
+        .chars()
+        .take(MAX_BOOKMARK_SEARCH_QUERY_CHARS)
+        .collect();
+    let tokens: Vec<String> = capped
+        .split_whitespace()
+        .map(fold_bookmark_search_text)
+        .filter(|t| !t.is_empty())
+        .collect();
+    !tokens.is_empty()
+        && panel_search_match(title, url, &tokens) == Some(true)
+}
+
 /// Saring bookmark profil aktif menurut kata kunci, di
 /// memori saja: tiap kata (pisah spasi) harus muncul di
 /// judul, host, atau alamat bookmark yang sama, kata
 /// boleh cocok di bidang berbeda. Tidak peka kapital dan
 /// diakritik, judul emoji bisa dicari kata maupun
 /// emojinya. Kata kunci kosong/spasi saja mengembalikan
-/// semua. Yang dikembalikan indeks bookmark asli dalam
-/// urutan tersimpan, jadi baris hasil selalu menunjuk
-/// bookmark yang terlihat itu, bukan nomor urut hasil.
-/// Urutan tersimpan tidak pernah diubah; urutan
-/// tampilan sesudahnya urusan sort_bookmark_indices.
-/// Kata kunci dipotong 200 karakter pertama sebelum
-/// ditokenkan.
+/// semua. Yang dikembalikan indeks bookmark asli, jadi
+/// baris hasil selalu menunjuk bookmark yang terlihat
+/// itu, bukan nomor urut hasil. Urutan tersimpan tidak
+/// pernah diubah, kecuali satu pengecualian peringkat
+/// pencarian: entri yang hanya cocok lewat nama
+/// pengguna mirip domain tepercaya tampil sesudah
+/// kecocokan host asli/judul/path (uzume), urutan
+/// tersimpan dipertahankan di dalam tiap kelompok;
+/// urutan tampilan sesudahnya urusan
+/// sort_bookmark_indices. Kata kunci dipotong 200
+/// karakter pertama sebelum ditokenkan.
 pub fn filter_bookmarks(bookmarks: &[(&str, &str)], query: &str) -> Vec<usize> {
     let capped: String = query
         .chars()
@@ -695,24 +796,15 @@ pub fn filter_bookmarks(bookmarks: &[(&str, &str)], query: &str) -> Vec<usize> {
         return (0..bookmarks.len()).collect();
     }
     let mut out: Vec<usize> = Vec::new();
+    let mut demoted: Vec<usize> = Vec::new();
     for (i, (title, url)) in bookmarks.iter().enumerate() {
-        let title_fold = fold_bookmark_search_text(title);
-        let host_fold = host_of(url)
-            .map(|h| fold_bookmark_search_text(&h))
-            .unwrap_or_default();
-        // Kata sandi userinfo tidak ikut dicari: mengetiknya
-        // tidak boleh menemukan entri ini.
-        let url_fold = fold_bookmark_search_text(&strip_url_password(url));
-        let alias_fold = fold_bookmark_search_text(&idn_search_alias(url));
-        if tokens.iter().all(|t| {
-            title_fold.contains(t.as_str())
-                || host_fold.contains(t.as_str())
-                || url_fold.contains(t.as_str())
-                || alias_fold.contains(t.as_str())
-        }) {
-            out.push(i);
+        match panel_search_match(title, url, &tokens) {
+            Some(false) => out.push(i),
+            Some(true) => demoted.push(i),
+            None => {}
         }
     }
+    out.extend(demoted);
     out
 }
 
@@ -1008,9 +1100,11 @@ pub struct HistorySearch {
 /// cocok di bidang berbeda, aturan lipat kapital dan
 /// diakritik Latin sama persis dengan saring bookmark.
 /// Entri masukan urutan tersimpan lama ke baru; hasil
-/// selalu kronologis terbaru dulu seperti daftar
-/// riwayat biasa, bukan urutan relevansi, dan urutan
-/// tersimpan tidak pernah diubah. Kata kunci
+/// kronologis terbaru dulu seperti daftar riwayat
+/// biasa, bukan urutan relevansi, kecuali entri yang
+/// hanya cocok lewat nama pengguna mirip domain
+/// tepercaya tampil sesudah kecocokan host asli
+/// (uzume); urutan tersimpan tidak pernah diubah. Kata kunci
 /// kosong/spasi saja mengembalikan semua entri terbaru
 /// dulu. Selama saringan aktif yang ditampilkan maks
 /// 200 terbaru, tapi total menghitung semua yang cocok.
@@ -1032,29 +1126,24 @@ pub fn filter_history(entries: &[(&str, &str)], query: &str) -> HistorySearch {
             total: entries.len(),
         };
     }
+    // Semua yang cocok dikumpulkan dulu (terbaru dulu)
+    // supaya batas tampil 200 diisi kecocokan host
+    // asli/judul/path lebih dulu; entri yang hanya
+    // cocok lewat nama pengguna mirip domain
+    // tepercaya tetap ditemukan, tetapi sesudahnya
+    // (uzume), kronologis di dalam tiap kelompok.
     let mut indices: Vec<usize> = Vec::new();
-    let mut total = 0usize;
+    let mut demoted: Vec<usize> = Vec::new();
     for (i, (title, url)) in entries.iter().enumerate().rev() {
-        let title_fold = fold_bookmark_search_text(title);
-        let host_fold = host_of(url)
-            .map(|h| fold_bookmark_search_text(&h))
-            .unwrap_or_default();
-        // Kata sandi userinfo tidak ikut dicari: mengetiknya
-        // tidak boleh menemukan entri ini.
-        let url_fold = fold_bookmark_search_text(&strip_url_password(url));
-        let alias_fold = fold_bookmark_search_text(&idn_search_alias(url));
-        if tokens.iter().all(|t| {
-            title_fold.contains(t.as_str())
-                || host_fold.contains(t.as_str())
-                || url_fold.contains(t.as_str())
-                || alias_fold.contains(t.as_str())
-        }) {
-            total += 1;
-            if indices.len() < MAX_HISTORY_SEARCH_RESULTS {
-                indices.push(i);
-            }
+        match panel_search_match(title, url, &tokens) {
+            Some(false) => indices.push(i),
+            Some(true) => demoted.push(i),
+            None => {}
         }
     }
+    let total = indices.len() + demoted.len();
+    indices.extend(demoted);
+    indices.truncate(MAX_HISTORY_SEARCH_RESULTS);
     HistorySearch { indices, total }
 }
 
@@ -2528,6 +2617,59 @@ pub fn deceptive_username_detail_label(host: &str, en: bool) -> String {
     }
 }
 
+/// Label alamat satu baris panel riwayat/bookmark dan
+/// saran alamat: alamat tampil biasa, kecuali nama
+/// pengguna menyerupai domain tepercaya, maka host
+/// asli disebut paling depan (frigg, khonsu, hodr):
+/// "\u{26a0} Host asli: jahat.example \u{b7}
+/// https://bank.example@jahat.example/". Panel sempit
+/// memotong teks dari kanan, jadi yang terpotong nama
+/// pengguna/path, bukan host asli; host dan port utuh
+/// di depan. Penanda dihitung saat tampil saja di RAM
+/// (guanyin): berkas profil tidak ditulis ulang, tidak
+/// ada cache/indeks penanda, nol proses/renderer baru.
+/// Kata sandi tidak pernah tampil (display_url_with
+/// membuangnya) dan karakter kontrol/bidi di alamat
+/// tampil dinetralkan supaya nama pengguna tidak bisa
+/// mengacak urutan visual host asli.
+pub fn panel_address_label(
+    url: &str,
+    always_punycode: bool,
+    en: bool,
+) -> String {
+    let shown = display_url_with(url, always_punycode);
+    let Some(host) = deceptive_username_host(url) else {
+        return shown;
+    };
+    // Bentuk tampil host asli (unicode IDN aman atau
+    // xn-- bila ragu), bukan bentuk tersimpan mentah.
+    let host_shown = host_of(&shown).unwrap_or(host);
+    // Port sesudah host asli ikut di depan, utuh.
+    let port = url
+        .split_once("://")
+        .map(|(_, rest)| rest.split(['/', '?', '#']).next().unwrap_or(""))
+        .and_then(|authority| authority.rsplit_once('@'))
+        .and_then(|(_, hostport)| {
+            let tail = if let Some(after) = hostport.strip_prefix('[') {
+                after.split_once(']').map(|(_, t)| t).unwrap_or("")
+            } else {
+                hostport
+            };
+            tail.rsplit_once(':')
+                .filter(|(_, p)| {
+                    !p.is_empty() && p.chars().all(|c| c.is_ascii_digit())
+                })
+                .map(|(_, p)| format!(":{p}"))
+        })
+        .unwrap_or_default();
+    let shown = clean_untrusted_text(&shown, 2100);
+    if en {
+        format!("\u{26a0} Real host: {host_shown}{port} \u{b7} {shown}")
+    } else {
+        format!("\u{26a0} Host asli: {host_shown}{port} \u{b7} {shown}")
+    }
+}
+
 /// Skema berbentuk sah: huruf dulu, lalu huruf/angka
 /// dan '+' '-' '.'.
 fn scheme_shape_ok(scheme: &str) -> bool {
@@ -3049,9 +3191,23 @@ pub fn url_encode(s: &str) -> String {
     out
 }
 
+/// Host asli alamat ber-authority, huruf kecil:
+/// userinfo dibuang dengan '@' terakhir sebelum path
+/// sebagai pemisah, jadi "bank.example@jahat.example"
+/// host-nya jahat.example dan "nama:sandi@host"
+/// host-nya host, bukan nama pengguna atau kata sandi.
+/// Host IPv6 berkurung dikembalikan berkurung, port
+/// tidak ikut. Tanpa "://" atau host kosong: None.
 pub fn host_of(url: &str) -> Option<String> {
     let rest = url.split("://").nth(1)?;
-    let host = rest.split(['/', '?', '#', ':']).next()?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let hostport = authority.rsplit('@').next().unwrap_or(authority);
+    let host = if let Some(after_bracket) = hostport.strip_prefix('[') {
+        let end = after_bracket.find(']')?;
+        &hostport[..end + 2]
+    } else {
+        hostport.split(':').next().unwrap_or("")
+    };
     if host.is_empty() {
         None
     } else {
@@ -3097,8 +3253,9 @@ fn suggestion_key(url: &str) -> String {
 }
 
 /// Peringkat kecocokan satu entri, kecil lebih dulu: awalan
-/// host, host mengandung, awalan judul, judul mengandung,
-/// lalu path/query mengandung. Skema tidak ikut dicocokkan,
+/// host asli, host asli mengandung, awalan judul, judul
+/// mengandung, path/query mengandung, lalu nama pengguna
+/// mirip domain tepercaya saja (uzume). Skema tidak ikut dicocokkan,
 /// jadi mengetik "h" tidak menyarankan semua situs https.
 /// Awalan "www." di host dan skema/"www." yang diketik user
 /// sama-sama ditoleransi. None bila tidak cocok sama sekali.
@@ -3143,8 +3300,35 @@ fn suggestion_rank(query: &str, title: &str, url: &str) -> Option<u8> {
     // Skema sendiri tidak ikut, "https" tidak cocok semua.
     let clean = strip_url_password(url);
     let rest = clean.split("://").nth(1).unwrap_or("");
-    if rest.to_ascii_lowercase().contains(q) {
+    if deceptive_username_host(url).is_none() {
+        if rest.to_ascii_lowercase().contains(q) {
+            return Some(4);
+        }
+        return None;
+    }
+    // Nama pengguna mirip domain tepercaya (uzume):
+    // kecocokan host asli/path/query tetap peringkat 4,
+    // kecocokan yang hanya lewat nama pengguna tetap
+    // menemukan entri tetapi peringkat 5, di bawah
+    // kecocokan host asli mana pun. Nama pengguna
+    // dinilai bentuk tersimpan dan hasil decode persen
+    // satu kali, kata sandi tidak pernah ikut.
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(authority_end);
+    let hostport = authority.rsplit('@').next().unwrap_or(authority);
+    if format!("{hostport}{tail}").to_ascii_lowercase().contains(q) {
         return Some(4);
+    }
+    let username = authority
+        .rsplit_once('@')
+        .and_then(|(userinfo, _)| display_username(userinfo))
+        .unwrap_or("");
+    if username.to_ascii_lowercase().contains(q)
+        || percent_decode_once(username)
+            .to_ascii_lowercase()
+            .contains(q)
+    {
+        return Some(5);
     }
     None
 }
@@ -10300,6 +10484,143 @@ mod tests {
         let label = deceptive_username_warning_label(&panjang, true);
         assert!(label.ends_with('\u{2026}'), "{label}");
         assert!(label.chars().count() < 60, "{label}");
+    }
+
+    #[test]
+    fn host_asli_panel_dan_peringkat_nama_pengguna() {
+        // host_of membaca host asli: '@' terakhir pemisah
+        // userinfo, kata sandi dan port tidak ikut.
+        assert_eq!(
+            host_of("https://bank.example@jahat.example/").as_deref(),
+            Some("jahat.example")
+        );
+        assert_eq!(
+            host_of("https://nama:sandi@jahat.example:8443/x").as_deref(),
+            Some("jahat.example")
+        );
+        assert_eq!(
+            host_of("https://bank.example@[2001:db8::1]:8443/").as_deref(),
+            Some("[2001:db8::1]")
+        );
+
+        // Label panel: host asli paling depan, jadi
+        // pemotongan kanan panel sempit mengorbankan
+        // nama pengguna/path lebih dulu (frigg, khonsu).
+        // Persen-encoded yang terdekode domain-like dan
+        // kata sandi ber-'@' ('@' terakhir pemisah)
+        // tetap memicu; kata sandi tidak pernah tampil.
+        for url in [
+            "https://bank.example:sandi@jahat.example/login",
+            "https://bank%2Eexample@jahat.example/",
+            "https://bank.example%40login@jahat.example/",
+            "https://bank.example:sa@ndi@jahat.example/",
+        ] {
+            let label = panel_address_label(url, false, true);
+            assert!(
+                label.starts_with("\u{26a0} Real host: jahat.example \u{b7} "),
+                "{url}: {label}"
+            );
+            assert!(!label.contains("sandi"), "{label}");
+            // Host asli muncul sebelum nama pengguna.
+            assert!(
+                label.find("jahat.example").unwrap()
+                    < label.find("bank").unwrap(),
+                "{label}"
+            );
+        }
+        // Port dan IPv6 utuh di depan.
+        assert!(panel_address_label(
+            "https://bank.example@jahat.example:8443/",
+            false,
+            false
+        )
+        .starts_with("\u{26a0} Host asli: jahat.example:8443 \u{b7} "));
+        assert!(panel_address_label(
+            "https://bank.example@[2001:db8::1]:8443/",
+            false,
+            true
+        )
+        .starts_with("\u{26a0} Real host: [2001:db8::1]:8443 \u{b7} "));
+        // Nama pengguna biasa dan tanpa userinfo: label
+        // alamat tampil apa adanya, tanpa penanda.
+        assert_eq!(
+            panel_address_label("https://nama@jahat.example/", false, true),
+            "https://nama@jahat.example/"
+        );
+        assert_eq!(
+            panel_address_label("https://bank.example/", false, true),
+            "https://bank.example/"
+        );
+
+        // Pencarian panel (uzume): kecocokan nama
+        // pengguna tetap menemukan entri, termasuk
+        // bentuk persen-encoded, tetapi di bawah
+        // kecocokan host asli, walau entri menipu
+        // tersimpan lebih dulu (bookmark) atau lebih
+        // baru (riwayat).
+        let bookmarks = [
+            ("Masuk", "https://bank.example@jahat.example/"),
+            ("Bank", "https://bank.example/"),
+            ("Tersamar", "https://bank%2Eexample@jahat.example/"),
+        ];
+        assert_eq!(filter_bookmarks(&bookmarks, "bank.example"), vec![1, 0, 2]);
+        assert!(deceptive_username_only_match(
+            "Masuk",
+            "https://bank%2Eexample@jahat.example/",
+            "bank.example"
+        ));
+        // Token cocok juga di judul: bukan nama-pengguna-
+        // saja, tidak diturunkan (host asli tetap di
+        // label barisnya).
+        assert!(!deceptive_username_only_match(
+            "bank.example resmi",
+            "https://bank.example@jahat.example/",
+            "bank.example"
+        ));
+        // Kata sandi tidak menemukan entri.
+        assert!(filter_bookmarks(
+            &[("Masuk", "https://bank.example:sandi@jahat.example/")],
+            "sandi"
+        )
+        .is_empty());
+        let history = [
+            ("Bank", "https://bank.example/"),
+            ("Masuk", "https://bank.example@jahat.example/"),
+        ];
+        let hasil = filter_history(&history, "bank.example");
+        assert_eq!(hasil.indices, vec![0, 1]);
+        assert_eq!(hasil.total, 2);
+        // Kueri host asli menemukan entri menipu lewat
+        // hostnya, tanpa penurunan.
+        assert_eq!(
+            filter_history(&history, "jahat.example").indices,
+            vec![1]
+        );
+
+        // Saran alamat: entri menipu lebih baru tetap di
+        // bawah kecocokan host asli; nama pengguna
+        // persen-encoded tetap ditemukan lewat bentuk
+        // terdekodenya.
+        let hist = [
+            ("Bank", "https://bank.example/", 100),
+            ("Masuk", "https://bank.example@jahat.example/", 200),
+            ("Tersamar", "https://bank%2Eexample@lain.example/", 300),
+        ];
+        let out = address_suggestions("bank.example", &[], &hist, 8);
+        let urls: Vec<&str> = out.iter().map(|x| x.url.as_str()).collect();
+        assert_eq!(
+            urls,
+            vec![
+                "https://bank.example/",
+                "https://bank%2Eexample@lain.example/",
+                "https://bank.example@jahat.example/",
+            ]
+        );
+        // Kueri host asli menaikkan entri menipu lewat
+        // hostnya sendiri.
+        let out = address_suggestions("jahat", &[], &hist, 8);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].url, "https://bank.example@jahat.example/");
     }
 
     #[test]

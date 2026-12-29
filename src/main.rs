@@ -5911,12 +5911,22 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             for s in found {
                 let favicon =
                     suggestion_favicon(&self.favicon_cache, &self.profile, &s.url);
+                // Host asli dihitung saat tampil saja di
+                // RAM bila nama pengguna menyerupai
+                // domain tepercaya, supaya label saran
+                // menyebut host asli paling depan dan
+                // panel sempit memotong nama pengguna/
+                // path lebih dulu (frigg, khonsu).
+                let display_url = display_url_with(
+                    &s.url,
+                    self.store.settings.always_punycode,
+                );
+                let real_host = deceptive_username_host(&s.url)
+                    .map(|host| host_of(&display_url).unwrap_or(host));
                 suggestions.push(SuggestionSnap {
                     title: s.title,
-                    display_url: display_url_with(
-                        &s.url,
-                        self.store.settings.always_punycode,
-                    ),
+                    display_url,
+                    real_host,
                     url: s.url,
                     bookmarked: s.bookmarked,
                     favicon,
@@ -7810,11 +7820,36 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                         .iter()
                         .map(|b| (b.title.as_str(), b.url.as_str()))
                         .collect();
-                    let matched = sort_bookmark_indices(
+                    let mut matched = sort_bookmark_indices(
                         &refs,
                         filter_bookmarks(&refs, &self.bookmark_search_query),
                         self.store.settings.bookmark_sort,
                     );
+                    // Selama saringan aktif, entri yang
+                    // hanya cocok lewat nama pengguna
+                    // mirip domain tepercaya tampil di
+                    // bawah kecocokan host asli (uzume);
+                    // partisi stabil, jadi urutan pilihan
+                    // pengguna tetap berlaku di dalam
+                    // tiap kelompok.
+                    if !self.bookmark_search_query.trim().is_empty() {
+                        let (mut utama, mut turun): (Vec<usize>, Vec<usize>) =
+                            (Vec::new(), Vec::new());
+                        for i in matched {
+                            let b = &self.store.bookmarks[i];
+                            if deceptive_username_only_match(
+                                &b.title,
+                                &b.url,
+                                &self.bookmark_search_query,
+                            ) {
+                                turun.push(i);
+                            } else {
+                                utama.push(i);
+                            }
+                        }
+                        utama.extend(turun);
+                        matched = utama;
+                    }
                     self.bookmark_search_indices = matched.clone();
                     self.bookmark_search_keys = matched
                         .iter()
@@ -7924,7 +7959,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                     }
                     for i in &matched {
                         let b = &self.store.bookmarks[*i];
-                        rows.push((plain(&b.title), plain(&display_url_with(&b.url, always_punycode))));
+                        rows.push((plain(&b.title), plain(&panel_address_label(&b.url, always_punycode, en))));
                         rows.push(("Edit".into(), plain(&b.title)));
                         let armed = matches!(
                             &self.bookmark_delete_confirm,
@@ -8102,7 +8137,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                             let x = &self.store.history[*i];
                             rows.push((
                                 plain(&history_display_title_with(&x.title, &x.url, always_punycode)),
-                                plain(&display_url_with(&x.url, always_punycode)),
+                                plain(&panel_address_label(&x.url, always_punycode, en)),
                             ));
                         }
                     }
@@ -8141,7 +8176,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                         let x = &self.store.history[*i];
                         rows.push((
                             plain(&history_display_title_with(&x.title, &x.url, always_punycode)),
-                            plain(&display_url_with(&x.url, always_punycode)),
+                            plain(&panel_address_label(&x.url, always_punycode, en)),
                         ));
                         let armed = self.history_delete_confirm.as_ref()
                             == Some(&(

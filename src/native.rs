@@ -177,6 +177,12 @@ pub struct SuggestionSnap {
     /// Bentuk tampil label saran (unicode IDN aman atau
     /// xn-- bila ragu/sakelar selalu-punycode menyala).
     pub display_url: String,
+    /// Host asli bila nama pengguna alamat ini
+    /// menyerupai domain tepercaya, dihitung main saat
+    /// tampil saja di RAM; label saran menyebutnya
+    /// paling depan supaya pemotongan panel sempit
+    /// mengorbankan nama pengguna/path lebih dulu.
+    pub real_host: Option<String>,
     pub bookmarked: bool,
     pub favicon: Option<hampa::logic::FaviconPixels>,
 }
@@ -1324,16 +1330,37 @@ unsafe fn hide_suggestions(disarm: bool) {
 
 /// Label satu baris saran: bintang bookmark, judul, url.
 /// Tab/newline judul diratakan supaya satu saran satu baris.
-fn suggestion_label(title: &str, url: &str, bookmarked: bool) -> String {
+fn suggestion_label(
+    title: &str,
+    url: &str,
+    bookmarked: bool,
+    real_host: Option<&str>,
+    en: bool,
+) -> String {
     let clean: String = title
         .chars()
         .map(|c| if matches!(c, '\t' | '\r' | '\n') { ' ' } else { c })
         .collect();
-    let star = if bookmarked { "★ " } else { "" };
+    let star = if bookmarked { "\u{2605} " } else { "" };
+    // Nama pengguna mirip domain tepercaya: host asli
+    // paling depan (frigg, khonsu), jadi pemotongan
+    // kanan panel sempit mengorbankan judul, nama
+    // pengguna, dan path lebih dulu, bukan host asli.
+    if let Some(host) = real_host {
+        let head = if en {
+            format!("{star}\u{26a0} Real host: {host}")
+        } else {
+            format!("{star}\u{26a0} Host asli: {host}")
+        };
+        if clean.trim().is_empty() || clean == url {
+            return format!("{head} \u{b7} {url}");
+        }
+        return format!("{head} \u{2014} {clean} \u{b7} {url}");
+    }
     if clean.trim().is_empty() || clean == url {
         format!("{star}{url}")
     } else {
-        format!("{star}{clean} — {url}")
+        format!("{star}{clean} \u{2014} {url}")
     }
 }
 
@@ -1404,11 +1431,12 @@ unsafe fn draw_suggestion_item(dis: *const DRAWITEMSTRUCT) {
                 sh.snap.suggestions.get(dis.itemID as usize).cloned(),
                 sh.snap.scale,
                 sh.snap.dark,
+                sh.snap.lang_en,
                 sh.font,
             ))
         })
     });
-    let Some((suggestion, scale, dark, font)) = got else { return };
+    let Some((suggestion, scale, dark, en, font)) = got else { return };
     let p = palette(dark);
     let selected = dis.itemState & ODS_SELECTED != 0;
     let (bg, fg) = if selected {
@@ -1436,7 +1464,13 @@ unsafe fn draw_suggestion_item(dis: *const DRAWITEMSTRUCT) {
         ),
     }
     SelectObject(dis.hDC, font as _);
-    let label = suggestion_label(&suggestion.title, &suggestion.display_url, suggestion.bookmarked);
+    let label = suggestion_label(
+        &suggestion.title,
+        &suggestion.display_url,
+        suggestion.bookmarked,
+        suggestion.real_host.as_deref(),
+        en,
+    );
     let text_rect = RECT {
         left: icon.right + s(scale, 8),
         right: dis.rcItem.right - s(scale, 8),
@@ -3035,10 +3069,11 @@ pub fn sync(hwnd_isize: isize, snap: Snap) {
                     sh.suggest_armed,
                     dark_changed,
                     restore_addr,
+                    sh.snap.lang_en,
                 )
             })
         });
-        if let Some((edit, list, url, editing_rename, editor_mode, changed, suggestions, armed, dark_changed, restore_addr)) = got {
+        if let Some((edit, list, url, editing_rename, editor_mode, changed, suggestions, armed, dark_changed, restore_addr, en)) = got {
             if dark_changed && !list.is_null() && IsWindowVisible(list) != 0 {
                 InvalidateRect(list, std::ptr::null(), 1);
             }
@@ -3055,6 +3090,8 @@ pub fn sync(hwnd_isize: isize, snap: Snap) {
                         &suggestion.title,
                         &suggestion.display_url,
                         suggestion.bookmarked,
+                        suggestion.real_host.as_deref(),
+                        en,
                     );
                     SendMessageW(list, LB_ADDSTRING, 0, wide(&label).as_ptr() as LPARAM);
                 }
