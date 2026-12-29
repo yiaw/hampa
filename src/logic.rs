@@ -2386,6 +2386,7 @@ fn strip_authority_password<'a>(
     prefix: &str,
     rest: &'a str,
     whole: &'a str,
+    keep_username: bool,
 ) -> (std::borrow::Cow<'a, str>, bool) {
     use std::borrow::Cow;
     let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
@@ -2393,15 +2394,21 @@ fn strip_authority_password<'a>(
     let Some((userinfo, hostport)) = authority.rsplit_once('@') else {
         return (Cow::Borrowed(whole), false);
     };
-    if !userinfo.contains(':') && !userinfo.is_empty() {
+    if keep_username && !userinfo.contains(':') && !userinfo.is_empty() {
         return (Cow::Borrowed(whole), false); // hanya nama
     }
     let password_removed = userinfo
         .split_once(':')
         .is_some_and(|(_, password)| !password.is_empty());
-    let cleaned = match display_username(userinfo) {
-        Some(name) => format!("{prefix}{name}@{hostport}{tail}"),
-        None => format!("{prefix}{hostport}{tail}"),
+    // Daftar bacaan tidak pernah menyimpan userinfo
+    // sama sekali (khonsu/hodr): nama pengguna saja
+    // pun bisa berupa email atau token, dan alamat
+    // beruserinfo memang tidak boleh masuk/dibuka dari
+    // daftar itu. Riwayat/bookmark/sesi tetap
+    // mempertahankan nama pengguna (keep_username).
+    let cleaned = match (keep_username, display_username(userinfo)) {
+        (true, Some(name)) => format!("{prefix}{name}@{hostport}{tail}"),
+        _ => format!("{prefix}{hostport}{tail}"),
     };
     (Cow::Owned(cleaned), password_removed)
 }
@@ -2423,7 +2430,7 @@ fn strip_url_password(url: &str) -> std::borrow::Cow<'_, str> {
     if !scheme_shape_ok(scheme) {
         return Cow::Borrowed(url);
     }
-    strip_authority_password(&format!("{scheme}://"), rest, url).0
+    strip_authority_password(&format!("{scheme}://"), rest, url, true).0
 }
 
 /// Penanda alamat tersimpan rusak yang pola
@@ -2496,6 +2503,24 @@ fn malformed_credential_password(url: &str) -> Option<bool> {
 /// ini tidak mengubah alamat tab yang sedang dibuka;
 /// pemanggil hanya menerapkannya ke salinan tersimpan.
 pub fn clean_stored_url_password(url: &str) -> (std::borrow::Cow<'_, str>, bool) {
+    clean_stored_url_password_mode(url, true)
+}
+
+/// Sama seperti clean_stored_url_password, tetapi
+/// seluruh userinfo dibuang, nama pengguna juga:
+/// bentuk yang boleh disimpan daftar bacaan, yang
+/// sejak awal menolak alamat beruserinfo apa pun.
+/// Entri lama/edit tangan yang berkredensial jadi
+/// alamat bersih yang tetap bisa dibuka, bukan
+/// entri yang dibuang diam-diam (khonsu).
+pub fn strip_url_userinfo(url: &str) -> (std::borrow::Cow<'_, str>, bool) {
+    clean_stored_url_password_mode(url, false)
+}
+
+fn clean_stored_url_password_mode(
+    url: &str,
+    keep_username: bool,
+) -> (std::borrow::Cow<'_, str>, bool) {
     use std::borrow::Cow;
     let u = url.trim();
     if u.is_empty() {
@@ -2504,7 +2529,7 @@ pub fn clean_stored_url_password(url: &str) -> (std::borrow::Cow<'_, str>, bool)
     // view-source: membungkus alamat lain; bersihkan
     // isinya, awalan dipertahankan persis.
     if let Some(inner) = strip_prefix_ci(u, "view-source:") {
-        let (cleaned, removed) = clean_stored_url_password(inner);
+        let (cleaned, removed) = clean_stored_url_password_mode(inner, keep_username);
         return match cleaned {
             Cow::Borrowed(_) => (Cow::Borrowed(url), false),
             Cow::Owned(cleaned) => (
@@ -2515,7 +2540,12 @@ pub fn clean_stored_url_password(url: &str) -> (std::borrow::Cow<'_, str>, bool)
     }
     if let Some((scheme, rest)) = u.split_once("://") {
         if scheme_shape_ok(scheme) {
-            return match strip_authority_password(&format!("{scheme}://"), rest, u) {
+            return match strip_authority_password(
+                &format!("{scheme}://"),
+                rest,
+                u,
+                keep_username,
+            ) {
                 (Cow::Borrowed(_), _) => (Cow::Borrowed(url), false),
                 (cleaned, removed) => (cleaned, removed),
             };
@@ -2528,7 +2558,7 @@ pub fn clean_stored_url_password(url: &str) -> (std::borrow::Cow<'_, str>, bool)
         };
     }
     if let Some(rest) = u.strip_prefix("//") {
-        return match strip_authority_password("//", rest, u) {
+        return match strip_authority_password("//", rest, u, keep_username) {
             (Cow::Borrowed(_), _) => (Cow::Borrowed(url), false),
             (cleaned, removed) => (cleaned, removed),
         };
@@ -2547,6 +2577,132 @@ pub fn clean_stored_url_password(url: &str) -> (std::borrow::Cow<'_, str>, bool)
     match malformed_credential_password(u) {
         Some(removed) => (Cow::Owned(REDACTED_STORED_ADDRESS.to_string()), removed),
         None => (Cow::Borrowed(url), false),
+    }
+}
+
+
+/// Bersihkan pola kredensial alamat di dalam teks
+/// bebas yang tidak bisa diparse sebagai data utuh,
+/// misalnya berkas karantina sesi rusak atau daftar
+/// bacaan rusak (baldur): setiap authority
+/// "skema://userinfo@host" dan "//userinfo@host"
+/// yang berdiri sendiri dibersihkan di tempat,
+/// struktur, judul, host, path, dan sisa teks lain
+/// dipertahankan apa adanya. keep_username sama
+/// artinya seperti clean_stored_url_password;
+/// false membuang seluruh userinfo (daftar bacaan).
+/// '@' terakhir di authority adalah pemisahnya,
+/// persen-encoded tidak di-decode jadi tidak
+/// menyamar jadi pemisah, dan authority berakhir
+/// pada '/', '?', '#', spasi/kontrol, atau tanda
+/// penutup teks/JSON, jadi kata sandi di query atau
+/// fragment dan '@' di path tidak disentuh; alamat
+/// bersarang di query yang bentuknya alamat utuh
+/// ikut bersih karena polanya sama. Ini pembersihan
+/// pola userinfo saja, bukan semua rahasia teks
+/// bebas (hodr): kata sandi yang ditulis sebagai
+/// teks biasa tanpa bentuk alamat tidak dikenali.
+/// Boolean kedua true hanya bila kata sandi tidak
+/// kosong benar-benar dibuang. Tanpa pola yang
+/// berubah teks dikembalikan apa adanya.
+pub fn clean_credential_text(
+    text: &str,
+    keep_username: bool,
+) -> (std::borrow::Cow<'_, str>, bool) {
+    use std::borrow::Cow;
+    let bytes = text.as_bytes();
+    let mut out: Option<String> = None;
+    let mut copied = 0usize;
+    let mut password_removed = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        // Calon authority berikutnya: "skema://" atau
+        // "//" yang berdiri sendiri (diawali kutip,
+        // spasi, kurung, atau awal teks).
+        let scheme_at = text[i..].find("://").map(|p| i + p);
+        let mut rel_at = None;
+        let mut search = i;
+        while let Some(p) = text[search..].find("//") {
+            let pos = search + p;
+            let before_ok = pos == 0
+                || matches!(
+                    bytes[pos - 1],
+                    b'"' | b'\'' | b'(' | b'=' | b' ' | b'\t' | b'\n' | b'\r'
+                );
+            if before_ok {
+                rel_at = Some(pos);
+                break;
+            }
+            search = pos + 2;
+        }
+        let auth_start = match (scheme_at, rel_at) {
+            (Some(c), Some(r)) if r < c => r + 2,
+            (Some(c), _) => {
+                // Skema harus berbentuk skema sah persis
+                // sebelum "://"; kalau tidak, ini bukan
+                // authority yang bisa dipastikan dan
+                // dilewati apa adanya.
+                let mut start = c;
+                while start > 0
+                    && (bytes[start - 1].is_ascii_alphanumeric()
+                        || matches!(bytes[start - 1], b'+' | b'-' | b'.'))
+                {
+                    start -= 1;
+                }
+                if start == c || !scheme_shape_ok(&text[start..c]) {
+                    i = c + 3;
+                    continue;
+                }
+                c + 3
+            }
+            (None, Some(r)) => r + 2,
+            (None, None) => break,
+        };
+        let mut auth_end = auth_start;
+        while auth_end < bytes.len() {
+            let b = bytes[auth_end];
+            if b <= b' '
+                || matches!(
+                    b,
+                    b'/' | b'?' | b'#' | b'"' | b'\'' | b'<' | b'>' | b'\\'
+                        | b'`' | b'|' | b'^' | b'{' | b'}' | b')' | b','
+                        | b';'
+                )
+            {
+                break;
+            }
+            auth_end += 1;
+        }
+        let authority = &text[auth_start..auth_end];
+        let Some((userinfo, hostport)) = authority.rsplit_once('@') else {
+            i = auth_end.max(auth_start);
+            continue;
+        };
+        if keep_username && !userinfo.contains(':') && !userinfo.is_empty() {
+            i = auth_end;
+            continue;
+        }
+        password_removed |= userinfo
+            .split_once(':')
+            .is_some_and(|(_, password)| !password.is_empty());
+        let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
+        buf.push_str(&text[copied..auth_start]);
+        if keep_username {
+            if let Some(name) = display_username(userinfo) {
+                buf.push_str(name);
+                buf.push('@');
+            }
+        }
+        buf.push_str(hostport);
+        copied = auth_end;
+        i = auth_end;
+    }
+    match out {
+        None => (Cow::Borrowed(text), false),
+        Some(mut buf) => {
+            buf.push_str(&text[copied..]);
+            (Cow::Owned(buf), password_removed)
+        }
     }
 }
 
@@ -9994,6 +10150,71 @@ mod tests {
             clean_stored_url_password("https://nama:sandi@[::1/x").0,
             "https://nama@[::1/x"
         );
+    }
+
+    #[test]
+    fn daftar_bacaan_userinfo_dibuang_seluruhnya() {
+        // Beda dari riwayat/bookmark/sesi: daftar
+        // bacaan tidak menyimpan nama pengguna juga.
+        for (tersimpan, bersih, sandi_dibuang) in [
+            ("https://nama:sandi@contoh.id/a", "https://contoh.id/a", true),
+            ("https://nama@contoh.id/a", "https://contoh.id/a", false),
+            ("https://nama:@contoh.id/a", "https://contoh.id/a", false),
+            ("https://:sandi@contoh.id/a", "https://contoh.id/a", true),
+            ("https://@contoh.id/a", "https://contoh.id/a", false),
+            (
+                "https://nama:sandi@lain@contoh.id/a",
+                "https://contoh.id/a",
+                true,
+            ),
+            (
+                "https://nama%40x:sandi%3Ay@contoh.id/a",
+                "https://contoh.id/a",
+                true,
+            ),
+            ("https://contoh.id/@nama", "https://contoh.id/@nama", false),
+            (
+                "view-source:https://nama:sandi@contoh.id/",
+                "view-source:https://contoh.id/",
+                true,
+            ),
+        ] {
+            let (hasil, dibuang) = strip_url_userinfo(tersimpan);
+            assert_eq!(hasil, bersih, "{tersimpan}");
+            assert_eq!(dibuang, sandi_dibuang, "{tersimpan}");
+            let (lagi, dibuang_lagi) = strip_url_userinfo(&hasil);
+            assert_eq!(lagi, bersih, "{tersimpan}");
+            assert!(!dibuang_lagi, "{tersimpan}");
+        }
+    }
+
+    #[test]
+    fn teks_rusak_pola_kredensial_dibersihkan_di_tempat() {
+        // Karantina sesi: nama pengguna dipertahankan,
+        // struktur dan teks lain utuh, '@' path dan
+        // kata sandi query/fragment tidak disentuh.
+        let rusak = "{\"tabs\":[{\"title\":\"Tab @ rumah\",\"url\":\"https://nama:sandi@contoh.id/a?x=a:b@c#d:e@f\"},{\"url\":\"//nama:sandi2@lain.id/b\"},{\"url\":\"https://nama@tetap.id/\"},{\"url\":\"mailto:nama@contoh.id\"}]}";
+        let (bersih, dibuang) = clean_credential_text(rusak, true);
+        assert!(dibuang);
+        assert_eq!(
+            bersih,
+            "{\"tabs\":[{\"title\":\"Tab @ rumah\",\"url\":\"https://nama@contoh.id/a?x=a:b@c#d:e@f\"},{\"url\":\"//nama@lain.id/b\"},{\"url\":\"https://nama@tetap.id/\"},{\"url\":\"mailto:nama@contoh.id\"}]}"
+        );
+        let (lagi, dibuang_lagi) = clean_credential_text(&bersih, true);
+        assert_eq!(lagi, bersih);
+        assert!(!dibuang_lagi);
+        // Daftar bacaan rusak: seluruh userinfo pergi,
+        // termasuk nama pengguna saja; IPv6 utuh.
+        let (bersih, dibuang) = clean_credential_text(
+            "x https://nama:sandi@[::1]:8443/a y https://nama@contoh.id/ z",
+            false,
+        );
+        assert!(dibuang);
+        assert_eq!(bersih, "x https://[::1]:8443/a y https://contoh.id/ z");
+        // Tanpa pola: teks sama persis, tanpa klaim.
+        let (sama, dibuang) = clean_credential_text("{rusak", true);
+        assert_eq!(sama, "{rusak");
+        assert!(!dibuang);
     }
 
     #[test]

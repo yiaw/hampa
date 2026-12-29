@@ -1,7 +1,7 @@
 //! Penyimpanan JSON lokal: settings, bookmark, riwayat, sesi.
 use crate::logic::{
-    bookmark_dedupe_key, canonicalize_stored_url, clean_stored_url_password,
-    clean_untrusted_text,
+    bookmark_dedupe_key, canonicalize_stored_url, clean_credential_text,
+    clean_stored_url_password, clean_untrusted_text, strip_url_userinfo,
     export_bookmarks_html, export_history_html,
     host_of,
     parse_bookmark_import, parse_settings, reading_list_url_ok, resolve_bookmark_index,
@@ -54,6 +54,11 @@ pub enum AddReading {
 /// tidak dipindai tanpa batas. Kosong jadi host URL.
 fn clean_reading_title(title: &str, url: &str) -> String {
     let head: String = title.chars().take(2000).collect();
+    // Judul halaman yang memuat alamat berkredensial
+    // tidak menyimpan kata sandinya ke berkas daftar
+    // bacaan; dibersihkan sebelum dipotong supaya
+    // potongan kata sandi tidak tertinggal di judul.
+    let head = clean_credential_text(&head, true).0.into_owned();
     let clean = clean_untrusted_text(&head, MAX_READING_TITLE_CHARS);
     if clean.is_empty() {
         host_of(url).unwrap_or_else(|| url.to_string())
@@ -62,39 +67,132 @@ fn clean_reading_title(title: &str, url: &str) -> String {
     }
 }
 
-/// Muat daftar bacaan toleran per entri: berkas belum ada
-/// (profil lama) atau bukan daftar JSON berarti kosong;
-/// entri rusak, URL tidak sah/berkredensial, dan duplikat
-/// URL persis dilewati satu-satu tanpa menggagalkan
-/// sisanya. Judul dibersihkan/dipotong ulang, urutan
-/// tersimpan (terbaru dulu) dipertahankan, maks 500.
-fn load_reading_list(path: &Path) -> Vec<ReadingEntry> {
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return Vec::new();
+/// Hasil muat daftar bacaan beserta keputusan tulis
+/// ulang berkasnya: hanya bila pembersihan benar-
+/// benar mengubah isi (bragi), supaya kata sandi
+/// tidak menetap di disk tetapi berkas sah tidak
+/// ditulis ulang tiap mulai.
+struct LoadedReading {
+    entries: Vec<ReadingEntry>,
+    /// Isi berkas persis seperti dibaca, buat cek
+    /// generasi sebelum menulis ulang (eir/skadi).
+    original: Option<String>,
+    /// Teks bersih yang harus menggantikan berkas,
+    /// hanya bila pembersihan mengubah isinya.
+    rewrite: Option<String>,
+    /// Kata sandi tidak kosong benar-benar dibuang,
+    /// buat pemberitahuan satu kali (uzume).
+    password_removed: bool,
+    /// Berkas ada tetapi tidak terbaca: pembersihan
+    /// tidak bisa dipastikan, jangan klaim selesai
+    /// dan coba lagi pada muat berikutnya.
+    blocked: bool,
+}
+
+/// Muat daftar bacaan toleran per entri: berkas belum
+/// ada (profil lama) berarti kosong; entri rusak,
+/// URL tidak sah, dan duplikat URL persis dilewati
+/// satu-satu tanpa menggagalkan sisanya. Entri lama/
+/// edit tangan yang alamatnya berkredensial tidak
+/// dibuang utuh: seluruh userinfo-nya dibuang
+/// (khonsu/hodr; daftar bacaan memang tidak pernah
+/// menyimpan userinfo, beda dari riwayat/bookmark/
+/// sesi yang mempertahankan nama pengguna) dan
+/// entrinya tetap disimpan dengan judul, urutan,
+/// waktu, dan status yang sama, selama alamat
+/// bersihnya sah. Judul salinan persis alamat lama
+/// ikut bersih, judul yang memuat pola kredensial
+/// dibersihkan polanya. Entri yang sesudah
+/// dibersihkan jadi duplikat digabung satu mengikuti
+/// aturan unik daftar ini (bragi). Berkas yang tidak
+/// bisa diparse sebagai daftar dibersihkan pola
+/// kredensialnya di tempat tanpa mengarang entri.
+/// Setiap perubahan pembersihan (entri dibuang,
+/// alamat/judul berubah, pola dibersihkan) menulis
+/// ulang berkasnya; tanpa perubahan berkas tidak
+/// disentuh sama sekali.
+fn load_reading_list(path: &Path) -> LoadedReading {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(_) => {
+            return LoadedReading {
+                entries: Vec::new(),
+                original: None,
+                rewrite: None,
+                password_removed: false,
+                blocked: path.exists(),
+            }
+        }
     };
-    let Ok(entries) =
+    let Ok(raw_entries) =
         serde_json::from_str::<Vec<&serde_json::value::RawValue>>(&text)
     else {
-        return Vec::new();
+        // Bukan daftar JSON: tidak ada entri yang bisa
+        // diselamatkan, tetapi kata sandi di dalamnya
+        // tidak boleh menetap di disk.
+        let (cleaned, password_removed) = clean_damaged_text(&text, false);
+        return LoadedReading {
+            entries: Vec::new(),
+            rewrite: (cleaned != text).then_some(cleaned),
+            original: Some(text),
+            password_removed,
+            blocked: false,
+        };
     };
     let mut out: Vec<ReadingEntry> = Vec::new();
-    for raw in entries {
-        if out.len() >= MAX_READING_ENTRIES {
-            break;
-        }
+    let mut changed = false;
+    let mut password_removed = false;
+    for raw in raw_entries {
         let Ok(mut entry) = serde_json::from_str::<ReadingEntry>(raw.get()) else {
+            changed = true;
+            password_removed |= clean_credential_text(raw.get(), false).1;
             continue;
         };
+        let old_url = entry.url.clone();
+        let old_title = entry.title.clone();
         entry.url = canonicalize_stored_url(&entry.url);
+        let (clean_url, removed) = strip_url_userinfo(&entry.url);
+        entry.url = clean_url.into_owned();
+        password_removed |= removed;
         if !reading_list_url_ok(&entry.url)
+            || out.len() >= MAX_READING_ENTRIES
             || out.iter().any(|e| e.url == entry.url)
         {
+            changed = true;
             continue;
         }
-        entry.title = clean_reading_title(&entry.title, &entry.url);
+        entry.title = match cleaned_title_copy(&old_title, &old_url, &entry.url) {
+            Some(title) => title,
+            None => clean_reading_title(&old_title, &entry.url),
+        };
+        if entry.url != old_url || entry.title != old_title {
+            changed = true;
+        }
         out.push(entry);
     }
-    out
+    let rewrite = if changed {
+        match serde_json::to_string_pretty(&out) {
+            Ok(text) => Some(text),
+            Err(_) => {
+                return LoadedReading {
+                    entries: out,
+                    original: Some(text),
+                    rewrite: None,
+                    password_removed,
+                    blocked: true,
+                }
+            }
+        }
+    } else {
+        None
+    };
+    LoadedReading {
+        entries: out,
+        original: Some(text),
+        rewrite,
+        password_removed,
+        blocked: false,
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -145,8 +243,9 @@ pub struct StartupInfo {
     pub corrupt: bool,
     /// Kata sandi plaintext benar-benar ditemukan dan
     /// dibersihkan dari alamat tersimpan lama profil
-    /// ini (riwayat, bookmark, sesi tab termasuk
-    /// cadangannya) dan setiap berkas yang berubah
+    /// ini (riwayat, bookmark, daftar bacaan, sesi tab
+    /// termasuk cadangannya dan karantina sesi rusak)
+    /// dan setiap berkas yang berubah
     /// berhasil ditulis ulang. Gagal menulis satu saja
     /// berarti false: tidak ada klaim selesai, dan
     /// pembersihan dicoba lagi pada muat berikutnya.
@@ -269,30 +368,142 @@ fn now_unix() -> u64 {
         .unwrap_or(0)
 }
 
-/// Tulis kecil atomik: berkas sementara di folder sama lalu
-/// rename, jadi pembaca tidak pernah melihat isi separuh
-/// dan gagal di tengah meninggalkan berkas lama utuh.
-/// Berkas sementara dibersihkan pada jalur gagal, jadi
-/// tidak ada sisa salinan isi di folder profil.
-fn write_text_atomic(path: &Path, text: &str) -> bool {
+/// Kunci tulis per berkas profil (eir): satu instans
+/// memegangnya selama ganti-nama (dan, buat tulis
+/// ulang pembersihan, selama cek generasi + ganti +
+/// verifikasi), instans lain menunggu sebentar lalu
+/// menunda tulisannya, tidak saling menimpa. Kunci
+/// berupa berkas create-new di folder yang sama,
+/// isinya pid saja; kunci basi dari crash (umur
+/// lewat 10 detik, padahal bagian kritisnya milidetik)
+/// diambil alih supaya profil tidak terkunci selamanya.
+/// Tanpa proses/renderer baru.
+struct FileLock {
+    path: PathBuf,
+}
+
+impl FileLock {
+    fn acquire(target: &Path) -> Option<Self> {
+        let name = target.file_name()?.to_string_lossy();
+        let path = target.with_file_name(format!("{name}.hampa-lock"));
+        for _ in 0..200 {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(mut file) => {
+                    use std::io::Write as _;
+                    let _ = writeln!(file, "{}", std::process::id());
+                    return Some(Self { path });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let stale = std::fs::metadata(&path)
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .and_then(|t| t.elapsed().ok())
+                        .is_some_and(|age| age.as_secs() >= 10);
+                    if stale {
+                        let _ = std::fs::remove_file(&path);
+                        continue;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(_) => return None,
+            }
+        }
+        None
+    }
+}
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Tulis isi lengkap ke berkas sementara unik di
+/// folder yang sama (pid + penghitung, create-new,
+/// jadi dua instans tidak pernah berbagi berkas
+/// sementara yang sama) lalu flush ke disk sebelum
+/// ganti-nama: crash menyisakan berkas lama utuh
+/// atau berkas baru utuh, bukan potongan (eir).
+/// Gagal di tengah membersihkan berkas sementaranya,
+/// jadi tidak ada sisa salinan isi di folder profil.
+fn write_tmp_file(path: &Path, text: &str) -> Option<PathBuf> {
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
     if let Some(parent) = path.parent() {
         if std::fs::create_dir_all(parent).is_err() {
-            return false;
+            return None;
         }
     }
-    let tmp = path.with_file_name(format!(
-        "{}.tmp",
-        path.file_name().unwrap_or_default().to_string_lossy()
-    ));
-    if std::fs::write(&tmp, text).is_err() {
-        let _ = std::fs::remove_file(&tmp);
+    let name = path.file_name()?.to_string_lossy().into_owned();
+    for _ in 0..16 {
+        let tmp = path.with_file_name(format!(
+            "{name}.hampa-tmp-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
+            Ok(mut file) => {
+                if file.write_all(text.as_bytes()).is_err()
+                    || file.sync_all().is_err()
+                {
+                    drop(file);
+                    let _ = std::fs::remove_file(&tmp);
+                    return None;
+                }
+                return Some(tmp);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+/// Ganti berkas tujuan dengan berkas sementara yang
+/// sudah tertulis utuh; pemanggil memegang kunci
+/// berkasnya. Gagal berarti berkas lama utuh dan
+/// berkas sementara dibersihkan.
+fn rename_tmp_file(tmp: &Path, path: &Path) -> bool {
+    if std::fs::rename(tmp, path).is_err() {
+        let _ = std::fs::remove_file(tmp);
         return false;
     }
-    if std::fs::rename(&tmp, path).is_err() {
-        let _ = std::fs::remove_file(&tmp);
-        return false;
+    // Di Unix nama baru perlu flush foldernya supaya
+    // tahan crash daya; di Windows rename sendiri
+    // yang jadi titik atomiknya.
+    #[cfg(unix)]
+    if let Some(parent) = path.parent() {
+        if let Ok(dir) = std::fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
     }
     true
+}
+
+/// Tulis kecil atomik: berkas sementara unik di
+/// folder sama, flush, lalu rename di bawah kunci
+/// berkas, jadi pembaca tidak pernah melihat isi
+/// separuh, dua instans tidak saling menimpa di
+/// tengah ganti, dan gagal di tengah meninggalkan
+/// berkas lama utuh.
+fn write_text_atomic(path: &Path, text: &str) -> bool {
+    let Some(tmp) = write_tmp_file(path, text) else {
+        return false;
+    };
+    let Some(_lock) = FileLock::acquire(path) else {
+        let _ = std::fs::remove_file(&tmp);
+        return false;
+    };
+    rename_tmp_file(&tmp, path)
 }
 
 /// Tulis berkas ekspor pilihan pengguna (masukan Maat):
@@ -337,23 +548,42 @@ fn write_json<T: Serialize>(path: &Path, value: &T) -> bool {
 }
 
 /// Tulis ulang berkas profil hasil pembersihan kata
-/// sandi (skadi): hanya bila isi berkas di disk masih
-/// persis isi yang dibaca saat muat, jadi perubahan
-/// instans lain di antara baca dan ganti tidak
-/// ditimpa diam-diam. Berkas yang tidak ada saat muat,
-/// sudah berubah, atau tidak terbaca berarti false
-/// dan berkas lama dibiarkan utuh; versi bersih tetap
-/// dipakai di memori dan pembersihan dicoba lagi pada
-/// muat berikutnya. Tidak ada cadangan isi lama yang
-/// dibuat, karena itu mempertahankan kata sandi.
+/// sandi (skadi/eir): kunci berkas dipegang selama
+/// cek generasi, ganti, dan verifikasi baca-balik,
+/// jadi perubahan instans lain di antara baca dan
+/// ganti tidak ditimpa diam-diam dan hasil akhir
+/// terbukti persis teks bersihnya. Berkas yang tidak
+/// ada saat muat, sudah berubah, kunci tidak
+/// diperoleh, atau verifikasi gagal berarti false
+/// dan berkas lama dibiarkan utuh sejauh mungkin;
+/// versi bersih tetap dipakai di memori dan
+/// pembersihan dicoba lagi pada muat berikutnya.
+/// Tidak ada cadangan isi lama yang dibuat, karena
+/// itu mempertahankan kata sandi.
 fn rewrite_text_if_unchanged(path: &Path, original: Option<&str>, text: &str) -> bool {
     let Some(original) = original else {
         return false;
     };
+    let Some(_lock) = FileLock::acquire(path) else {
+        return false;
+    };
+    rewrite_text_locked(path, original, text)
+}
+
+/// Isi rewrite_text_if_unchanged untuk pemanggil
+/// yang sudah memegang kunci berkasnya.
+fn rewrite_text_locked(path: &Path, original: &str, text: &str) -> bool {
     match std::fs::read_to_string(path) {
-        Ok(now) if now == original => write_text_atomic(path, text),
-        _ => false,
+        Ok(now) if now == original => {}
+        _ => return false,
     }
+    let Some(tmp) = write_tmp_file(path, text) else {
+        return false;
+    };
+    if !rename_tmp_file(&tmp, path) {
+        return false;
+    }
+    std::fs::read_to_string(path).is_ok_and(|now| now == text)
 }
 
 fn rewrite_json_if_unchanged<T: Serialize>(
@@ -364,6 +594,116 @@ fn rewrite_json_if_unchanged<T: Serialize>(
     match serde_json::to_string_pretty(value) {
         Ok(text) => rewrite_text_if_unchanged(path, original, &text),
         Err(_) => false,
+    }
+}
+
+/// Bersihkan pola kredensial dari teks berkas rusak
+/// yang tidak bisa diparse sebagai data sahnya
+/// (baldur): JSON yang masih terbaca strukturnya
+/// dibersihkan per string (alamat rusak jadi penanda
+/// teredaksi, judul/host/path lain dipertahankan),
+/// teks yang tidak terbaca sama sekali dibersihkan
+/// pola authority-nya di tempat. Mengembalikan teks
+/// bersih (sama persis bila tidak ada yang berubah)
+/// dan apakah kata sandi tidak kosong dibuang.
+fn clean_damaged_text(text: &str, keep_username: bool) -> (String, bool) {
+    if let Ok(mut value) = serde_json::from_str::<serde_json::Value>(text) {
+        let (changed, removed) = clean_json_value(&mut value, keep_username);
+        if !changed {
+            return (text.to_string(), false);
+        }
+        if let Ok(cleaned) = serde_json::to_string_pretty(&value) {
+            return (cleaned, removed);
+        }
+    }
+    let (cleaned, removed) = clean_credential_text(text, keep_username);
+    (cleaned.into_owned(), removed)
+}
+
+fn clean_damaged_string(s: &str, keep_username: bool) -> (String, bool) {
+    let (cleaned, removed) = clean_credential_text(s, keep_username);
+    if cleaned != s {
+        return (cleaned.into_owned(), removed);
+    }
+    // Tanpa authority yang bisa diparse: alamat rusak
+    // berpola kredensial jadi penanda teredaksi,
+    // teks bebas berspasi tidak disentuh.
+    if s.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return (s.to_string(), false);
+    }
+    let (cleaned, removed) = if keep_username {
+        clean_stored_url_password(s)
+    } else {
+        strip_url_userinfo(s)
+    };
+    (cleaned.into_owned(), removed)
+}
+
+fn clean_json_value(
+    value: &mut serde_json::Value,
+    keep_username: bool,
+) -> (bool, bool) {
+    use serde_json::Value;
+    match value {
+        Value::String(s) => {
+            let (cleaned, removed) = clean_damaged_string(s, keep_username);
+            let changed = cleaned != *s;
+            *s = cleaned;
+            (changed, removed)
+        }
+        Value::Array(items) => {
+            let (mut changed, mut removed) = (false, false);
+            for item in items {
+                let (c, r) = clean_json_value(item, keep_username);
+                changed |= c;
+                removed |= r;
+            }
+            (changed, removed)
+        }
+        Value::Object(map) => {
+            let (mut changed, mut removed) = (false, false);
+            let old = std::mem::take(map);
+            for (key, mut item) in old {
+                let (clean_key, key_removed) =
+                    clean_damaged_string(&key, keep_username);
+                changed |= clean_key != key;
+                removed |= key_removed;
+                let (c, r) = clean_json_value(&mut item, keep_username);
+                changed |= c;
+                removed |= r;
+                map.insert(clean_key, item);
+            }
+            (changed, removed)
+        }
+        _ => (false, false),
+    }
+}
+
+/// Bersihkan berkas karantina sesi rusak yang sudah
+/// ada dari versi sebelumnya (baldur): polanya
+/// dibersihkan dan ditulis ulang hanya bila berubah,
+/// struktur pemulihan lain dipertahankan. Berkas
+/// yang tidak terbaca (bukan UTF-8/terkunci) tidak
+/// bisa dipastikan aman, jadi dihapus daripada
+/// disimpan apa adanya; gagal menghapus berarti
+/// pembersihan belum selesai dan dicoba lagi pada
+/// muat berikutnya. Mengembalikan (kata sandi
+/// dibuang, selesai).
+fn clean_existing_quarantine(path: &Path) -> (bool, bool) {
+    if !path.exists() {
+        return (false, true);
+    }
+    match std::fs::read_to_string(path) {
+        Ok(text) => {
+            let (cleaned, removed) = clean_damaged_text(&text, true);
+            if cleaned == text {
+                (false, true)
+            } else {
+                let ok = rewrite_text_if_unchanged(path, Some(&text), &cleaned);
+                (removed, ok)
+            }
+        }
+        Err(_) => (false, std::fs::remove_file(path).is_ok() || !path.exists()),
     }
 }
 
@@ -381,30 +721,67 @@ struct LoadedSession {
     /// tidak; cadangan lama ikut dibersihkan kata
     /// sandinya walau sesi utama yang dipakai.
     backup_text: Option<String>,
+    /// Kata sandi dibuang dari karantina/berkas utama
+    /// rusak pada muat ini.
+    password_removed: bool,
+    /// Semua berkas rusak/karantina yang berubah
+    /// berhasil ditulis bersih.
+    rewrites_ok: bool,
 }
 
 /// Muat sesi: utama sah dipakai; utama rusak memakai
-/// cadangan sah (from_backup); dua-duanya rusak mulai sesi
-/// kosong (corrupt) tanpa mengarang tab. Berkas utama rusak
-/// dikarantina maks satu salinan, tidak dihapus diam-diam;
-/// slot karantina sudah terisi berarti berkas rusak dibiarkan
-/// dan pemanggil memberi tahu sekali. Utama tidak ada sama
-/// sekali = profil baru, bukan kerusakan.
+/// cadangan sah (from_backup); dua-duanya rusak mulai
+/// sesi kosong (corrupt) tanpa mengarang tab. Berkas
+/// utama rusak dikarantina maks satu salinan, tetapi
+/// salinannya disanitasi dulu (baldur/eir): pola
+/// kredensialnya dibersihkan sebelum disimpan, nama
+/// pengguna dipertahankan seperti sesi, dan berkas
+/// utama hanya dihapus bila isinya masih persis yang
+/// dibaca. Slot karantina sudah terisi berarti
+/// karantina lama dibersihkan polanya dan berkas
+/// utama rusak dibersihkan di tempat, bukan
+/// dibiarkan berkredensial. Berkas utama yang ada
+/// tetapi tidak terbaca tidak bisa dipastikan aman
+/// dan dihapus daripada dikarantina apa adanya.
+/// Utama tidak ada sama sekali = profil baru, bukan
+/// kerusakan; karantina lama tetap dibersihkan.
 fn load_session(dir: &Path) -> LoadedSession {
     let primary = dir.join("session.json");
+    let quarantine = dir.join(SESSION_CORRUPT);
     let backup_text = std::fs::read_to_string(dir.join(SESSION_BACKUP)).ok();
+    let (mut password_removed, mut rewrites_ok) =
+        clean_existing_quarantine(&quarantine);
     let text = match std::fs::read_to_string(&primary) {
         Ok(t) => t,
-        Err(_) if !primary.exists() => {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return LoadedSession {
                 session: Session::default(),
                 from_backup: false,
                 corrupt: false,
                 primary_text: None,
                 backup_text,
+                password_removed,
+                rewrites_ok,
             }
         }
-        Err(_) => String::new(),
+        Err(_) => {
+            // Ada tetapi tidak terbaca: jangan simpan
+            // apa adanya di karantina.
+            rewrites_ok &=
+                std::fs::remove_file(&primary).is_ok() || !primary.exists();
+            let backup_session = backup_text
+                .as_deref()
+                .and_then(|t| serde_json::from_str::<Session>(t).ok());
+            return LoadedSession {
+                from_backup: backup_session.is_some(),
+                corrupt: backup_session.is_none(),
+                session: backup_session.unwrap_or_default(),
+                primary_text: None,
+                backup_text,
+                password_removed,
+                rewrites_ok,
+            };
+        }
     };
     if let Ok(session) = serde_json::from_str::<Session>(&text) {
         return LoadedSession {
@@ -413,11 +790,22 @@ fn load_session(dir: &Path) -> LoadedSession {
             corrupt: false,
             primary_text: Some(text),
             backup_text,
+            password_removed,
+            rewrites_ok,
         };
     }
-    let quarantine = dir.join(SESSION_CORRUPT);
-    if !quarantine.exists() {
-        let _ = std::fs::rename(&primary, &quarantine);
+    // Utama rusak: sanitasi dulu, baru karantina atau
+    // bersihkan di tempat. Sesi yang dipakai tetap
+    // dari cadangan sah bila ada.
+    let (cleaned, removed) = clean_damaged_text(&text, true);
+    password_removed |= removed;
+    if quarantine.exists() {
+        if cleaned != text {
+            rewrites_ok &=
+                rewrite_text_if_unchanged(&primary, Some(&text), &cleaned);
+        }
+    } else {
+        rewrites_ok &= quarantine_corrupt_primary(&primary, &quarantine, &text, &cleaned);
     }
     match backup_text
         .as_deref()
@@ -429,6 +817,8 @@ fn load_session(dir: &Path) -> LoadedSession {
             corrupt: false,
             primary_text: None,
             backup_text,
+            password_removed,
+            rewrites_ok,
         },
         None => LoadedSession {
             session: Session::default(),
@@ -436,7 +826,71 @@ fn load_session(dir: &Path) -> LoadedSession {
             corrupt: true,
             primary_text: None,
             backup_text,
+            password_removed,
+            rewrites_ok,
         },
+    }
+}
+
+/// Simpan salinan bersih berkas utama rusak ke slot
+/// karantina yang kosong, lalu hapus berkas utamanya
+/// hanya bila isinya masih persis yang dibaca (eir).
+/// Kunci karantina dipegang selama cek slot + tulis
+/// + verifikasi supaya instans lain tidak mengisi
+/// slot yang sama di tengah. Gagal menulis karantina
+/// berarti berkas utama dibersihkan di tempat supaya
+/// kata sandinya tetap hilang; false hanya bila kata
+/// sandi mungkin masih tertinggal di disk.
+fn quarantine_corrupt_primary(
+    primary: &Path,
+    quarantine: &Path,
+    original: &str,
+    cleaned: &str,
+) -> bool {
+    let Some(_lock) = FileLock::acquire(quarantine) else {
+        return cleaned == original
+            || rewrite_text_if_unchanged(primary, Some(original), cleaned);
+    };
+    if quarantine.exists() {
+        // Slot terisi instans lain di tengah: isinya
+        // belum tentu bersih, bersihkan utama di
+        // tempat dan jangan klaim karantina selesai.
+        let primary_ok = cleaned == original
+            || rewrite_text_if_unchanged(primary, Some(original), cleaned);
+        let quarantine_ok = match std::fs::read_to_string(quarantine) {
+            Ok(text) => {
+                let (clean_text, _) = clean_damaged_text(&text, true);
+                clean_text == text
+                    || rewrite_text_locked(quarantine, &text, &clean_text)
+            }
+            Err(_) => {
+                std::fs::remove_file(quarantine).is_ok() || !quarantine.exists()
+            }
+        };
+        return primary_ok && quarantine_ok;
+    }
+    let written = write_tmp_file(quarantine, cleaned)
+        .is_some_and(|tmp| rename_tmp_file(&tmp, quarantine))
+        && std::fs::read_to_string(quarantine)
+            .is_ok_and(|now| now == cleaned);
+    if !written {
+        return cleaned == original
+            || rewrite_text_if_unchanged(primary, Some(original), cleaned);
+    }
+    // Hapus utama hanya bila masih persis isi rusak
+    // yang dibaca; isi yang sudah diganti instans
+    // lain adalah data barunya, bukan untuk dihapus.
+    let Some(_primary_lock) = FileLock::acquire(primary) else {
+        return cleaned == original
+            || rewrite_text_if_unchanged(primary, Some(original), cleaned);
+    };
+    match std::fs::read_to_string(primary) {
+        Ok(now) if now == original => {
+            std::fs::remove_file(primary).is_ok()
+                || cleaned == original
+                || rewrite_text_locked(primary, original, cleaned)
+        }
+        _ => true,
     }
 }
 
@@ -675,15 +1129,17 @@ impl Store {
         // Gagal menulis: versi bersih tetap di memori,
         // berkas lama utuh, tidak ada klaim selesai, dan
         // muat berikutnya mencoba lagi.
-        let mut passwords_removed = false;
-        let mut rewrites_ok = true;
+        // Karantina sesi rusak dan berkas utama rusak
+        // sudah disanitasi load_session di atas; hasil
+        // dan kegagalannya ikut akuntansi yang sama.
+        let mut passwords_removed = loaded.password_removed;
+        let mut rewrites_ok = loaded.rewrites_ok;
         let (session_changed, session_removed) = clean_session_passwords(&mut session);
         passwords_removed |= session_removed;
         if session_changed {
             // Sesi dari cadangan menulis ulang berkas
             // cadangannya; sesi utama menulis ulang
-            // session.json. Berkas utama rusak yang
-            // dikarantina dibiarkan apa adanya.
+            // session.json.
             let (path, original) = if from_backup {
                 (dir.join(SESSION_BACKUP), loaded.backup_text.as_deref())
             } else {
@@ -752,6 +1208,31 @@ impl Store {
                 &history,
             );
         }
+        // Daftar bacaan: entri berkredensial lama
+        // dipertahankan bersih tanpa userinfo dan
+        // berkasnya ditulis ulang hanya bila
+        // pembersihan mengubah isinya (bragi), dengan
+        // cek generasi + verifikasi yang sama (eir).
+        // Gagal menulis atau berkas tidak terbaca
+        // berarti tidak ada klaim selesai dan muat
+        // berikutnya mencoba lagi; pemberitahuan satu
+        // kali hanya bila kata sandi benar-benar
+        // dibuang dan semua berkas berubah tertulis
+        // (uzume).
+        let reading_path = dir.join("reading-list.json");
+        let loaded_reading = load_reading_list(&reading_path);
+        passwords_removed |= loaded_reading.password_removed;
+        if loaded_reading.blocked {
+            rewrites_ok = false;
+        }
+        if let Some(rewrite) = &loaded_reading.rewrite {
+            rewrites_ok &= rewrite_text_if_unchanged(
+                &reading_path,
+                loaded_reading.original.as_deref(),
+                rewrite,
+            );
+        }
+        let reading_list = loaded_reading.entries;
         let last_backup_unix = now;
         // parse_settings toleran per entri site_zoom rusak
         // (termasuk token NaN/Infinity), bukan default se-file.
@@ -762,7 +1243,7 @@ impl Store {
             settings,
             bookmarks,
             history,
-            reading_list: load_reading_list(&dir.join("reading-list.json")),
+            reading_list,
             session,
             startup: StartupInfo {
                 crashed,
@@ -1954,15 +2435,173 @@ mod tests {
         )
         .unwrap();
         let s = Store::load(dir.clone());
-        assert_eq!(s.reading_list.len(), 2);
+        // Entri berkredensial tidak dibuang utuh:
+        // userinfo-nya dibuang, entrinya tetap ada
+        // bersih dan berkasnya ditulis ulang, jadi
+        // kata sandinya tidak menetap di disk.
+        assert_eq!(s.reading_list.len(), 3);
         assert_eq!(s.reading_list[0].title, "Sah");
         assert!(s.reading_list[0].read);
-        assert_eq!(s.reading_list[1].title, "tanpa-judul.example");
-        assert_eq!(s.reading_list[1].added_unix, 0);
-        assert!(!s.reading_list[1].read);
+        assert_eq!(s.reading_list[1].title, "Kredensial");
+        assert_eq!(s.reading_list[1].url, "https://sah.example/b");
+        assert_eq!(s.reading_list[1].added_unix, 7);
+        assert_eq!(s.reading_list[2].title, "tanpa-judul.example");
+        assert_eq!(s.reading_list[2].added_unix, 0);
+        assert!(!s.reading_list[2].read);
+        assert!(s.startup.passwords_cleaned);
+        let berkas = std::fs::read_to_string(dir.join("reading-list.json")).unwrap();
+        assert!(!berkas.contains("u:p@"), "{berkas}");
+        assert!(!berkas.contains("javascript:"), "{berkas}");
         // Berkas bukan daftar sama sekali: kosong, tidak crash.
         std::fs::write(dir.join("reading-list.json"), "{rusak").unwrap();
         assert!(Store::load(dir.clone()).reading_list.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn daftar_bacaan_kredensial_dibersihkan_di_disk_sekali() {
+        let dir = dir_tes("bacaan-bersih-disk");
+        // Kata sandi, nama pengguna saja, judul salinan
+        // persis alamat, judul memuat alamat
+        // berkredensial, duplikat sesudah dibersihkan,
+        // dan entri normal: yang berkredensial tetap
+        // ada tanpa userinfo sama sekali (daftar ini
+        // tidak pernah menyimpan userinfo), duplikat
+        // bersih digabung satu, urutan/status utuh.
+        std::fs::write(
+            dir.join("reading-list.json"),
+            r#"[
+              {"title":"Sandi","url":"https://nama:sandi-sentinel@contoh.id/a","added_unix":10,"read":true},
+              {"title":"Nama saja","url":"https://nama@lain.id/b","added_unix":9,"read":false},
+              {"title":"https://nama:sandi-judul@judul.id/c","url":"https://nama:sandi-judul@judul.id/c","added_unix":8,"read":false},
+              {"title":"Lihat https://nama:sandi-teks@teks.id/d ya","url":"https://teks.id/d","added_unix":7,"read":false},
+              {"title":"Dobel bersih","url":"https://nama:sandi-dobel@contoh.id/a","added_unix":6,"read":false},
+              {"title":"Normal","url":"https://normal.id/e?next=a:b@c","added_unix":5,"read":false}
+            ]"#,
+        )
+        .unwrap();
+        let s = Store::load(dir.clone());
+        assert!(s.startup.passwords_cleaned);
+        assert_eq!(
+            startup_notice(s.startup, 0, "id"),
+            Some("Kata sandi tersimpan dibersihkan")
+        );
+        let urls: Vec<&str> = s.reading_list.iter().map(|e| e.url.as_str()).collect();
+        assert_eq!(
+            urls,
+            [
+                "https://contoh.id/a",
+                "https://lain.id/b",
+                "https://judul.id/c",
+                "https://teks.id/d",
+                "https://normal.id/e?next=a:b@c",
+            ]
+        );
+        assert!(s.reading_list[0].read);
+        assert_eq!(s.reading_list[0].added_unix, 10);
+        assert_eq!(s.reading_list[2].title, "https://judul.id/c");
+        assert_eq!(s.reading_list[3].title, "Lihat https://nama@teks.id/d ya");
+        let berkas = std::fs::read(dir.join("reading-list.json")).unwrap();
+        let teks = String::from_utf8(berkas.clone()).unwrap();
+        assert!(!teks.contains("sandi-"), "{teks}");
+        assert!(!teks.contains("nama@contoh"), "{teks}");
+        // Tidak ada sisa berkas sementara/kunci.
+        for entri in std::fs::read_dir(&dir).unwrap() {
+            let nama = entri.unwrap().file_name().to_string_lossy().into_owned();
+            assert!(
+                !nama.contains("hampa-tmp") && !nama.contains("hampa-lock"),
+                "{nama}"
+            );
+        }
+        // Muat kedua: bersih, tanpa pemberitahuan, dan
+        // berkas tidak ditulis ulang (bragi/uzume).
+        let lagi = Store::load(dir.clone());
+        assert!(!lagi.startup.passwords_cleaned);
+        assert_eq!(lagi.reading_list, s.reading_list);
+        assert_eq!(
+            std::fs::read(dir.join("reading-list.json")).unwrap(),
+            berkas
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn daftar_bacaan_bersih_dan_nama_saja_tidak_diklaim_sandi() {
+        let dir = dir_tes("bacaan-nama-saja");
+        // Berkas bersih bentuk ringkas: tidak ditulis
+        // ulang sama sekali.
+        let ringkas =
+            r#"[{"title":"Tetap","url":"https://tetap.id/","added_unix":1,"read":false}]"#;
+        std::fs::write(dir.join("reading-list.json"), ringkas).unwrap();
+        let s = Store::load(dir.clone());
+        assert!(!s.startup.passwords_cleaned);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("reading-list.json")).unwrap(),
+            ringkas
+        );
+        // Nama pengguna saja: userinfo dibuang dan
+        // berkas ditulis ulang, tetapi bukan
+        // pemberitahuan kata sandi.
+        std::fs::write(
+            dir.join("reading-list.json"),
+            r#"[{"title":"Nama","url":"https://nama@contoh.id/","added_unix":2,"read":false}]"#,
+        )
+        .unwrap();
+        let s = Store::load(dir.clone());
+        assert!(!s.startup.passwords_cleaned);
+        assert_eq!(s.reading_list[0].url, "https://contoh.id/");
+        assert!(
+            !std::fs::read_to_string(dir.join("reading-list.json"))
+                .unwrap()
+                .contains("nama@")
+        );
+        // Berkas rusak bukan daftar: pola kredensial
+        // dibersihkan di tempat, tanpa entri karangan.
+        std::fs::write(
+            dir.join("reading-list.json"),
+            "{\"url\":\"https://nama:sandi-rusak@rusak.id/x\"",
+        )
+        .unwrap();
+        let s = Store::load(dir.clone());
+        assert!(s.reading_list.is_empty());
+        assert!(s.startup.passwords_cleaned);
+        let berkas = std::fs::read_to_string(dir.join("reading-list.json")).unwrap();
+        assert!(!berkas.contains("sandi-rusak"), "{berkas}");
+        assert!(berkas.contains("https://rusak.id/x"), "{berkas}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn daftar_bacaan_gagal_tulis_tidak_diklaim_dan_dicoba_lagi() {
+        let dir = dir_tes("bacaan-gagal-tulis");
+        std::fs::write(
+            dir.join("reading-list.json"),
+            r#"[{"title":"Sandi","url":"https://nama:sandi-kunci@contoh.id/","added_unix":1,"read":false}]"#,
+        )
+        .unwrap();
+        // Kunci berkas dipegang instans lain: tulis
+        // ulang ditunda, versi bersih dipakai di
+        // memori, tidak ada klaim selesai, berkas lama
+        // utuh apa adanya.
+        std::fs::write(dir.join("reading-list.json.hampa-lock"), "999999\n").unwrap();
+        let s = Store::load(dir.clone());
+        assert_eq!(s.reading_list[0].url, "https://contoh.id/");
+        assert!(!s.startup.passwords_cleaned);
+        assert!(
+            std::fs::read_to_string(dir.join("reading-list.json"))
+                .unwrap()
+                .contains("sandi-kunci")
+        );
+        // Kunci lepas: muat berikutnya membersihkan
+        // disk dan baru saat itu memberi tahu.
+        std::fs::remove_file(dir.join("reading-list.json.hampa-lock")).unwrap();
+        let lagi = Store::load(dir.clone());
+        assert!(lagi.startup.passwords_cleaned);
+        assert!(
+            !std::fs::read_to_string(dir.join("reading-list.json"))
+                .unwrap()
+                .contains("sandi-kunci")
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2315,11 +2954,101 @@ mod tests {
         assert_eq!(s.session.tabs[0].url, "https://nama@cadangan.id/");
         let cadangan = std::fs::read_to_string(dir.join(SESSION_BACKUP)).unwrap();
         assert!(!cadangan.contains("sandi"), "{cadangan}");
-        // Berkas utama rusak tetap dikarantina apa adanya.
+        // Berkas utama rusak dikarantina sesudah
+        // disanitasi; isinya tanpa kredensial tetap
+        // persis buat pemulihan.
         assert_eq!(
             std::fs::read_to_string(dir.join(SESSION_CORRUPT)).unwrap(),
             "{rusak"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn karantina_sesi_rusak_disanitasi_sebelum_disimpan() {
+        let dir = dir_tes("karantina-bersih");
+        // Utama rusak terpotong memuat alamat
+        // berkredensial; cadangan sah dipakai.
+        // Karantina menyimpan struktur/judul/host/path
+        // yang sama dengan kata sandi dibuang dan nama
+        // pengguna dipertahankan seperti sesi (baldur),
+        // berkas utama hilang, pemberitahuan satu kali
+        // gabung kabar cadangan.
+        std::fs::write(
+            dir.join("session.json"),
+            "{\"tabs\":[{\"title\":\"Tab\",\"url\":\"https://nama:sandi-karantina@contoh.id/a\"},{\"title\":\"Dua\",\"url\":\"https://nama@lain.id/b\"}",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join(SESSION_BACKUP),
+            r#"{"tabs":[{"title":"Cadangan","url":"https://cadangan.id/"}],"active":0}"#,
+        )
+        .unwrap();
+        let s = Store::load(dir.clone());
+        assert!(s.startup.from_backup);
+        assert!(s.startup.passwords_cleaned);
+        assert_eq!(
+            startup_notice(s.startup, s.session.tabs.len(), "id"),
+            Some("Sesi cadangan; sandi dibersihkan")
+        );
+        assert!(!dir.join("session.json").exists());
+        let karantina = std::fs::read_to_string(dir.join(SESSION_CORRUPT)).unwrap();
+        assert!(!karantina.contains("sandi-karantina"), "{karantina}");
+        assert!(karantina.contains("https://nama@contoh.id/a"), "{karantina}");
+        assert!(karantina.contains("https://nama@lain.id/b"), "{karantina}");
+        assert!(karantina.contains("\"Tab\""), "{karantina}");
+        // Muat kedua: karantina sudah bersih, tidak
+        // ditulis ulang dan tidak diberitahukan lagi.
+        let lagi = Store::load(dir.clone());
+        assert!(!lagi.startup.passwords_cleaned);
+        assert_eq!(
+            std::fs::read_to_string(dir.join(SESSION_CORRUPT)).unwrap(),
+            karantina
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn karantina_lama_dibersihkan_dan_slot_terisi_utama_di_tempat() {
+        let dir = dir_tes("karantina-lama");
+        // Karantina dari versi sebelumnya masih
+        // berkredensial, sesi utama sah: karantina
+        // dibersihkan polanya pada muat ini.
+        std::fs::write(
+            dir.join(SESSION_CORRUPT),
+            "{\"tabs\":[{\"title\":\"Lama\",\"url\":\"https://nama:sandi-lama@lama.id/\"}]}",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("session.json"),
+            serde_json::to_string(&sesi_satu_tab("https://utama.id/")).unwrap(),
+        )
+        .unwrap();
+        let s = Store::load(dir.clone());
+        assert!(s.startup.passwords_cleaned);
+        assert_eq!(s.session.tabs[0].url, "https://utama.id/");
+        let karantina = std::fs::read_to_string(dir.join(SESSION_CORRUPT)).unwrap();
+        assert!(!karantina.contains("sandi-lama"), "{karantina}");
+        assert!(karantina.contains("https://nama@lama.id/"), "{karantina}");
+        // Rusak lagi saat slot terisi: karantina lama
+        // tetap satu-satunya, berkas utama rusak
+        // dibersihkan di tempat, bukan dibiarkan
+        // berkredensial.
+        std::fs::write(
+            dir.join("session.json"),
+            "{\"tabs\":[{\"title\":\"Baru\",\"url\":\"https://nama:sandi-baru@baru.id/\"}",
+        )
+        .unwrap();
+        let s2 = Store::load(dir.clone());
+        assert!(s2.startup.corrupt);
+        assert!(s2.startup.passwords_cleaned);
+        assert_eq!(
+            std::fs::read_to_string(dir.join(SESSION_CORRUPT)).unwrap(),
+            karantina
+        );
+        let utama = std::fs::read_to_string(dir.join("session.json")).unwrap();
+        assert!(!utama.contains("sandi-baru"), "{utama}");
+        assert!(utama.contains("https://nama@baru.id/"), "{utama}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
