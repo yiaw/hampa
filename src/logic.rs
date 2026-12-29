@@ -257,7 +257,14 @@ pub fn normalize_input_with(input: &str, engine: &str) -> String {
         return HOME_URL.to_string();
     }
     if s.starts_with("http://") || s.starts_with("https://") {
-        return s.to_string();
+        // Host IDN unicode mentah dinormalkan jadi punycode
+        // xn-- supaya bisa dibuka dan bentuk kanonisnya satu
+        // untuk navigasi/riwayat/bookmark; host IDN atau
+        // xn-- yang tidak sah jadi pencarian, bukan host rusak.
+        return match canonicalize_typed_http(s) {
+            Some(url) => url,
+            None => search_url(engine, s),
+        };
     }
     // view-source: yang diketik manual hanya diteruskan kalau
     // isinya http/https. Skema lain di dalamnya ditolak, bukan
@@ -281,8 +288,24 @@ pub fn normalize_input_with(input: &str, engine: &str) -> String {
         let _ = scheme;
         return search_url(engine, s);
     }
-    if let Some(scheme) = host_scheme(s) {
-        return format!("{scheme}://{s}");
+    // Host IDN unicode (atau label xn-- yang wajib divalidasi)
+    // dikanonisasi dulu; klasifikasi host/pencarian berjalan
+    // di bentuk kanonisnya, tapi pencarian tetap memakai
+    // teks asli yang diketik user.
+    let canonical;
+    let classified: &str = if authority_host_needs_idn(s) {
+        match canonicalize_authority_host(s) {
+            Some(c) => {
+                canonical = c;
+                &canonical
+            }
+            None => return search_url(engine, s),
+        }
+    } else {
+        s
+    };
+    if let Some(scheme) = host_scheme(classified) {
+        return format!("{scheme}://{classified}");
     }
     search_url(engine, s)
 }
@@ -1392,7 +1415,12 @@ pub enum ViewSourceInput {
 pub fn typed_view_source(input: &str) -> Option<ViewSourceInput> {
     let inner = strip_prefix_ci(input.trim(), "view-source:")?;
     Some(if is_http_url(inner) {
-        ViewSourceInput::Open(format!("view-source:{inner}"))
+        // Host IDN di dalamnya ikut dikanonisasi jadi punycode;
+        // yang tidak sah ditolak seperti skema lain.
+        match canonicalize_typed_http(inner) {
+            Some(url) => ViewSourceInput::Open(format!("view-source:{url}")),
+            None => ViewSourceInput::Rejected,
+        }
     } else {
         ViewSourceInput::Rejected
     })
@@ -1536,9 +1564,13 @@ fn host_scheme(s: &str) -> Option<&'static str> {
         return port.map(|_| "http");
     }
     let tld = labels[labels.len() - 1].to_ascii_lowercase();
-    if tld.len() < 2
-        || !tld.chars().all(|c| c.is_ascii_alphabetic())
-        || FILE_EXTENSIONS.contains(&tld.as_str())
+    // TLD IDN bentuk kanonisnya xn--... (sudah divalidasi
+    // canonicalize_host sebelum sampai sini dari address bar).
+    let tld_idn = tld.starts_with("xn--") && tld.len() > 4;
+    if !tld_idn
+        && (tld.len() < 2
+            || !tld.chars().all(|c| c.is_ascii_alphabetic())
+            || FILE_EXTENSIONS.contains(&tld.as_str()))
     {
         return None;
     }
@@ -1549,6 +1581,380 @@ fn valid_port(p: &str) -> bool {
     !p.is_empty()
         && p.chars().all(|c| c.is_ascii_digit())
         && p.parse::<u32>().map(|n| (1..=65535).contains(&n)).unwrap_or(false)
+}
+
+/// Normalisasi host IDN address bar jadi punycode xn--
+/// (RFC 3492 murni, tanpa crate/dependensi baru, tanpa
+/// proses/renderer/fetch: transformasi teks lokal sekali
+/// saat klasifikasi). Ini BUKAN UTS46/IDNA2008 penuh:
+/// tidak ada tabel Unicode lengkap, jadi pemetaan hanya
+/// huruf kecil (char::to_lowercase), titik Unicode
+/// (U+3002/U+FF0E/U+FF61) jadi titik, dan karakter
+/// fullwidth U+FF01..U+FF5E jadi ASCII; ß tetap ß
+/// (nontransitional). Karakter kontrol, spasi, format/
+/// bidi tak terlihat, private-use, noncharacter, tanda
+/// baca blok umum, dan label campuran RTL+Latin ditolak.
+/// Yang ditolak jatuh ke pencarian, tidak diperbaiki
+/// diam-diam. Label xn-- yang diketik wajib lolos
+/// decode + validasi + encode ulang persis sama, jadi
+/// tidak pernah di-encode dobel dan tidak bisa
+/// menyembunyikan karakter terlarang. Batas DNS ditegakkan
+/// sesudah encode: label maks 63 byte, host maks 253
+/// karakter tanpa titik akar di akhir (titik akar sah
+/// dan dipertahankan).
+
+/// Apakah host di authority input perlu kanonisasi IDN:
+/// ada karakter non-ASCII atau label berawalan xn--.
+fn authority_host_needs_idn(s: &str) -> bool {
+    let authority = s.split(['/', '?', '#']).next().unwrap_or("");
+    let hostport = authority.rsplit('@').next().unwrap_or("");
+    if hostport.starts_with('[') {
+        return false; // IPv6 berkurung, bukan IDN
+    }
+    let host = match hostport.rsplit_once(':') {
+        Some((h, _)) if !h.contains(':') => h,
+        _ => hostport,
+    };
+    !host.is_ascii()
+        || host
+            .split('.')
+            .any(|l| l.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("xn--")))
+}
+
+/// Kanonisasi host di authority input tanpa skema
+/// ("münchen.de/x" -> "xn--mnchen-3ya.de/x"). Userinfo,
+/// port, path, query, fragment persis apa adanya.
+/// None = host IDN/xn-- tidak sah, pemanggil menjadikan
+/// pencarian.
+fn canonicalize_authority_host(s: &str) -> Option<String> {
+    let authority_end = s.find(['/', '?', '#']).unwrap_or(s.len());
+    let (authority, rest) = s.split_at(authority_end);
+    let (userinfo, hostport) = match authority.rsplit_once('@') {
+        Some((u, h)) => (Some(u), h),
+        None => (None, authority),
+    };
+    if hostport.starts_with('[') {
+        return Some(s.to_string());
+    }
+    let (host, port) = match hostport.rsplit_once(':') {
+        Some((h, p)) if !h.contains(':') => (h, Some(p)),
+        _ => (hostport, None),
+    };
+    let canonical = canonicalize_host(host)?;
+    let mut out = String::with_capacity(s.len());
+    if let Some(u) = userinfo {
+        out.push_str(u);
+        out.push('@');
+    }
+    out.push_str(&canonical);
+    if let Some(p) = port {
+        out.push(':');
+        out.push_str(p);
+    }
+    out.push_str(rest);
+    Some(out)
+}
+
+/// Kanonisasi host IDN pada URL http/https yang diketik
+/// utuh (skema boleh huruf besar, dipertahankan persis).
+/// Host ASCII biasa tidak disentuh sama sekali.
+fn canonicalize_typed_http(s: &str) -> Option<String> {
+    let (scheme, rest) = s.split_once("://")?;
+    if !authority_host_needs_idn(rest) {
+        return Some(s.to_string());
+    }
+    Some(format!("{scheme}://{}", canonicalize_authority_host(rest)?))
+}
+
+/// Host unicode/xn-- jadi bentuk kanonis ASCII huruf
+/// kecil. None bila ada label tidak sah atau batas DNS
+/// terlampaui.
+fn canonicalize_host(host: &str) -> Option<String> {
+    let (core, trailing_dot) = match host.strip_suffix(['.', '\u{3002}', '\u{ff0e}', '\u{ff61}']) {
+        Some(c) => (c, true),
+        None => (host, false),
+    };
+    if core.is_empty() {
+        return None;
+    }
+    let mut labels = Vec::new();
+    for raw in core.split(['.', '\u{3002}', '\u{ff0e}', '\u{ff61}']) {
+        labels.push(canonicalize_label(raw)?);
+    }
+    let joined = labels.join(".");
+    if joined.len() > 253 {
+        return None;
+    }
+    Some(if trailing_dot {
+        format!("{joined}.")
+    } else {
+        joined
+    })
+}
+
+fn canonicalize_label(raw: &str) -> Option<String> {
+    if raw.is_empty() {
+        return None;
+    }
+    // Fullwidth jadi ASCII dulu (pemetaan UTS46 yang murah
+    // dan pasti), sisanya huruf kecil.
+    let lowered: String = raw
+        .chars()
+        .map(|c| {
+            if ('\u{ff01}'..='\u{ff5e}').contains(&c) {
+                char::from_u32(c as u32 - 0xfee0).unwrap_or(c)
+            } else {
+                c
+            }
+        })
+        .flat_map(char::to_lowercase)
+        .collect();
+    if lowered.starts_with('-') || lowered.ends_with('-') {
+        return None;
+    }
+    if let Some(suffix) = lowered.strip_prefix("xn--") {
+        // Sudah punycode: jangan encode ulang. Wajib decode,
+        // hasil decode lolos validasi label unicode yang
+        // sama, dan encode ulangnya persis label ini.
+        if suffix.is_empty() || lowered.len() > 63 {
+            return None;
+        }
+        let decoded = punycode_decode(suffix)?;
+        if decoded.is_ascii() || !valid_unicode_label(&decoded) {
+            return None;
+        }
+        let reencoded = format!("xn--{}", punycode_encode(&decoded)?);
+        return (reencoded == lowered).then_some(lowered);
+    }
+    if lowered.is_ascii() {
+        let ok = lowered.len() <= 63
+            && lowered
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-');
+        return ok.then_some(lowered);
+    }
+    if !valid_unicode_label(&lowered) {
+        return None;
+    }
+    let encoded = format!("xn--{}", punycode_encode(&lowered)?);
+    (encoded.len() <= 63).then_some(encoded)
+}
+
+/// Validasi label unicode sebelum encode (atau sesudah
+/// decode label xn--): cakupan jujur di komentar blok
+/// IDN di atas, bukan tabel IDNA penuh.
+fn valid_unicode_label(label: &str) -> bool {
+    let mut chars = label.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if first == '-' || label.ends_with('-') || is_combining_mark(first) {
+        return false;
+    }
+    // Tanpa tabel NFC, diakritik Latin/Yunani/Kiril yang
+    // terurai (e + U+0301) akan ter-encode beda dari bentuk
+    // gabungnya (é): jadikan pencarian, jangan navigasi ke
+    // host yang salah. Tanda gabung aksara lain (Arab,
+    // Ibrani, Indic) tetap sah.
+    let mut prev: Option<char> = None;
+    for c in label.chars() {
+        if ('\u{0300}'..='\u{036f}').contains(&c)
+            && prev.is_some_and(|p| {
+                p.is_ascii_alphabetic()
+                    || ('\u{00c0}'..='\u{024f}').contains(&p)
+                    || ('\u{0370}'..='\u{03ff}').contains(&p)
+                    || ('\u{0400}'..='\u{04ff}').contains(&p)
+            })
+        {
+            return false;
+        }
+        prev = Some(c);
+    }
+    let has_rtl = label.chars().any(is_rtl_char);
+    if has_rtl {
+        // Aturan bidi sederhana: label RTL diawali karakter
+        // RTL dan tidak mencampur huruf Latin (homograf
+        // campuran aksara jadi pencarian, bukan navigasi).
+        if !is_rtl_char(first)
+            || label
+                .chars()
+                .any(|c| c.is_ascii_alphabetic() || ('\u{00c0}'..='\u{024f}').contains(&c))
+        {
+            return false;
+        }
+    }
+    label.chars().all(|c| {
+        if c.is_ascii() {
+            return c.is_ascii_alphanumeric() || c == '-';
+        }
+        let cp = c as u32;
+        if c.is_control() || c.is_whitespace() || cp & 0xfffe == 0xfffe {
+            return false;
+        }
+        // U+3005/U+3007 sah di label Jepang; sisa blok
+        // simbol/tanda baca CJK ditolak.
+        if (0x3000..=0x303f).contains(&cp) {
+            return matches!(cp, 0x3005 | 0x3007);
+        }
+        !matches!(cp,
+            0x00ad | 0x061c | 0x180e | 0x200b..=0x200f | 0x202a..=0x202e
+            | 0x2060..=0x2064 | 0x2066..=0x206f | 0xfeff | 0xfff9..=0xfffb
+            | 0xfe00..=0xfe0f | 0xe0100..=0xe01ef | 0xe0000..=0xe0fff
+            | 0xe000..=0xf8ff | 0xf0000..=0xffffd | 0x100000..=0x10fffd
+            | 0xfdd0..=0xfdef
+            | 0x2000..=0x206f | 0x2e00..=0x2e7f
+            | 0xff01..=0xff0f | 0xff1a..=0xff20 | 0xff3b..=0xff40
+            | 0xff5b..=0xff65 | 0xff66..=0xffdc
+            | 0x1100..=0x11ff | 0xa960..=0xa97f | 0xd7b0..=0xd7ff)
+    })
+}
+
+fn is_rtl_char(c: char) -> bool {
+    matches!(c as u32,
+        0x0590..=0x05ff | 0x0600..=0x06ff | 0x0750..=0x077f
+        | 0x08a0..=0x08ff | 0xfb1d..=0xfdff | 0xfe70..=0xfeff)
+}
+
+fn is_combining_mark(c: char) -> bool {
+    matches!(c as u32,
+        0x0300..=0x036f | 0x0483..=0x0489 | 0x0591..=0x05bd | 0x064b..=0x065f
+        | 0x1ab0..=0x1aff | 0x1dc0..=0x1dff | 0x20d0..=0x20ff | 0xfe20..=0xfe2f)
+}
+
+/// Punycode RFC 3492 (parameter IDNA: base 36, tmin 1,
+/// tmax 26, skew 38, damp 700, bias awal 72, n awal 128).
+/// Encode label yang sudah divalidasi; None hanya bila
+/// hitungan meluap.
+fn punycode_encode(label: &str) -> Option<String> {
+    fn digit(d: u32) -> char {
+        match d {
+            0..=25 => char::from_u32('a' as u32 + d).unwrap(),
+            _ => char::from_u32('0' as u32 + d - 26).unwrap(),
+        }
+    }
+    let chars: Vec<char> = label.chars().collect();
+    let mut out: String = chars.iter().filter(|c| c.is_ascii()).collect();
+    let basic = out.len();
+    if basic > 0 {
+        out.push('-');
+    }
+    let mut n: i64 = 128;
+    let mut delta: i64 = 0;
+    let mut bias: i64 = 72;
+    let mut handled = basic;
+    while handled < chars.len() {
+        let m = chars
+            .iter()
+            .map(|c| *c as i64)
+            .filter(|cp| *cp >= n)
+            .min()?;
+        delta = delta.checked_add((m - n).checked_mul(handled as i64 + 1)?)?;
+        n = m;
+        for c in &chars {
+            let cp = *c as i64;
+            if cp < n {
+                delta = delta.checked_add(1)?;
+            } else if cp == n {
+                let mut q = delta;
+                let mut k: i64 = 36;
+                loop {
+                    let t = if k <= bias {
+                        1
+                    } else if k >= bias + 26 {
+                        26
+                    } else {
+                        k - bias
+                    };
+                    if q < t {
+                        break;
+                    }
+                    out.push(digit((t + (q - t) % (36 - t)) as u32));
+                    q = (q - t) / (36 - t);
+                    k += 36;
+                }
+                out.push(digit(q as u32));
+                bias = punycode_adapt(delta, handled as i64 + 1, handled == basic);
+                delta = 0;
+                handled += 1;
+            }
+        }
+        delta = delta.checked_add(1)?;
+        n = n.checked_add(1)?;
+    }
+    Some(out)
+}
+
+/// Decode suffix label xn-- (tanpa awalan). None bila
+/// karakter di luar alfabet punycode, hitungan meluap,
+/// atau hasil decode bukan scalar Unicode sah.
+fn punycode_decode(suffix: &str) -> Option<String> {
+    fn value(c: char) -> Option<i64> {
+        match c {
+            'a'..='z' => Some(c as i64 - 'a' as i64),
+            '0'..='9' => Some(c as i64 - '0' as i64 + 26),
+            _ => None,
+        }
+    }
+    let (basic, mut rest) = match suffix.rsplit_once('-') {
+        Some((b, r)) => (b, r),
+        None => ("", suffix),
+    };
+    if !basic
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-')
+    {
+        return None;
+    }
+    let mut out: Vec<char> = basic.chars().collect();
+    let mut n: i64 = 128;
+    let mut i: i64 = 0;
+    let mut bias: i64 = 72;
+    while !rest.is_empty() {
+        let old_i = i;
+        let mut w: i64 = 1;
+        let mut k: i64 = 36;
+        loop {
+            let mut it = rest.chars();
+            let c = it.next()?;
+            rest = it.as_str();
+            let digit = value(c)?;
+            i = i.checked_add(digit.checked_mul(w)?)?;
+            let t = if k <= bias {
+                1
+            } else if k >= bias + 26 {
+                26
+            } else {
+                k - bias
+            };
+            if digit < t {
+                break;
+            }
+            w = w.checked_mul(36 - t)?;
+            k += 36;
+            if k > 36 * 64 {
+                return None; // suffix maks 59 char, ini pasti rusak
+            }
+        }
+        let len = out.len() as i64 + 1;
+        bias = punycode_adapt(i - old_i, len, old_i == 0);
+        n = n.checked_add(i / len)?;
+        i %= len;
+        let c = char::from_u32(u32::try_from(n).ok()?)?;
+        out.insert(usize::try_from(i).ok()?, c);
+        i += 1;
+    }
+    Some(out.into_iter().collect())
+}
+
+fn punycode_adapt(mut delta: i64, num_points: i64, first: bool) -> i64 {
+    delta = if first { delta / 700 } else { delta / 2 };
+    delta += delta / num_points;
+    let mut k = 0;
+    while delta > (36 - 1) * 26 / 2 {
+        delta /= 36 - 1;
+        k += 36;
+    }
+    k + (36 * delta) / (delta + 38)
 }
 
 /// Alamat yang boleh ditampilkan di address bar. Data URL internal
@@ -8494,6 +8900,86 @@ mod tests {
             normalize_input_with("file.txt", "brave"),
             "https://search.brave.com/search?q=file.txt"
         );
+    }
+
+    #[test]
+    fn host_idn_unicode_jadi_punycode() {
+        let cari = |q: &str| search_url("duckduckgo", q);
+        // host IDN mentah dibuka sebagai punycode kanonis
+        assert_eq!(normalize_input("münchen.de"), "https://xn--mnchen-3ya.de");
+        assert_eq!(normalize_input("MÜNCHEN.DE"), "https://xn--mnchen-3ya.de");
+        assert_eq!(normalize_input("bücher.de"), "https://xn--bcher-kva.de");
+        assert_eq!(normalize_input("café.fr"), "https://xn--caf-dma.fr");
+        assert_eq!(normalize_input("faß.de"), "https://xn--fa-hia.de");
+        assert_eq!(normalize_input("日本語.jp"), "https://xn--wgv71a119e.jp");
+        assert_eq!(normalize_input("例え.テスト"), "https://xn--r8jz45g.xn--zckzah");
+        assert_eq!(normalize_input("пример.рф"), "https://xn--e1afmkfd.xn--p1ai");
+        assert_eq!(normalize_input("مثال.com"), "https://xn--mgbh0fb.com");
+        assert_eq!(normalize_input("☕.com"), "https://xn--53h.com");
+        // titik Unicode dan fullwidth dipetakan, titik akar sah
+        assert_eq!(normalize_input("münchen。de"), "https://xn--mnchen-3ya.de");
+        assert_eq!(normalize_input("ｍünchen.de"), "https://xn--mnchen-3ya.de");
+        assert_eq!(normalize_input("ｅｘａｍｐｌｅ。ｃｏｍ"), "https://example.com");
+        assert_eq!(normalize_input("münchen.de."), "https://xn--mnchen-3ya.de.");
+        // port, path, query, userinfo persis; host saja berubah
+        assert_eq!(
+            normalize_input("user:pass@münchen.de:8443/x?y=ü"),
+            "https://user:pass@xn--mnchen-3ya.de:8443/x?y=ü"
+        );
+        assert_eq!(normalize_input("münchen:8080"), "http://xn--mnchen-3ya:8080");
+        // URL utuh yang diketik ikut dikanonisasi host-nya
+        assert_eq!(
+            normalize_input("https://münchen.de/path?x=ü"),
+            "https://xn--mnchen-3ya.de/path?x=ü"
+        );
+        assert_eq!(
+            typed_view_source("view-source:https://münchen.de/"),
+            Some(ViewSourceInput::Open(
+                "view-source:https://xn--mnchen-3ya.de/".into()
+            ))
+        );
+        // sudah xn--: tidak di-encode dobel, huruf besar dikanonisasi
+        assert_eq!(
+            normalize_input("xn--mnchen-3ya.de"),
+            "https://xn--mnchen-3ya.de"
+        );
+        assert_eq!(
+            normalize_input("XN--MNCHEN-3YA.DE"),
+            "https://xn--mnchen-3ya.de"
+        );
+        // kata tunggal dan alamat email tetap pencarian teks asli
+        assert_eq!(normalize_input("münchen"), cari("münchen"));
+        assert_eq!(normalize_input("user@münchen.de"), cari("user@münchen.de"));
+        // label/host tidak sah jadi pencarian, bukan host rusak:
+        // xn-- rusak/ascii, label kosong, hubung tepi, spasi,
+        // kontrol bidi/tak terlihat, campuran RTL+Latin,
+        // diakritik terurai tanpa NFC, persen-encoded
+        for q in [
+            "xn--.de", "xn--a.de", "xn--abc-.de", "xn--mnchen-3y.de",
+            "-münchen.de", "münchen-.de", "münchen..de", ".münchen.de",
+            "mün chen.de", "mün\u{202e}chen.de", "mün\u{200b}chen.de",
+            "مثالa.com", "cafe\u{0301}.fr", "m%C3%BCnchen.de",
+            "https://xn--a.de/", "https://mün\u{202e}chen.de/",
+        ] {
+            assert_eq!(normalize_input(q), cari(q), "{q}");
+        }
+        // batas DNS sesudah encode: label 63 sah, 64 pencarian;
+        // host total lewat 253 pencarian
+        let label63 = format!("{}.münchen.de", "a".repeat(63));
+        assert_eq!(
+            normalize_input(&label63),
+            format!("https://{}.xn--mnchen-3ya.de", "a".repeat(63))
+        );
+        let label64 = format!("{}.münchen.de", "a".repeat(64));
+        assert_eq!(normalize_input(&label64), cari(&label64));
+        let host_panjang = format!(
+            "{}.{}.{}.{}.münchen.de",
+            "a".repeat(63),
+            "b".repeat(63),
+            "c".repeat(63),
+            "d".repeat(63)
+        );
+        assert_eq!(normalize_input(&host_panjang), cari(&host_panjang));
     }
 
     #[test]
