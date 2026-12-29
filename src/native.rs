@@ -243,6 +243,12 @@ pub struct Snap {
     /// item menu nonaktif berlabel alasannya; hanya tab
     /// normal http/https aktif yang boleh.
     pub open_private: String,
+    /// Keadaan menu "Buka di tab sekali pakai" tab aktif:
+    /// "ok", "sekali", "home", "sleeping", "toolong", atau
+    /// "invalid" (logic::open_disposable_state). Selain ok
+    /// item menu nonaktif berlabel alasannya; tab normal
+    /// dan privat http/https aktif yang boleh.
+    pub open_disposable: String,
     /// Grup tertutup terakhir yang bisa dipulihkan utuh:
     /// "nama\tjumlah", kosong bila tidak ada. Memori saja.
     pub closed_group: String,
@@ -324,6 +330,7 @@ impl Default for Snap {
             pdf_save: "invalid".to_string(),
             screenshot_save: "invalid".to_string(),
             open_private: "invalid".to_string(),
+            open_disposable: "invalid".to_string(),
             closed_group: String::new(),
             copy_title_address: "invalid".to_string(),
             copy_clean_address: "invalid".to_string(),
@@ -1496,6 +1503,41 @@ fn open_private_label(lang_en: bool, state: &str) -> String {
     }
 }
 
+/// Label menu buka di tab sekali pakai: polos bila tab
+/// aktif (normal atau privat) boleh dibuka ulang di tab
+/// sekali pakai, beralasan jujur (dan nonaktif) bila
+/// beranda, tab sekali pakai, tab tidur, alamat terlalu
+/// panjang, atau alamat tidak sah. Tanpa shortcut
+/// keyboard, menu saja.
+fn open_disposable_label(lang_en: bool, state: &str) -> String {
+    match (lang_en, state) {
+        (true, "sekali") => "Open in disposable tab (already a disposable tab)".into(),
+        (false, "sekali") => "Buka di tab sekali pakai (sudah tab sekali pakai)".into(),
+        (true, "home") => {
+            "Open in disposable tab (home page cannot be opened in a disposable tab)".into()
+        }
+        (false, "home") => {
+            "Buka di tab sekali pakai (beranda tidak bisa dibuka di tab sekali pakai)".into()
+        }
+        (true, "sleeping") => "Open in disposable tab (sleeping tab is not woken)".into(),
+        (false, "sleeping") => "Buka di tab sekali pakai (tab tidur tidak dibangunkan)".into(),
+        (true, "toolong") => {
+            "Open in disposable tab (address too long for a disposable tab)".into()
+        }
+        (false, "toolong") => {
+            "Buka di tab sekali pakai (alamat terlalu panjang untuk tab sekali pakai)".into()
+        }
+        (true, "ok") => "Open in disposable tab".into(),
+        (false, "ok") => "Buka di tab sekali pakai".into(),
+        (true, _) => {
+            "Open in disposable tab (this address cannot be opened in a disposable tab)".into()
+        }
+        (false, _) => {
+            "Buka di tab sekali pakai (alamat ini tidak bisa dibuka di tab sekali pakai)".into()
+        }
+    }
+}
+
 /// Label menu salin judul dan alamat: polos bila alamat
 /// tab aktif boleh disalin, beralasan jujur (dan nonaktif)
 /// bila beranda atau alamat internal yang tidak bisa
@@ -1547,7 +1589,7 @@ fn reader_label(lang_en: bool, state: &str) -> String {
     }
 }
 
-unsafe fn show_menu(hwnd: HWND, x: i32, y: i32, lang_en: bool, close_others: usize, close_right: usize, group_items: Vec<(String, String)>, reading_add: &str, pdf_save: &str, screenshot_save: &str, open_private: &str, closed_group: &str, copy_title_address: &str, copy_clean_address: &str, reader_menu: &str, pip_menu: &str, site_info_menu: &str, qr_menu: &str, copy_markdown_link: &str, copy_all_markdown_links: &str) {
+unsafe fn show_menu(hwnd: HWND, x: i32, y: i32, lang_en: bool, close_others: usize, close_right: usize, group_items: Vec<(String, String)>, reading_add: &str, pdf_save: &str, screenshot_save: &str, open_private: &str, open_disposable: &str, closed_group: &str, copy_title_address: &str, copy_clean_address: &str, reader_menu: &str, pip_menu: &str, site_info_menu: &str, qr_menu: &str, copy_markdown_link: &str, copy_all_markdown_links: &str) {
     let menu = CreatePopupMenu();
     // Label tutup massal menyebut jumlah persis yang akan
     // tertutup (Baldur); nol target itemnya tidak ditampilkan.
@@ -1576,6 +1618,7 @@ unsafe fn show_menu(hwnd: HWND, x: i32, y: i32, lang_en: bool, close_others: usi
             ("New single-use tab\tCtrl+Shift+E".into(), "newSekaliPakai".into(), 1, true),
             ("New private tab\tCtrl+Shift+N".into(), "newPriv".into(), 2, true),
             (open_private_label(lang_en, open_private), "openPrivate".into(), 208, open_private == "ok"),
+            (open_disposable_label(lang_en, open_disposable), "openDisposable".into(), 215, open_disposable == "ok"),
             ("Reopen closed tab\tCtrl+Shift+T".into(), "reopen".into(), 14, true),
             restore_group_item.clone(),
             ("Bookmarks\tCtrl+Shift+O".into(), "bookmarks".into(), 3, true),
@@ -1622,6 +1665,7 @@ unsafe fn show_menu(hwnd: HWND, x: i32, y: i32, lang_en: bool, close_others: usi
             ("Tab Sekali Pakai baru\tCtrl+Shift+E".into(), "newSekaliPakai".into(), 1, true),
             ("Tab privat baru\tCtrl+Shift+N".into(), "newPriv".into(), 2, true),
             (open_private_label(lang_en, open_private), "openPrivate".into(), 208, open_private == "ok"),
+            (open_disposable_label(lang_en, open_disposable), "openDisposable".into(), 215, open_disposable == "ok"),
             ("Pulihkan tab tertutup\tCtrl+Shift+T".into(), "reopen".into(), 14, true),
             restore_group_item,
             ("Bookmark\tCtrl+Shift+O".into(), "bookmarks".into(), 3, true),
@@ -1673,8 +1717,9 @@ unsafe fn show_menu(hwnd: HWND, x: i32, y: i32, lang_en: bool, close_others: usi
     // layar PNG, 208 buka di tab privat, 209 pulihkan grup
     // tertutup, 210 salin judul dan alamat, 211 salin
     // alamat bersih, 212 kode QR alamat, 213 salin
-    // tautan Markdown, dan 214 salin semua tautan tab
-    // sebagai Markdown jauh di atas jangkauan grup
+    // tautan Markdown, 214 salin semua tautan tab
+    // sebagai Markdown, dan 215 buka di tab sekali pakai
+    // jauh di atas jangkauan grup
     // dinamis).
     for (i, (label, action)) in group_items.into_iter().enumerate() {
         items.push((label, action, 31 + i as u32, true));
@@ -1852,7 +1897,7 @@ unsafe fn on_click(hwnd: HWND, x: i32, y: i32) {
                                     ));
                                 }
                             }
-                            show_menu(hwnd, r.left, r.bottom, snap.lang_en, count(false), count(true), group_items, &snap.reading_add, &snap.pdf_save, &snap.screenshot_save, &snap.open_private, &snap.closed_group, &snap.copy_title_address, &snap.copy_clean_address, &snap.reader_menu, &snap.pip_menu, &snap.site_info_menu, &snap.qr_menu, &snap.copy_markdown_link, &snap.copy_all_markdown_links)
+                            show_menu(hwnd, r.left, r.bottom, snap.lang_en, count(false), count(true), group_items, &snap.reading_add, &snap.pdf_save, &snap.screenshot_save, &snap.open_private, &snap.open_disposable, &snap.closed_group, &snap.copy_title_address, &snap.copy_clean_address, &snap.reader_menu, &snap.pip_menu, &snap.site_info_menu, &snap.qr_menu, &snap.copy_markdown_link, &snap.copy_all_markdown_links)
                         }
                     }
                     _ => {}

@@ -8085,6 +8085,60 @@ pub fn open_private_status_label(en: bool, outcome: &str) -> String {
     }
 }
 
+/// Batas alamat yang boleh dibuka di tab sekali pakai
+/// (Hel): 16.384 byte UTF-8, di atas itu ditolak utuh
+/// sebagai terlalu panjang, tidak pernah dipotong.
+pub const OPEN_DISPOSABLE_MAX_URL_BYTES: usize = 16_384;
+
+/// Buka halaman tab aktif di tab sekali pakai dari menu
+/// (tanpa shortcut): tab normal dan tab privat http/https
+/// yang webview-nya hidup boleh (Bragi) — sekali pakai
+/// lebih ketat dari privat (folder data sendiri terhapus
+/// saat ditutup, tanpa riwayat/sesi/tab tertutup), jadi
+/// turun dari privat tidak melemahkan privasi selama yang
+/// ikut hanya alamat atas klik eksplisit ini: cookie, sesi
+/// login, pin, dan grup tidak ikut, tab sumber tidak
+/// berubah. Beranda, tab sekali pakai, tab tidur, dan
+/// alamat tidak sah ditolak dengan keadaan jujur buat
+/// label menu nonaktif; tab tidur tidak dibangunkan dan
+/// penolakan tidak membuat tab/folder/hitung mundur.
+/// Alamat sah sama persis dengan tab privat (Hel):
+/// http/https berhost sah termasuk localhost, tanpa
+/// kredensial; view-source/data/blob/javascript/file dan
+/// skema lain ditolak.
+pub fn open_disposable_state(kind: &str, url: &str, has_view: bool) -> &'static str {
+    match kind {
+        "sekali-pakai" => "sekali",
+        "normal" | "private" if url == HOME_URL => "home",
+        "normal" | "private" if !has_view => "sleeping",
+        "normal" | "private" if open_private_url_ok(url) && url.len() > OPEN_DISPOSABLE_MAX_URL_BYTES => {
+            "toolong"
+        }
+        "normal" | "private" if open_private_url_ok(url) => "ok",
+        _ => "invalid",
+    }
+}
+
+/// Label toast jujur sesudah membuka tab sekali pakai
+/// (Hoenir): folder datanya terhapus saat tab ditutup dan
+/// hitung mundurnya berjalan, tanpa janji anonimitas.
+/// "unavailable" buat penolakan balapan (tab berubah
+/// sebelum aksi jalan); alamat tidak pernah disebut.
+pub fn open_disposable_status_label(en: bool, outcome: &str) -> String {
+    match (en, outcome) {
+        (true, "opened") => {
+            "Opened in a disposable tab. Its data folder is deleted when the tab closes; countdown running."
+                .into()
+        }
+        (false, "opened") => {
+            "Dibuka di tab sekali pakai. Folder datanya terhapus saat tab ditutup, hitung mundur berjalan."
+                .into()
+        }
+        (true, _) => "This address can't open in a disposable tab.".into(),
+        (false, _) => "Alamat ini tidak bisa dibuka di tab sekali pakai.".into(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -13932,6 +13986,88 @@ mod tests {
         assert_eq!(
             open_private_status_label(false, "unavailable"),
             "Halaman ini tidak bisa dibuka di tab privat."
+        );
+    }
+
+    #[test]
+    fn buka_sekali_pakai_keadaan_menu() {
+        // Tab normal dan privat boleh (Bragi), termasuk
+        // localhost, IPv4/IPv6 loopback, dan *.localhost (Hel).
+        for kind in ["normal", "private"] {
+            for url in [
+                "https://contoh.id/a?token=rahasia",
+                "http://localhost:8080/",
+                "http://app.localhost/",
+                "http://127.0.0.1:3000/x",
+                "http://[::1]:8080/x",
+                "https://localhost.evil.example/",
+            ] {
+                assert_eq!(open_disposable_state(kind, url, true), "ok", "{kind} {url}");
+            }
+            // Beranda dan tab tidur ditolak tanpa dibangunkan.
+            assert_eq!(open_disposable_state(kind, HOME_URL, false), "home");
+            assert_eq!(
+                open_disposable_state(kind, "https://contoh.id/", false),
+                "sleeping"
+            );
+        }
+        // Tab sekali pakai sumber ditolak, tidak disalin lagi.
+        assert_eq!(
+            open_disposable_state("sekali-pakai", "https://contoh.id/", true),
+            "sekali"
+        );
+        assert_eq!(
+            open_disposable_state("sekali-pakai", HOME_URL, false),
+            "sekali"
+        );
+        // Skema lain, kredensial, port/host tidak sah, dan
+        // karakter kontrol ditolak (Hel).
+        for url in [
+            "about:blank",
+            "data:text/html,halo",
+            "blob:https://contoh.id/abc",
+            "javascript:alert(1)",
+            "file:///C:/x.txt",
+            "file://server/share/x.txt",
+            "view-source:https://contoh.id/",
+            "view-source:data:text/html,halo",
+            "https://user:rahasia@contoh.id/",
+            "https://contoh.id:99999/",
+            "https://contoh.id:abc/",
+            "https:///tanpa-host",
+            "https://contoh.id/a b",
+            "https://contoh.id/a\tb",
+            "",
+        ] {
+            assert_eq!(open_disposable_state("normal", url, true), "invalid", "{url}");
+            assert_eq!(open_disposable_state("private", url, true), "invalid", "{url}");
+        }
+        assert_eq!(open_disposable_state("asing", "https://contoh.id/", true), "invalid");
+        // Batas 16.384 byte persis: pas boleh, lewat ditolak
+        // utuh sebagai terlalu panjang, tidak dipotong (Hel).
+        let base = "https://contoh.id/";
+        let pas = format!("{base}{}", "a".repeat(OPEN_DISPOSABLE_MAX_URL_BYTES - base.len()));
+        assert_eq!(pas.len(), OPEN_DISPOSABLE_MAX_URL_BYTES);
+        assert_eq!(open_disposable_state("normal", &pas, true), "ok");
+        let lewat = format!("{pas}a");
+        assert_eq!(open_disposable_state("private", &lewat, true), "toolong");
+    }
+
+    #[test]
+    fn buka_sekali_pakai_label_toast_jujur() {
+        // Folder terhapus saat ditutup + hitung mundur
+        // disebut, dua bahasa, tanpa janji anonimitas (Hoenir).
+        assert!(open_disposable_status_label(true, "opened").contains("data folder is deleted"));
+        assert!(open_disposable_status_label(true, "opened").contains("countdown running"));
+        assert!(open_disposable_status_label(false, "opened").contains("terhapus saat tab ditutup"));
+        assert!(open_disposable_status_label(false, "opened").contains("hitung mundur berjalan"));
+        assert_eq!(
+            open_disposable_status_label(true, "unavailable"),
+            "This address can't open in a disposable tab."
+        );
+        assert_eq!(
+            open_disposable_status_label(false, "unavailable"),
+            "Alamat ini tidak bisa dibuka di tab sekali pakai."
         );
     }
 }

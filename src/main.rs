@@ -61,6 +61,13 @@ mod app {
         ctx: Option<WebContext>,
         data_dir: Option<PathBuf>,
         created: u64,
+        /// Snapshot durasi hitung mundur tab sekali pakai
+        /// (menit) dari pengaturan saat tab dibuat (Hodr):
+        /// mengubah pengaturan global sesudahnya hanya
+        /// memengaruhi tab sekali pakai berikutnya, bukan
+        /// tab yang sudah berjalan. Jenis lain tidak
+        /// memakainya. Memori saja, tidak tersimpan.
+        sekali_minutes: u64,
         last_active: Instant,
         zoom: f64,
         skip_history_once: bool,
@@ -2032,6 +2039,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 ctx,
                 data_dir,
                 created: now_unix(),
+                sekali_minutes: self.store.settings.sekali_pakai_minutes.clamp(5, 60),
                 last_active: Instant::now(),
                 zoom,
                 skip_history_once: false,
@@ -2097,6 +2105,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 ctx,
                 data_dir,
                 created: now_unix(),
+                sekali_minutes: self.store.settings.sekali_pakai_minutes.clamp(5, 60),
                 last_active: Instant::now(),
                 zoom,
                 skip_history_once: true,
@@ -2183,6 +2192,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                     ctx,
                     data_dir,
                     created: now_unix(),
+                    sekali_minutes: self.store.settings.sekali_pakai_minutes.clamp(5, 60),
                     last_active: Instant::now(),
                     zoom,
                     skip_history_once: false,
@@ -2264,6 +2274,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 ctx,
                 data_dir,
                 created: now_unix(),
+                sekali_minutes: self.store.settings.sekali_pakai_minutes.clamp(5, 60),
                 last_active: Instant::now(),
                 zoom: 1.0,
                 skip_history_once: true,
@@ -2285,6 +2296,94 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             }
             self.save_session();
             native::show_toast(self.hwnd, &open_private_status_label(en, "opened"));
+        }
+
+        /// Keadaan menu "Buka di tab sekali pakai" buat tab
+        /// aktif: tab normal dan privat http/https yang
+        /// webview-nya hidup yang "ok" (Bragi/Hel); selain
+        /// itu item menu nonaktif berlabel alasannya.
+        fn open_disposable_state_active(&self) -> &'static str {
+            match self.tabs.get(self.active) {
+                Some(tab) => {
+                    open_disposable_state(tab.kind.as_str(), &tab.url, tab.view.is_some())
+                }
+                None => "invalid",
+            }
+        }
+
+        /// Buka halaman tab aktif di tab sekali pakai baru
+        /// dari menu (tanpa shortcut): boleh dari tab normal
+        /// dan privat (Bragi), tab sumber tidak berubah dan
+        /// yang ikut hanya alamat terkonfirmasi — judul dari
+        /// origin (token query tidak masuk judul), zoom
+        /// 100%, tidak bisu, tanpa pin/grup sumber (Frigg),
+        /// cookie/sesi login sumber tidak terbawa karena
+        /// folder datanya sendiri lewat make_view dan
+        /// terhapus saat tab ditutup, hitung mundur snapshot
+        /// pengaturan durasi saat tab dibuat (Hodr), dan
+        /// tidak masuk riwayat/sesi/tab tertutup seperti tab
+        /// sekali pakai lain (Guanyin). Posisi persis
+        /// open_private_insert_index dan langsung aktif.
+        /// Satu-satunya proses/renderer/fetch baru tab
+        /// sekali pakai yang memang diminta user; tab tidur
+        /// tidak dibangunkan. Toast jujur folder terhapus +
+        /// hitung mundur berjalan (Hoenir).
+        fn open_disposable_active(&mut self, window: &tao::window::Window, w: f64, h: f64) {
+            let en = self.store.settings.lang == "en";
+            if self.open_disposable_state_active() != "ok" {
+                native::show_toast(self.hwnd, &open_disposable_status_label(en, "unavailable"));
+                return;
+            }
+            let Some(src) = self.tabs.get(self.active) else { return };
+            let url = src.url.clone();
+            let pinned: Vec<bool> = self.tabs.iter().map(|t| t.pinned).collect();
+            let groups: Vec<Option<String>> =
+                self.tabs.iter().map(|t| t.group.clone()).collect();
+            let at = open_private_insert_index(self.active, &pinned, &groups);
+            self.clear_suggestions();
+            let id = self.next_id;
+            self.next_id += 1;
+            let (view, ctx, data_dir) =
+                self.make_view(window, id, Kind::SekaliPakai, &url, w, h);
+            if let Some(view) = &view {
+                let _ = view.zoom(1.0);
+            }
+            let title = site_origin(&url)
+                .and_then(|origin| {
+                    origin.split_once("://").map(|(_, host)| host.to_string())
+                })
+                .unwrap_or_else(|| host_of(&url).unwrap_or_else(|| "Tab sekali pakai".into()));
+            self.tabs.insert(at, Tab {
+                id,
+                kind: Kind::SekaliPakai,
+                title,
+                url,
+                view,
+                ctx,
+                data_dir,
+                created: now_unix(),
+                sekali_minutes: self.store.settings.sekali_pakai_minutes.clamp(5, 60),
+                last_active: Instant::now(),
+                zoom: 1.0,
+                skip_history_once: true,
+                pinned: false,
+                group: None,
+                muted: false,
+                busy: false,
+                scroll_y: 0.0,
+                restore_scroll: false,
+                favicon: None,
+                favicon_origin: None,
+                favicon_watermark: 0,
+            });
+            self.active = at;
+            self.close_panel();
+            self.layout(w, h);
+            if let Some(view) = &self.tabs[at].view {
+                let _ = view.focus();
+            }
+            self.save_session();
+            native::show_toast(self.hwnd, &open_disposable_status_label(en, "opened"));
         }
 
         fn layout(&mut self, w: f64, h: f64) {
@@ -2932,6 +3031,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 ctx,
                 data_dir,
                 created: now_unix(),
+                sekali_minutes: self.store.settings.sekali_pakai_minutes.clamp(5, 60),
                 last_active: Instant::now(),
                 zoom,
                 skip_history_once: false,
@@ -3029,6 +3129,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 ctx,
                 data_dir,
                 created: now_unix(),
+                sekali_minutes: self.store.settings.sekali_pakai_minutes.clamp(5, 60),
                 last_active: Instant::now(),
                 zoom,
                 skip_history_once: true,
@@ -3328,6 +3429,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                     ctx: None,
                     data_dir: None,
                     created: now_unix(),
+                    sekali_minutes: self.store.settings.sekali_pakai_minutes.clamp(5, 60),
                     last_active: Instant::now(),
                     zoom,
                     skip_history_once: true,
@@ -3393,6 +3495,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 ctx,
                 data_dir,
                 created: now_unix(),
+                sekali_minutes: self.store.settings.sekali_pakai_minutes.clamp(5, 60),
                 last_active: Instant::now(),
                 zoom,
                 skip_history_once: true,
@@ -9175,7 +9278,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                             Some(sekali_pakai_remaining_secs(
                                 t.created,
                                 now,
-                                self.store.settings.sekali_pakai_minutes,
+                                t.sekali_minutes,
                             ))
                         } else {
                             None
@@ -9225,6 +9328,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 pdf_save: self.pdf_save_state_active().to_string(),
                 screenshot_save: self.screenshot_save_state_active().to_string(),
                 open_private: self.open_private_state_active().to_string(),
+                open_disposable: self.open_disposable_state_active().to_string(),
                 copy_title_address: self.copy_title_address_state_active().to_string(),
                 copy_clean_address: self.copy_clean_address_state_active().to_string(),
                 reader_menu: self.reader_menu_state_active().to_string(),
@@ -9857,7 +9961,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                                     && sekali_pakai_expired(
                                         t.created,
                                         now,
-                                        app.store.settings.sekali_pakai_minutes,
+                                        t.sekali_minutes,
                                     )
                             })
                             .map(|(i, _)| i)
@@ -10898,6 +11002,8 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             "newPriv" => app.new_tab(window, Kind::Private, HOME_URL, w, h, true),
             // Menu saja, sengaja tanpa shortcut keyboard.
             "openPrivate" => app.open_private_active(window, w, h),
+            // Menu saja, sengaja tanpa shortcut keyboard.
+            "openDisposable" => app.open_disposable_active(window, w, h),
             "duplicate" => app.duplicate_tab(window, w, h),
             "pin" => app.toggle_pin_active(w, h),
             "newGroup" => app.new_group_active(w, h),
