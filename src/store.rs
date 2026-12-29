@@ -1,6 +1,7 @@
 //! Penyimpanan JSON lokal: settings, bookmark, riwayat, sesi.
 use crate::logic::{
-    bookmark_dedupe_key, clean_untrusted_text, export_bookmarks_html, export_history_html,
+    bookmark_dedupe_key, canonicalize_stored_url, clean_untrusted_text,
+    export_bookmarks_html, export_history_html,
     host_of,
     parse_bookmark_import, parse_settings, reading_list_url_ok, resolve_bookmark_index,
     resolve_history_index, resolve_reading_index, validate_bookmark_edit,
@@ -83,6 +84,7 @@ fn load_reading_list(path: &Path) -> Vec<ReadingEntry> {
         let Ok(mut entry) = serde_json::from_str::<ReadingEntry>(raw.get()) else {
             continue;
         };
+        entry.url = canonicalize_stored_url(&entry.url);
         if !reading_list_url_ok(&entry.url)
             || out.iter().any(|e| e.url == entry.url)
         {
@@ -334,6 +336,53 @@ fn load_session(dir: &Path) -> (Session, bool, bool) {
     }
 }
 
+/// Bookmark lama dikanonisasi host IDN-nya, lalu ganda
+/// menurut kunci dedupe bookmark yang sama seperti impor
+/// (URL kanonis penuh, garis miring ekor dibuang) digabung
+/// ke posisi paling awal supaya susunan user tidak berubah.
+/// Judul kosong di posisi awal diisi judul non-kosong dari
+/// gandanya; judul non-kosong tidak pernah ditimpa.
+fn canonicalize_loaded_bookmarks(bookmarks: Vec<Bookmark>) -> Vec<Bookmark> {
+    let mut out: Vec<Bookmark> = Vec::with_capacity(bookmarks.len());
+    for mut bookmark in bookmarks {
+        bookmark.url = canonicalize_stored_url(&bookmark.url);
+        let key = bookmark_dedupe_key(&bookmark.url);
+        if let Some(kept) = out
+            .iter_mut()
+            .find(|b| bookmark_dedupe_key(&b.url) == key)
+        {
+            if kept.title.trim().is_empty() && !bookmark.title.trim().is_empty() {
+                kept.title = bookmark.title;
+            }
+            continue;
+        }
+        out.push(bookmark);
+    }
+    out
+}
+
+/// Riwayat lama dikanonisasi host IDN-nya, lalu kunjungan
+/// berurutan ke URL kanonis yang sama digabung persis
+/// aturan add_history (judul non-kosong terakhir menang,
+/// waktu kunjungan terakhir dipakai). Kunjungan yang
+/// terpisah entri lain tetap entri sendiri: itu catatan
+/// kunjungan, bukan ganda yang harus dihapus.
+fn canonicalize_loaded_history(history: Vec<HistoryEntry>) -> Vec<HistoryEntry> {
+    let mut out: Vec<HistoryEntry> = Vec::with_capacity(history.len());
+    for mut entry in history {
+        entry.url = canonicalize_stored_url(&entry.url);
+        if let Some(last) = out.last_mut().filter(|h| h.url == entry.url) {
+            if !entry.title.trim().is_empty() {
+                last.title = entry.title;
+            }
+            last.at_unix = last.at_unix.max(entry.at_unix);
+            continue;
+        }
+        out.push(entry);
+    }
+    out
+}
+
 impl Store {
     pub fn load(dir: PathBuf) -> Self {
         let _ = std::fs::create_dir_all(&dir);
@@ -362,7 +411,19 @@ impl Store {
             &marker,
             &format!("run {}-{}\n{}\n", std::process::id(), now, now),
         );
-        let (session, from_backup, corrupt) = load_session(&dir);
+        let (mut session, from_backup, corrupt) = load_session(&dir);
+        // Data lama yang masih menyimpan host IDN unicode
+        // mentah dikanonisasi jadi xn-- saat dimuat, dan
+        // ganda unicode lawan xn-- untuk URL kanonis yang
+        // sama digabung satu (bookmark: posisi paling awal
+        // dipertahankan; riwayat: hanya kunjungan berurutan
+        // yang digabung, kunjungan terpisah tetap catatan
+        // kunjungan sendiri). Host tidak sah dibiarkan utuh.
+        // Migrasi ini idempoten dan tanpa fetch; berkas di
+        // disk ikut bentuk kanonis pada simpan berikutnya.
+        for tab in &mut session.tabs {
+            tab.url = canonicalize_stored_url(&tab.url);
+        }
         let last_backup_unix = now;
         // parse_settings toleran per entri site_zoom rusak
         // (termasuk token NaN/Infinity), bukan default se-file.
@@ -371,8 +432,12 @@ impl Store {
             .unwrap_or_default();
         Self {
             settings,
-            bookmarks: read_json(&dir.join("bookmarks.json")),
-            history: read_json(&dir.join("history.json")),
+            bookmarks: canonicalize_loaded_bookmarks(read_json(
+                &dir.join("bookmarks.json"),
+            )),
+            history: canonicalize_loaded_history(read_json(
+                &dir.join("history.json"),
+            )),
             reading_list: load_reading_list(&dir.join("reading-list.json")),
             session,
             startup: StartupInfo {
@@ -453,6 +518,10 @@ impl Store {
         if url.starts_with("hampa:") || url.starts_with("about:") || url.starts_with("data:") {
             return;
         }
+        // Host IDN selalu tersimpan kanonis xn--, apa pun
+        // bentuk yang dilaporkan pemanggil.
+        let url = canonicalize_stored_url(url);
+        let url = url.as_str();
         if self.history.last().map(|h| h.url.as_str()) == Some(url) {
             if let Some(last) = self.history.last_mut() {
                 if !title.is_empty() {
@@ -475,6 +544,8 @@ impl Store {
 
     /// Toggle bookmark, true bila sekarang ter-bookmark.
     pub fn toggle_bookmark(&mut self, title: &str, url: &str) -> bool {
+        let url = canonicalize_stored_url(url);
+        let url = url.as_str();
         if let Some(pos) = self.bookmarks.iter().position(|b| b.url == url) {
             self.bookmarks.remove(pos);
             false
@@ -531,6 +602,9 @@ impl Store {
     pub fn import_bookmarks(&mut self, html: &str) -> usize {
         let mut added = 0;
         for (title, url) in parse_bookmark_import(html) {
+            // Impor host IDN unicode disimpan kanonis xn--,
+            // jadi tidak menggandakan bookmark yang sama.
+            let url = canonicalize_stored_url(&url);
             if self.bookmarks.iter().any(|b| bookmark_dedupe_key(&b.url) == bookmark_dedupe_key(&url)) {
                 continue;
             }
@@ -852,6 +926,7 @@ impl Store {
     }
 
     pub fn is_bookmarked(&self, url: &str) -> bool {
+        let url = canonicalize_stored_url(url);
         self.bookmarks.iter().any(|b| b.url == url)
     }
 }
@@ -869,6 +944,68 @@ mod tests {
         s.add_history("Home", "data:text/html;base64,AAAA", 4);
         assert_eq!(s.history.len(), 1);
         assert_eq!(s.history[0].title, "A2");
+    }
+
+    #[test]
+    fn data_lama_idn_unicode_xn_dedupe_saat_dimuat() {
+        let dir =
+            std::env::temp_dir().join(format!("hampa-idn-lama-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Bookmark ganda unicode lawan xn-- URL kanonis
+        // sama: satu entri, posisi awal, judul terisi dari
+        // gandanya. Path beda tetap entri beda, xn-- rusak
+        // dibiarkan utuh dan tidak ikut tergabung.
+        std::fs::write(
+            dir.join("bookmarks.json"),
+            r#"[
+              {"title":"","url":"https://münchen.de/"},
+              {"title":"Kota","url":"https://xn--mnchen-3ya.de/"},
+              {"title":"Artikel","url":"https://münchen.de/artikel"},
+              {"title":"Rusak","url":"https://xn--a.de/"}
+            ]"#,
+        )
+        .unwrap();
+        // Riwayat berurutan unicode lalu xn-- digabung;
+        // kunjungan terpisah sesudah entri lain tetap ada.
+        std::fs::write(
+            dir.join("history.json"),
+            r#"[
+              {"title":"Satu","url":"https://münchen.de/","at_unix":10},
+              {"title":"Dua","url":"https://xn--mnchen-3ya.de/","at_unix":20},
+              {"title":"Lain","url":"https://lain.example/","at_unix":30},
+              {"title":"Tiga","url":"https://münchen.de/","at_unix":40}
+            ]"#,
+        )
+        .unwrap();
+        let s = Store::load(dir.clone());
+        assert_eq!(s.bookmarks.len(), 3);
+        assert_eq!(s.bookmarks[0].title, "Kota");
+        assert_eq!(s.bookmarks[0].url, "https://xn--mnchen-3ya.de/");
+        assert_eq!(s.bookmarks[1].url, "https://xn--mnchen-3ya.de/artikel");
+        assert_eq!(s.bookmarks[2].url, "https://xn--a.de/");
+        assert_eq!(s.history.len(), 3);
+        assert_eq!(s.history[0].title, "Dua");
+        assert_eq!(s.history[0].url, "https://xn--mnchen-3ya.de/");
+        assert_eq!(s.history[0].at_unix, 20);
+        assert_eq!(s.history[2].url, "https://xn--mnchen-3ya.de/");
+        assert_eq!(s.history[2].at_unix, 40);
+        // Idempoten: simpan lalu muat lagi tidak berubah.
+        s.save_bookmarks();
+        s.save_history();
+        let lagi = Store::load(dir.clone());
+        assert_eq!(lagi.bookmarks, s.bookmarks);
+        assert_eq!(lagi.history, s.history);
+        // Jalur simpan baru juga kanonis: toggle/is_bookmarked
+        // dan add_history menerima bentuk unicode.
+        let mut t = Store::default();
+        assert!(t.toggle_bookmark("Kota", "https://münchen.de/"));
+        assert_eq!(t.bookmarks[0].url, "https://xn--mnchen-3ya.de/");
+        assert!(t.is_bookmarked("https://xn--mnchen-3ya.de/"));
+        assert!(t.is_bookmarked("https://münchen.de/"));
+        t.add_history("Kota", "https://münchen.de/", 1);
+        assert_eq!(t.history[0].url, "https://xn--mnchen-3ya.de/");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

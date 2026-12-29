@@ -565,21 +565,26 @@ pub fn validate_bookmark_edit(
     if url.chars().count() > MAX_BOOKMARK_URL_CHARS || !reading_list_url_ok(url) {
         return Err(BookmarkEditError::UrlInvalid);
     }
-    let key = bookmark_dedupe_key(url);
-    if existing
-        .iter()
-        .enumerate()
-        .any(|(i, (_, other))| i != index && bookmark_dedupe_key(other) == key)
-    {
-        return Err(BookmarkEditError::UrlDuplicate);
-    }
     // Skema huruf kecil supaya jalur buka yang hanya
     // mengenal http:// dan https:// huruf kecil tetap
     // membuka alamat ini sebagai alamat, bukan pencarian.
+    // Host IDN unicode yang diketik disimpan kanonis
+    // xn--; host IDN/xn-- tidak sah ditolak, bukan
+    // disimpan mentah.
     let url = match url.split_once("://") {
         Some((scheme, rest)) => format!("{}://{rest}", scheme.to_ascii_lowercase()),
         None => url.to_string(),
     };
+    let url = match canonicalize_typed_http(&url) {
+        Some(canonical) => canonical,
+        None => return Err(BookmarkEditError::UrlInvalid),
+    };
+    let key = bookmark_dedupe_key(&url);
+    if existing.iter().enumerate().any(|(i, (_, other))| {
+        i != index && bookmark_dedupe_key(&canonicalize_stored_url(other)) == key
+    }) {
+        return Err(BookmarkEditError::UrlDuplicate);
+    }
     Ok((title, url))
 }
 
@@ -644,6 +649,25 @@ fn fold_bookmark_search_text(text: &str) -> String {
     out
 }
 
+/// Bentuk lain alamat IDN buat pencarian: URL kanonis
+/// xn-- dicari juga lewat tampilan unicode amannya, URL
+/// unicode mentah data lama dicari juga lewat bentuk
+/// kanonis xn--nya. Kosong bila bukan IDN, jadi saringan
+/// biasa tidak mengalokasi apa-apa.
+fn idn_search_alias(url: &str) -> String {
+    if url
+        .as_bytes()
+        .windows(4)
+        .any(|w| w.eq_ignore_ascii_case(b"xn--"))
+    {
+        display_url(url)
+    } else if !url.is_ascii() {
+        canonicalize_stored_url(url)
+    } else {
+        String::new()
+    }
+}
+
 /// Saring bookmark profil aktif menurut kata kunci, di
 /// memori saja: tiap kata (pisah spasi) harus muncul di
 /// judul, host, atau alamat bookmark yang sama, kata
@@ -677,10 +701,12 @@ pub fn filter_bookmarks(bookmarks: &[(&str, &str)], query: &str) -> Vec<usize> {
             .map(|h| fold_bookmark_search_text(&h))
             .unwrap_or_default();
         let url_fold = fold_bookmark_search_text(url);
+        let alias_fold = fold_bookmark_search_text(&idn_search_alias(url));
         if tokens.iter().all(|t| {
             title_fold.contains(t.as_str())
                 || host_fold.contains(t.as_str())
                 || url_fold.contains(t.as_str())
+                || alias_fold.contains(t.as_str())
         }) {
             out.push(i);
         }
@@ -1012,10 +1038,12 @@ pub fn filter_history(entries: &[(&str, &str)], query: &str) -> HistorySearch {
             .map(|h| fold_bookmark_search_text(&h))
             .unwrap_or_default();
         let url_fold = fold_bookmark_search_text(url);
+        let alias_fold = fold_bookmark_search_text(&idn_search_alias(url));
         if tokens.iter().all(|t| {
             title_fold.contains(t.as_str())
                 || host_fold.contains(t.as_str())
                 || url_fold.contains(t.as_str())
+                || alias_fold.contains(t.as_str())
         }) {
             total += 1;
             if indices.len() < MAX_HISTORY_SEARCH_RESULTS {
@@ -1034,9 +1062,29 @@ pub fn filter_history(entries: &[(&str, &str)], query: &str) -> HistorySearch {
 /// Alamat yang tidak berbentuk skema://host tampil apa
 /// adanya.
 pub fn history_display_title(title: &str, url: &str) -> String {
+    history_display_title_with(title, url, false)
+}
+
+/// history_display_title dengan sakelar selalu-punycode:
+/// host IDN di judul cadangan ikut penjaga homograf yang
+/// sama seperti bilah alamat.
+pub fn history_display_title_with(
+    title: &str,
+    url: &str,
+    always_punycode: bool,
+) -> String {
     if !title.trim().is_empty() {
         return title.to_string();
     }
+    let shown;
+    let url = if strip_prefix_ci(url, "http://").is_some()
+        || strip_prefix_ci(url, "https://").is_some()
+    {
+        shown = display_url_with(url, always_punycode);
+        &shown
+    } else {
+        url
+    };
     let Some((_, rest)) = url.split_once("://") else {
         return url.to_string();
     };
@@ -1275,10 +1323,12 @@ pub fn filter_reading_list(
             .map(|h| fold_bookmark_search_text(&h))
             .unwrap_or_default();
         let url_fold = fold_bookmark_search_text(url);
+        let alias_fold = fold_bookmark_search_text(&idn_search_alias(url));
         if tokens.iter().all(|t| {
             title_fold.contains(t.as_str())
                 || host_fold.contains(t.as_str())
                 || url_fold.contains(t.as_str())
+                || alias_fold.contains(t.as_str())
         }) {
             out.push(i);
         }
@@ -1957,9 +2007,349 @@ fn punycode_adapt(mut delta: i64, num_points: i64, first: bool) -> i64 {
     k + (36 * delta) / (delta + 38)
 }
 
+/// Tampilan host IDN dengan penjaga homograf. Bentuk yang
+/// disimpan, dibuka, dan disalin selalu kanonis xn--;
+/// unicode di sini hanya lapisan tampilan permukaan baca
+/// (bilah alamat, cari tab, panel riwayat/bookmark/bacaan,
+/// saran alamat). Keputusan per label: satu label ragu
+/// tetap xn--, label aman di host yang sama tetap unicode.
+///
+/// Label xn-- hanya ditampilkan unicode bila decode-nya
+/// lolos validasi label yang sama seperti saat diketik,
+/// encode ulangnya persis bentuk kanonisnya, dan hasil
+/// decode huruf kecilnya lolos penjaga homograf:
+/// - campuran Latin dengan aksara lain ditolak, kecuali
+///   Han/Hiragana/Katakana/Hangul (campuran Jepang dan
+///   brand Latin yang sah); campuran aksara lain apa pun
+///   dalam satu label juga ditolak, kecuali kombinasi
+///   Han+Hiragana+Katakana dan Han+Hangul;
+/// - label satu aksara Kiril/Yunani/Armenia yang semua
+///   hurufnya mirip visual huruf Latin tetap xn--;
+/// - emoji/simbol, tanda gabung umum (U+0300..U+036F dan
+///   kerabatnya), karakter tak terlihat/bidi/ZWJ/ZWNJ/
+///   pemilih variasi, aksara yang tidak dikenal tabel
+///   kecil di bawah, dan label RTL berangka tetap xn--.
+/// Angka ASCII dan tanda hubung netral, tidak menyelamatkan
+/// campuran aksara. Ini penjaga tampilan yang sengaja
+/// konservatif, bukan tabel confusable/UTS46/IDNA penuh:
+/// ragu berarti xn--, bukan tebakan unicode.
+///
+/// Host unicode mentah dari data lama diperlakukan sama:
+/// aman tampil unicode huruf kecil, ragu tampil bentuk
+/// kanonis xn-- hasil encode-nya. Label xn-- rusak tidak
+/// pernah ditampilkan sebagai unicode karangan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IdnScript {
+    Latin,
+    Cyrillic,
+    Greek,
+    Armenian,
+    Georgian,
+    Hebrew,
+    Arabic,
+    Syriac,
+    Thaana,
+    Nko,
+    Devanagari,
+    Bengali,
+    Gurmukhi,
+    Gujarati,
+    Oriya,
+    Tamil,
+    Telugu,
+    Kannada,
+    Malayalam,
+    Sinhala,
+    Thai,
+    Lao,
+    Tibetan,
+    Myanmar,
+    Ethiopic,
+    Mongolian,
+    Khmer,
+    Han,
+    Hiragana,
+    Katakana,
+    Hangul,
+}
+
+/// Aksara satu karakter menurut blok Unicode-nya. Tabel
+/// kecil yang disengaja: aksara di luar daftar (mis.
+/// Cherokee dan Coptic yang mirip Latin, jamo Hangul,
+/// halfwidth katakana) menghasilkan None dan labelnya
+/// tetap punycode.
+fn idn_script(c: char) -> Option<IdnScript> {
+    use IdnScript::*;
+    Some(match c as u32 {
+        0x0041..=0x005a | 0x0061..=0x007a | 0x00c0..=0x00ff | 0x0100..=0x024f
+        | 0x1e00..=0x1eff => Latin,
+        0x0370..=0x03ff | 0x1f00..=0x1fff => Greek,
+        0x0400..=0x04ff | 0x0500..=0x052f | 0x1c80..=0x1c8f | 0xa640..=0xa69f => {
+            Cyrillic
+        }
+        0x0530..=0x058f => Armenian,
+        0x0590..=0x05ff => Hebrew,
+        0x0600..=0x06ff | 0x0750..=0x077f | 0x08a0..=0x08ff => Arabic,
+        0x0700..=0x074f => Syriac,
+        0x0780..=0x07bf => Thaana,
+        0x07c0..=0x07ff => Nko,
+        0x0900..=0x097f => Devanagari,
+        0x0980..=0x09ff => Bengali,
+        0x0a00..=0x0a7f => Gurmukhi,
+        0x0a80..=0x0aff => Gujarati,
+        0x0b00..=0x0b7f => Oriya,
+        0x0b80..=0x0bff => Tamil,
+        0x0c00..=0x0c7f => Telugu,
+        0x0c80..=0xcff => Kannada,
+        0x0d00..=0x0d7f => Malayalam,
+        0x0d80..=0x0dff => Sinhala,
+        0x0e00..=0x0e7f => Thai,
+        0x0e80..=0x0eff => Lao,
+        0x0f00..=0x0fff => Tibetan,
+        0x1000..=0x109f => Myanmar,
+        0x10a0..=0x10ff | 0x1c90..=0x1cbf | 0x2d00..=0x2d2f => Georgian,
+        0x1200..=0x137f => Ethiopic,
+        0x1780..=0x17ff => Khmer,
+        0x1800..=0x18af => Mongolian,
+        0x3005 | 0x3007 | 0x3400..=0x4dbf | 0x4e00..=0x9fff | 0xf900..=0xfaff
+        | 0x20000..=0x2fa1f => Han,
+        0x3040..=0x309f => Hiragana,
+        0x30a0..=0x30ff | 0x31f0..=0x31ff => Katakana,
+        0xac00..=0xd7af => Hangul,
+        _ => return None,
+    })
+}
+
+/// Huruf Kiril/Yunani/Armenia huruf kecil yang tampil
+/// mirip huruf Latin. Label satu aksara yang semua
+/// hurufnya dari daftar ini tetap punycode walau tidak
+/// dicampur Latin sama sekali.
+fn idn_latin_lookalike(c: char) -> bool {
+    matches!(
+        c,
+        // Kiril: а е о р с у х ѕ і ј һ
+        '\u{0430}' | '\u{0435}' | '\u{043e}' | '\u{0440}' | '\u{0441}'
+            | '\u{0443}' | '\u{0445}' | '\u{0455}' | '\u{0456}' | '\u{0458}'
+            | '\u{04bb}'
+            // Yunani: α γ ε η ι κ μ ν ο ρ τ υ χ ω ϲ ϳ
+            | '\u{03b1}' | '\u{03b3}' | '\u{03b5}' | '\u{03b7}' | '\u{03b9}'
+            | '\u{03ba}' | '\u{03bc}' | '\u{03bd}' | '\u{03bf}' | '\u{03c1}'
+            | '\u{03c4}' | '\u{03c5}' | '\u{03c7}' | '\u{03c9}' | '\u{03f2}'
+            | '\u{03f3}'
+            // Armenia: ա ե հ ի մ ն ո պ ս տ ր ց օ ֆ
+            | '\u{0561}' | '\u{0565}' | '\u{0570}' | '\u{056b}' | '\u{0574}'
+            | '\u{0576}' | '\u{0578}' | '\u{057a}' | '\u{057d}' | '\u{057f}'
+            | '\u{0580}' | '\u{0581}' | '\u{0585}' | '\u{0586}'
+    )
+}
+
+/// Apakah label unicode huruf kecil aman ditampilkan apa
+/// adanya menurut penjaga homograf di atas.
+fn idn_display_safe(label: &str) -> bool {
+    use IdnScript::*;
+    let mut scripts: Vec<IdnScript> = Vec::new();
+    let mut has_digit = false;
+    let mut letters = 0usize;
+    let mut lookalikes = 0usize;
+    for c in label.chars() {
+        if c.is_ascii() {
+            match c {
+                '0'..='9' => has_digit = true,
+                '-' => {}
+                'a'..='z' => {
+                    letters += 1;
+                    if !scripts.contains(&Latin) {
+                        scripts.push(Latin);
+                    }
+                }
+                // Tanda baca ASCII lain bukan label sah.
+                _ => return false,
+            }
+            continue;
+        }
+        let cp = c as u32;
+        // Tanda gabung umum, tak terlihat, bidi, ZWJ/ZWNJ,
+        // pemilih variasi, private-use, noncharacter, dan
+        // simbol Latin-1 (termasuk µ yang mirip mu Yunani
+        // serta ×/÷) selalu ragu: tetap punycode. Tanda
+        // gabung khas aksara (harakat Arab, titik Ibrani,
+        // tanda vokal Indic) lolos lewat blok aksaranya.
+        if matches!(cp,
+            0x00a0..=0x00bf | 0x00d7 | 0x00f7 | 0x0300..=0x036f
+            | 0x1ab0..=0x1aff | 0x1dc0..=0x1dff | 0x200b..=0x200f
+            | 0x202a..=0x202e | 0x2060..=0x206f | 0x20d0..=0x20ff
+            | 0xfe00..=0xfe0f | 0xfe20..=0xfe2f | 0xfeff
+            | 0xe000..=0xf8ff | 0xe0100..=0xe01ef)
+            || cp & 0xfffe == 0xfffe
+        {
+            return false;
+        }
+        // Hanya huruf, tanda khas aksara, dan angka aksara
+        // yang boleh tampil; emoji/simbol/tanda baca blok
+        // mana pun tetap punycode.
+        let Some(script) = idn_script(c) else {
+            return false;
+        };
+        if c.is_alphabetic() {
+            letters += 1;
+            if idn_latin_lookalike(c) {
+                lookalikes += 1;
+            }
+        } else if c.is_numeric() {
+            has_digit = true;
+        } else if !matches!(cp,
+            0x0483..=0x0489 | 0x0591..=0x05bd | 0x05bf | 0x05c1..=0x05c2
+            | 0x05c4..=0x05c7 | 0x0610..=0x061a | 0x064b..=0x065f
+            | 0x0670 | 0x06d6..=0x06dc | 0x06df..=0x06e4
+            | 0x06e7..=0x06e8 | 0x06ea..=0x06ed | 0x0711
+            | 0x0730..=0x074a            | 0x08d3..=0x0902 | 0x093a | 0x093c | 0x0941..=0x0948
+            | 0x094d | 0x0951..=0x0957 | 0x0962..=0x0963
+            | 0x0981 | 0x09bc | 0x09c1..=0x09c4 | 0x09cd
+            | 0x09e2..=0x09e3 | 0x0a01..=0x0a02 | 0x0a3c
+            | 0x0a41..=0x0a42 | 0x0a47..=0x0a48 | 0x0a4b..=0x0a4d
+            | 0x0a51 | 0x0a70..=0x0a71 | 0x0a75 | 0x0a81..=0x0a82
+            | 0x0abc | 0x0ac1..=0x0ac5 | 0x0ac7..=0x0ac8 | 0x0acd
+            | 0x0ae2..=0x0ae3 | 0x0b01 | 0x0b3c | 0x0b3f
+            | 0x0b41..=0x0b44 | 0x0b4d | 0x0b56 | 0x0b62..=0x0b63
+            | 0x0b82 | 0x0bc0 | 0x0bcd | 0x0c00 | 0x0c3e..=0x0c40
+            | 0x0c46..=0x0c48 | 0x0c4a..=0x0c4d | 0x0c55..=0x0c56
+            | 0x0c62..=0x0c63 | 0x0c81 | 0x0cbc | 0x0cbf | 0x0cc6
+            | 0x0ccc..=0x0ccd | 0x0ce2..=0x0ce3 | 0x0d01
+            | 0x0d41..=0x0d44 | 0x0d4d | 0x0d62..=0x0d63
+            | 0x0dca | 0x0dd2..=0x0dd4 | 0x0dd6 | 0x0e31
+            | 0x0e34..=0x0e3a | 0x0e47..=0x0e4e | 0x0eb1
+            | 0x0eb4..=0x0eb9 | 0x0ebb..=0x0ebc | 0x0ec8..=0x0ecd
+            | 0x0f18..=0x0f19 | 0x0f35 | 0x0f37 | 0x0f39
+            | 0x0f71..=0x0f7e | 0x0f80..=0x0f84 | 0x0f86..=0x0f87
+            | 0x0f8d..=0x0f97 | 0x0f99..=0x0fbc | 0x0fc6
+            | 0x102d..=0x1030 | 0x1032..=0x1037 | 0x1039..=0x103a
+            | 0x103d..=0x103e | 0x1058..=0x1059 | 0x105e..=0x1060
+            | 0x1071..=0x1074 | 0x1082 | 0x1085..=0x1086 | 0x108d
+            | 0x109d | 0x135d..=0x135f | 0x17b4..=0x17b5
+            | 0x17b7..=0x17bd | 0x17c6 | 0x17c9..=0x17d3 | 0x17dd
+            | 0x180b..=0x180d | 0x18a9)
+        {
+            return false;
+        }
+        if !scripts.contains(&script) {
+            scripts.push(script);
+        }
+    }
+    if letters == 0 || scripts.is_empty() {
+        return false;
+    }
+    // Label RTL berangka urutan visualnya mudah menipu
+    // (angka bisa tampak di sisi label yang salah).
+    if has_digit
+        && scripts
+            .iter()
+            .any(|s| matches!(s, Hebrew | Arabic | Syriac | Thaana | Nko))
+    {
+        return false;
+    }
+    // Seluruh label mirip kata Latin: tetap punycode.
+    if scripts.len() == 1
+        && matches!(scripts[0], Cyrillic | Greek | Armenian)
+        && lookalikes == letters
+    {
+        return false;
+    }
+    if scripts.len() == 1 {
+        return true;
+    }
+    // Campuran Jepang yang sah, Han+Hangul, dan Latin
+    // dengan aksara CJK saja yang boleh; campuran lain
+    // (termasuk Latin+Kiril/Yunani/Armenia) tetap xn--.
+    scripts
+        .iter()
+        .all(|s| matches!(s, Han | Hiragana | Katakana | Latin))
+        || scripts
+            .iter()
+            .all(|s| matches!(s, Han | Hangul | Latin))
+}
+
+/// Satu label host buat ditampilkan: unicode hanya bila
+/// lolos penjaga homograf (dan sakelar selalu-punycode
+/// mati), selain itu bentuk kanonis xn--. Label ASCII
+/// biasa dan label xn-- rusak tampil apa adanya.
+fn idn_display_label(label: &str, always_punycode: bool) -> String {
+    if always_punycode {
+        return canonicalize_label(label).unwrap_or_else(|| label.to_string());
+    }
+    if label
+        .get(..4)
+        .is_some_and(|p| p.eq_ignore_ascii_case("xn--"))
+    {
+        let lower = label.to_ascii_lowercase();
+        let Some(suffix) = lower.strip_prefix("xn--") else {
+            return label.to_string();
+        };
+        let Some(decoded) = punycode_decode(suffix) else {
+            return label.to_string();
+        };
+        // Decode wajib sah, bukan ASCII polos, dan encode
+        // ulangnya persis label kanonisnya; selain itu ini
+        // bukan IDN sah dan tidak ditampilkan karangan.
+        if decoded.is_ascii()
+            || !valid_unicode_label(&decoded)
+            || punycode_encode(&decoded)
+                .map(|e| format!("xn--{e}"))
+                .as_deref()
+                != Some(lower.as_str())
+        {
+            return label.to_string();
+        }
+        let display: String = decoded.chars().flat_map(char::to_lowercase).collect();
+        return if idn_display_safe(&display) {
+            display
+        } else {
+            lower
+        };
+    }
+    if label.is_ascii() {
+        return label.to_string();
+    }
+    // Host unicode mentah dari data lama: aturan tampil
+    // yang sama, ragu berarti bentuk kanonis xn--.
+    let display: String = label.chars().flat_map(char::to_lowercase).collect();
+    if valid_unicode_label(&display) && idn_display_safe(&display) {
+        display
+    } else {
+        canonicalize_label(label).unwrap_or_else(|| label.to_string())
+    }
+}
+
+/// URL tersimpan dikanonisasi host IDN-nya jadi xn--
+/// buat data lama (bookmark/riwayat/bacaan/sesi yang
+/// masih menyimpan host unicode mentah). Hanya host
+/// http/https yang disentuh; userinfo, port, path,
+/// query, dan fragment persis apa adanya. Host yang
+/// tidak sah dibiarkan utuh, tidak dirusak dan tidak
+/// digabung paksa.
+pub fn canonicalize_stored_url(url: &str) -> String {
+    if strip_prefix_ci(url, "http://").is_none()
+        && strip_prefix_ci(url, "https://").is_none()
+    {
+        return url.to_string();
+    }
+    match canonicalize_typed_http(url) {
+        Some(canonical) => canonical,
+        None => url.to_string(),
+    }
+}
+
 /// Alamat yang boleh ditampilkan di address bar. Data URL internal
 /// (hasil load_html home) tidak pernah ditampilkan apa adanya.
 pub fn display_url(url: &str) -> String {
+    display_url_with(url, false)
+}
+
+/// display_url dengan sakelar selalu-punycode profil
+/// aktif. Host IDN aman tampil unicode, host ragu tetap
+/// xn-- per label; skema, userinfo, port, path, query,
+/// dan fragment tidak pernah diubah. view-source:
+/// membungkus http/https ikut aturan yang sama.
+pub fn display_url_with(url: &str, always_punycode: bool) -> String {
     let u = url.trim();
     if u.is_empty()
         || matches!(u, "hampa:home" | "hampa://home" | "hampa://beranda" | "about:blank")
@@ -1970,7 +2360,85 @@ pub fn display_url(url: &str) -> String {
     if u.starts_with("data:") {
         return "data:\u{2026}".to_string();
     }
-    u.to_string()
+    if let Some(inner) = strip_prefix_ci(u, "view-source:") {
+        if is_http_url(inner) {
+            return format!("view-source:{}", display_url_with(inner, always_punycode));
+        }
+        return u.to_string();
+    }
+    let Some((scheme, rest)) = u.split_once("://") else {
+        return u.to_string();
+    };
+    if !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")) {
+        return u.to_string();
+    }
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(authority_end);
+    let (userinfo, hostport) = match authority.rsplit_once('@') {
+        Some((user, hp)) => (Some(user), hp),
+        None => (None, authority),
+    };
+    if hostport.starts_with('[') {
+        return u.to_string(); // IPv6 berkurung, bukan IDN
+    }
+    let (host, port) = match hostport.rsplit_once(':') {
+        Some((h, p)) if !h.contains(':') => (h, Some(p)),
+        _ => (hostport, None),
+    };
+    let needs_display = !host.is_ascii()
+        || host
+            .split('.')
+            .any(|l| l.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("xn--")));
+    if !needs_display {
+        return u.to_string();
+    }
+    let (core, trailing_dot) =
+        match host.strip_suffix(['.', '\u{3002}', '\u{ff0e}', '\u{ff61}']) {
+            Some(c) => (c, true),
+            None => (host, false),
+        };
+    if core.is_empty() {
+        return u.to_string();
+    }
+    let mut labels = Vec::new();
+    for label in core.split(['.', '\u{3002}', '\u{ff0e}', '\u{ff61}']) {
+        if label.is_empty() {
+            return u.to_string(); // host rusak, tampil apa adanya
+        }
+        labels.push(idn_display_label(label, always_punycode));
+    }
+    let mut out = String::with_capacity(u.len());
+    out.push_str(scheme);
+    out.push_str("://");
+    if let Some(user) = userinfo {
+        out.push_str(user);
+        out.push('@');
+    }
+    out.push_str(&labels.join("."));
+    if trailing_dot {
+        out.push('.');
+    }
+    if let Some(p) = port {
+        out.push(':');
+        out.push_str(p);
+    }
+    out.push_str(tail);
+    out
+}
+
+/// Label tab yang ditampilkan: judul halaman apa adanya,
+/// kecuali judul cadangan berupa host kanonis (tab baru
+/// dibuka, sesi dipulihkan) ditampilkan lewat penjaga
+/// homograf yang sama seperti bilah alamat, jadi label
+/// tab tidak menampilkan xn-- mentah untuk IDN aman dan
+/// tidak menampilkan unicode ragu.
+pub fn tab_display_title(title: &str, url: &str, always_punycode: bool) -> String {
+    if title.trim().is_empty() || host_of(url).as_deref() == Some(title) {
+        if let Some(host) = host_of(&display_url_with(url, always_punycode)) {
+            return host;
+        }
+    }
+    title.to_string()
 }
 
 /// URL kanonis untuk disimpan di tab/sesi/riwayat: data URL home
@@ -2076,10 +2544,23 @@ fn suggestion_rank(query: &str, title: &str, url: &str) -> Option<u8> {
         .or_else(|| query.strip_prefix("http://"))
         .unwrap_or(query);
     let q_bare = q.strip_prefix("www.").unwrap_or(q);
-    if host.starts_with(q) || host_bare.starts_with(q_bare) {
+    // Host IDN cocok lewat bentuk kanonis xn-- maupun
+    // tampilan unicode amannya, apa pun yang diketik.
+    let alias = idn_search_alias(url);
+    let alias_host = host_of(&alias).unwrap_or_default();
+    let alias_bare = alias_host.strip_prefix("www.").unwrap_or(&alias_host);
+    if host.starts_with(q)
+        || host_bare.starts_with(q_bare)
+        || (!alias_host.is_empty()
+            && (alias_host.starts_with(q) || alias_bare.starts_with(q_bare)))
+    {
         return Some(0);
     }
-    if host.contains(q) || host_bare.contains(q_bare) {
+    if host.contains(q)
+        || host_bare.contains(q_bare)
+        || (!alias_host.is_empty()
+            && (alias_host.contains(q) || alias_bare.contains(q_bare)))
+    {
         return Some(1);
     }
     // Judul baru di-lowercase kalau host tidak cocok, supaya
@@ -2261,6 +2742,8 @@ pub fn filter_open_tabs(
                 .map(|h| fold_bookmark_search_text(&h))
                 .unwrap_or_default();
             let url_fold = fold_bookmark_search_text(url);
+            let alias_fold =
+                fold_bookmark_search_text(&idn_search_alias(url));
             // Judul kosong tampil host+path; bentuk tampil
             // itu ikut dicari supaya yang terlihat persis
             // yang bisa diketik buat menemukannya.
@@ -2270,6 +2753,7 @@ pub fn filter_open_tabs(
                 title_fold.contains(t.as_str())
                     || host_fold.contains(t.as_str())
                     || url_fold.contains(t.as_str())
+                    || alias_fold.contains(t.as_str())
                     || display_fold.contains(t.as_str())
             })
         };
@@ -2670,6 +3154,15 @@ pub struct Settings {
     pub password_autofill: bool,
     /// Mesin pencari address bar: duckduckgo/bing/google/brave.
     pub search_engine: String,
+    /// Selalu tampilkan host IDN sebagai punycode xn-- di
+    /// permukaan baca (bilah alamat, panel, saran), tanpa
+    /// pernah memaksa unicode bila penjaga homograf ragu.
+    /// Bentuk yang disimpan, dibuka, dan disalin selalu
+    /// kanonis xn-- apa pun nilai sakelar ini. Settings
+    /// lama tanpa field ini berarti mati (tampil unicode
+    /// hanya bila lolos penjaga homograf).
+    #[serde(default)]
+    pub always_punycode: bool,
     /// Urutan tampilan panel Bookmark profil ini saja.
     /// Memilih urutan hanya menulis settings.json profil
     /// ini; bookmarks.json dan ekspor tetap urutan
@@ -2716,6 +3209,7 @@ impl Default for Settings {
             extensions: false,
             password_autofill: true,
             search_engine: "duckduckgo".into(),
+            always_punycode: false,
             bookmark_sort: BookmarkSort::Stored,
             disabled_extensions: Vec::new(),
             site_zoom: Vec::new(),
@@ -9030,6 +9524,215 @@ mod tests {
         assert_eq!(display_url("https://example.com/x"), "https://example.com/x");
         assert_eq!(canonical_url(data), HOME_URL);
         assert_eq!(canonical_url("https://example.com"), "https://example.com");
+    }
+
+    #[test]
+    fn display_idn_unicode_hanya_bila_aman_homograf() {
+        // IDN aman tampil unicode; yang disimpan/dibuka
+        // tetap kanonis xn-- (display hanya lapisan baca).
+        for (kanonis, tampil) in [
+            ("https://xn--bcher-kva.de/", "https://bücher.de/"),
+            ("https://xn--mnchen-3ya.de/", "https://münchen.de/"),
+            ("https://xn--caf-dma.fr/", "https://café.fr/"),
+            ("https://xn--fa-hia.de/", "https://faß.de/"),
+            (
+                "https://xn--80adxhks.xn--p1ai/",
+                "https://москва.рф/",
+            ),
+            (
+                "https://xn--e1afmkfd.xn--p1ai/",
+                "https://пример.рф/",
+            ),
+            ("https://xn--jxafb0a0a.gr/", "https://αθήνα.gr/"),
+            ("https://xn--hxakic4aa.gr/", "https://ελλάδα.gr/"),
+            ("https://xn--wgv71a119e.jp/", "https://日本語.jp/"),
+            (
+                "https://xn--r8jz45g.xn--zckzah/",
+                "https://例え.テスト/",
+            ),
+            // Campuran Jepang sah dan brand Latin+CJK.
+            (
+                "https://xn--u8j2ct84octq.jp/",
+                "https://漢字かな.jp/",
+            ),
+            (
+                "https://xn--abc-dm9di64i.jp/",
+                "https://東京abc.jp/",
+            ),
+            (
+                "https://xn--abc-lt8lk11n.kr/",
+                "https://한국abc.kr/",
+            ),
+            // RTL murni tanpa angka, Armenia/Georgia asli,
+            // Indic/Thai dengan tanda khas aksaranya.
+            ("https://xn--mgbh0fb.com/", "https://مثال.com/"),
+            ("https://xn--4dbcd.il/", "https://אבג.il/"),
+            (
+                "https://xn--y9aaa1d0ai1cq.am/",
+                "https://հայաստան.am/",
+            ),
+            (
+                "https://xn--lodamdjuvtg5b.ge/",
+                "https://საქართველო.ge/",
+            ),
+            (
+                "https://xn--j2bd4cyah0f.in/",
+                "https://हिन्दी.in/",
+            ),
+            ("https://xn--o3cw4h.th/", "https://ไทย.th/"),
+            // Angka/tanda hubung netral di label aman,
+            // huruf besar hasil decode ditampilkan kecil,
+            // titik akar dan port/path/query/fragment utuh.
+            (
+                "https://xn--mnchen2-n2a.de:8443/x?y=ü#z",
+                "https://münchen2.de:8443/x?y=ü#z",
+            ),
+            (
+                "https://xn--2-7sbf5ajmv.xn--p1ai./",
+                "https://москва2.рф./",
+            ),
+            ("https://xn--c0adxhks.ru/", "https://москва.ru/"),
+            (
+                "view-source:https://xn--mnchen-3ya.de/",
+                "view-source:https://münchen.de/",
+            ),
+            (
+                "https://user:pass@xn--mnchen-3ya.de/",
+                "https://user:pass@münchen.de/",
+            ),
+        ] {
+            assert_eq!(display_url(kanonis), tampil, "{kanonis}");
+        }
+        // Ragu tetap xn-- persis bentuk kanonisnya:
+        // campuran Latin+Kiril/Yunani, label satu aksara
+        // yang semua hurufnya mirip Latin, emoji/ZWJ,
+        // tanda gabung umum, aksara tak dikenal tabel
+        // (Cherokee mirip Latin), RTL berangka, label
+        // xn-- rusak/ASCII, dan fullwidth.
+        for kanonis in [
+            "https://xn--pypal-4ve.com/", // p + а Kiril + ypal
+            "https://xn--gogle-rce.com/", // g + ο Yunani + ogle
+            "https://xn--80ak9a.ru/",     // асе, semua mirip Latin
+            "https://xn--e1arg.ru/",      // оре, semua mirip Latin
+            "https://xn--mxa2ao.gr/",     // ατο, semua mirip Latin
+            "https://xn--ubbj.am/",       // օր, semua mirip Latin
+            "https://xn--53h.com/",       // emoji kopi
+            "https://xn--1ug1855pcha.com/", // emoji ZWJ
+            "https://xn--cafe-yvc.fr/",   // diakritik terurai
+            "https://xn--g9d0ioc.com/",   // Cherokee
+            "https://xn--2-ymcl5hc.com/", // RTL berangka
+            "https://xn--2-zhcde.il/",    // Ibrani berangka
+            "https://xn--a.de/",          // xn-- rusak
+            "https://xn--abc-.de/",       // decode ASCII polos
+            "https://xn--ph7ccd.com/",    // fullwidth
+            "https://xn--ll-0ea.cat/",    // titik tengah
+        ] {
+            assert_eq!(display_url(kanonis), kanonis, "{kanonis}");
+        }
+        // Per label: label aman unicode, label berbahaya
+        // di host yang sama tetap xn--.
+        assert_eq!(
+            display_url("https://xn--mnchen-3ya.xn--pypal-4ve.com/"),
+            "https://münchen.xn--pypal-4ve.com/"
+        );
+        // Sakelar selalu-punycode: tidak ada unicode,
+        // termasuk host unicode mentah data lama.
+        assert_eq!(
+            display_url_with("https://xn--mnchen-3ya.de/", true),
+            "https://xn--mnchen-3ya.de/"
+        );
+        assert_eq!(
+            display_url_with("https://münchen.de/", true),
+            "https://xn--mnchen-3ya.de/"
+        );
+        // Host unicode mentah data lama: aman tampil
+        // unicode kecil, ragu tampil kanonis xn--.
+        assert_eq!(
+            display_url("https://MÜNCHEN.DE/"),
+            "https://münchen.DE/"
+        );
+        assert_eq!(
+            display_url("https://p\u{0430}ypal.com/"),
+            "https://xn--pypal-4ve.com/"
+        );
+        // Salin alamat tetap kanonis, bukan tampilan.
+        assert_eq!(
+            copyable_address("https://xn--mnchen-3ya.de/"),
+            Some("https://xn--mnchen-3ya.de/")
+        );
+        assert_eq!(
+            canonicalize_stored_url("https://münchen.de/x?y=ü"),
+            "https://xn--mnchen-3ya.de/x?y=ü"
+        );
+        assert_eq!(
+            canonicalize_stored_url("https://xn--a.de/"),
+            "https://xn--a.de/"
+        );
+        // Label tab cadangan host ikut penjaga yang sama;
+        // judul halaman asli tidak disentuh.
+        assert_eq!(
+            tab_display_title(
+                "xn--mnchen-3ya.de",
+                "https://xn--mnchen-3ya.de/",
+                false
+            ),
+            "münchen.de"
+        );
+        assert_eq!(
+            tab_display_title(
+                "xn--pypal-4ve.com",
+                "https://xn--pypal-4ve.com/",
+                false
+            ),
+            "xn--pypal-4ve.com"
+        );
+        assert_eq!(
+            tab_display_title("Judul Asli", "https://xn--mnchen-3ya.de/", false),
+            "Judul Asli"
+        );
+        // Settings lama tanpa sakelar berarti mati;
+        // sakelar menyala terbaca apa adanya.
+        assert!(!parse_settings(r#"{"dark":true}"#).always_punycode);
+        assert!(parse_settings(r#"{"always_punycode":true}"#).always_punycode);
+        // Judul cadangan riwayat host+path ikut tampilan.
+        assert_eq!(
+            history_display_title("", "https://xn--mnchen-3ya.de/artikel"),
+            "münchen.de/artikel"
+        );
+        assert_eq!(
+            history_display_title_with(
+                "",
+                "https://xn--mnchen-3ya.de/artikel",
+                true
+            ),
+            "xn--mnchen-3ya.de/artikel"
+        );
+    }
+
+    #[test]
+    fn cari_idn_cocok_bentuk_unicode_dan_punycode() {
+        let bookmarks = [("Kota", "https://xn--mnchen-3ya.de/")];
+        assert_eq!(filter_bookmarks(&bookmarks, "münchen"), vec![0]);
+        assert_eq!(filter_bookmarks(&bookmarks, "xn--mnchen"), vec![0]);
+        assert_eq!(filter_bookmarks(&bookmarks, "munchen"), vec![0]);
+        let history = [("Kota", "https://xn--mnchen-3ya.de/")];
+        assert_eq!(filter_history(&history, "münchen").indices, vec![0]);
+        assert_eq!(
+            filter_history(&history, "xn--mnchen-3ya").indices,
+            vec![0]
+        );
+        // Saran alamat cocok kedua bentuk, URL hasil tetap
+        // kanonis xn-- buat dibuka.
+        let saran = address_suggestions("münch", &bookmarks, &[], 8);
+        assert_eq!(saran.len(), 1);
+        assert_eq!(saran[0].url, "https://xn--mnchen-3ya.de/");
+        let saran = address_suggestions("xn--mnch", &bookmarks, &[], 8);
+        assert_eq!(saran.len(), 1);
+        // Cari tab: entri tampil unicode, ketikan xn-- dan
+        // unicode sama-sama menemukan.
+        let tabs = [("Kota", "https://münchen.de/")];
+        assert_eq!(filter_open_tabs(&tabs, "xn--mnchen", 50).indices, vec![0]);
+        assert_eq!(filter_open_tabs(&tabs, "münchen", 50).indices, vec![0]);
     }
 
     #[test]

@@ -171,7 +171,12 @@ pub struct TabSnap {
 #[derive(Clone, PartialEq, Eq)]
 pub struct SuggestionSnap {
     pub title: String,
+    /// URL kanonis xn--: yang diisi ke kolom alamat dan
+    /// dibuka saat saran dipilih, dan kunci favicon.
     pub url: String,
+    /// Bentuk tampil label saran (unicode IDN aman atau
+    /// xn-- bila ragu/sakelar selalu-punycode menyala).
+    pub display_url: String,
     pub bookmarked: bool,
     pub favicon: Option<hampa::logic::FaviconPixels>,
 }
@@ -1360,7 +1365,7 @@ unsafe fn draw_suggestion_item(dis: *const DRAWITEMSTRUCT) {
         ),
     }
     SelectObject(dis.hDC, font as _);
-    let label = suggestion_label(&suggestion.title, &suggestion.url, suggestion.bookmarked);
+    let label = suggestion_label(&suggestion.title, &suggestion.display_url, suggestion.bookmarked);
     let text_rect = RECT {
         left: icon.right + s(scale, 8),
         right: dis.rcItem.right - s(scale, 8),
@@ -2970,7 +2975,7 @@ pub fn sync(hwnd_isize: isize, snap: Snap) {
                 for suggestion in &suggestions {
                     let label = suggestion_label(
                         &suggestion.title,
-                        &suggestion.url,
+                        &suggestion.display_url,
                         suggestion.bookmarked,
                     );
                     SendMessageW(list, LB_ADDSTRING, 0, wide(&label).as_ptr() as LPARAM);

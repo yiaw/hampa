@@ -5913,6 +5913,10 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                     suggestion_favicon(&self.favicon_cache, &self.profile, &s.url);
                 suggestions.push(SuggestionSnap {
                     title: s.title,
+                    display_url: display_url_with(
+                        &s.url,
+                        self.store.settings.always_punycode,
+                    ),
                     url: s.url,
                     bookmarked: s.bookmarked,
                     favicon,
@@ -7728,6 +7732,10 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
 
         fn panel_rows(&mut self) -> (String, Vec<(String, String)>) {
             let en = self.store.settings.lang == "en";
+            // Permukaan baca panel ikut penjaga homograf
+            // IDN dan sakelar selalu-punycode profil ini;
+            // URL tersimpan tetap kanonis xn--.
+            let always_punycode = self.store.settings.always_punycode;
             match self.panel {
                 Panel::Bookmarks => {
                     // Baris "Cari bookmark" dan "Urutkan
@@ -7894,7 +7902,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                     }
                     for i in &matched {
                         let b = &self.store.bookmarks[*i];
-                        rows.push((plain(&b.title), plain(&b.url)));
+                        rows.push((plain(&b.title), plain(&display_url_with(&b.url, always_punycode))));
                         rows.push(("Edit".into(), plain(&b.title)));
                         let armed = matches!(
                             &self.bookmark_delete_confirm,
@@ -8071,8 +8079,8 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                         for i in &self.history_continue_indices {
                             let x = &self.store.history[*i];
                             rows.push((
-                                plain(&history_display_title(&x.title, &x.url)),
-                                plain(&x.url),
+                                plain(&history_display_title_with(&x.title, &x.url, always_punycode)),
+                                plain(&display_url_with(&x.url, always_punycode)),
                             ));
                         }
                     }
@@ -8110,8 +8118,8 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                     for i in &hasil.indices {
                         let x = &self.store.history[*i];
                         rows.push((
-                            plain(&history_display_title(&x.title, &x.url)),
-                            plain(&x.url),
+                            plain(&history_display_title_with(&x.title, &x.url, always_punycode)),
+                            plain(&display_url_with(&x.url, always_punycode)),
                         ));
                         let armed = self.history_delete_confirm.as_ref()
                             == Some(&(
@@ -8143,7 +8151,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                                 } else {
                                     "Hapus entri ini".into()
                                 },
-                                plain(&history_display_title(&x.title, &x.url)),
+                                plain(&history_display_title_with(&x.title, &x.url, always_punycode)),
                             )
                         });
                     }
@@ -8586,6 +8594,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                                 } else if en { "Clear cookies, cache and site storage for this profile only (bookmarks and downloads are kept)".into() } else { "Hapus cookie, cache, dan penyimpanan situs profil ini saja (bookmark dan unduhan tetap tersimpan)".into() },
                                 self.store.settings.profile.clone(),
                             ),
+                            (if en { "Always show international addresses as punycode (xn--); off shows Unicode only when the homograph guard is sure" } else { "Selalu tampilkan alamat internasional sebagai punycode (xn--); mati berarti Unicode hanya bila penjaga homograf yakin aman" }.into(), on(s.always_punycode)),
                         ],
                     )
                 }
@@ -8656,7 +8665,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                         .iter()
                         .map(|i| {
                             let t = &self.tabs[*i];
-                            (t.title.clone(), display_url(&t.url))
+                            (t.title.clone(), display_url_with(&t.url, always_punycode))
                         })
                         .collect();
                     let refs: Vec<(&str, &str)> = entries
@@ -8740,7 +8749,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                             let url = &entries[*pos].1;
                             // Judul kosong tampil host+path
                             // (masukan Forseti), pola riwayat.
-                            let main = history_display_title(&t.title, url);
+                            let main = history_display_title_with(&t.title, url, always_punycode);
                             // Penanda di sub-baris sebelum
                             // alamat: aktif, pin, grup, bisu,
                             // tidur. Judul sama dibedakan
@@ -8879,9 +8888,22 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                             authority.rsplit('@').next().unwrap_or(""),
                             128,
                         );
+                        // Info situs tempat memeriksa
+                        // identitas asli: baris utama ikut
+                        // tampilan IDN aman, sub-baris selalu
+                        // menyebut host kanonis xn-- bila
+                        // tampilannya unicode.
+                        let display_origin =
+                            display_url_with(origin, always_punycode);
                         rows.push((
-                            origin.clone(),
-                            if en {
+                            display_origin.clone(),
+                            if display_origin != *origin {
+                                if en {
+                                    format!("Scheme {scheme} · canonical host {host}")
+                                } else {
+                                    format!("Skema {scheme} · host kanonis {host}")
+                                }
+                            } else if en {
                                 format!("Scheme {scheme} · host {host}")
                             } else {
                                 format!("Skema {scheme} · host {host}")
@@ -9387,7 +9409,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                     for i in &matched {
                         let entry = &self.store.reading_list[*i];
                         let display_title =
-                            history_display_title(&entry.title, &entry.url);
+                            history_display_title_with(&entry.title, &entry.url, always_punycode);
                         let status = match (entry.read, en) {
                             (true, true) => "Read",
                             (true, false) => "Sudah dibaca",
@@ -9399,7 +9421,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                             .unwrap_or_default();
                         rows.push((
                             plain(&display_title),
-                            plain(&format!("{status}{date} \u{b7} {}", entry.url)),
+                            plain(&format!("{status}{date} \u{b7} {}", display_url_with(&entry.url, always_punycode))),
                         ));
                         rows.push((
                             if entry.read {
@@ -9421,7 +9443,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                             } else {
                                 "Hapus dari daftar bacaan".into()
                             },
-                            plain(&entry.url),
+                            plain(&display_url_with(&entry.url, always_punycode)),
                         ));
                     }
                     (title, rows)
@@ -9633,6 +9655,12 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                     self.confirm_clear_history = false;
                     return;
                 }
+                // Baris terakhir panel Pengaturan: sakelar
+                // selalu-punycode. Hanya tampilan permukaan
+                // baca yang berubah pada sync berikutnya,
+                // termasuk tab privat; alamat tersimpan dan
+                // yang dibuka tetap kanonis xn--.
+                14 => s.always_punycode = !s.always_punycode,
                 _ => return,
             }
             self.confirm_clear_history = false;
@@ -9692,7 +9720,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                                 .contains(g)
                                 .then(|| group_member_count(&groups_now, g))
                         }),
-                        title: t.title.clone(),
+                        title: tab_display_title(&t.title, &t.url, self.store.settings.always_punycode),
                         kind: t.kind.as_str().to_string(),
                         sleeping: t.view.is_none() && t.url != HOME_URL,
                         left_secs: if t.kind == Kind::SekaliPakai {
@@ -9714,7 +9742,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                     })
                     .collect(),
                 active: active_tampil,
-                url: active_tab.map(|t| display_url(&t.url)).unwrap_or_default(),
+                url: active_tab.map(|t| display_url_with(&t.url, self.store.settings.always_punycode)).unwrap_or_default(),
                 ram_mb: self.ram,
                 ram_limit_mb: self.store.settings.memory_limit_mb,
                 dark: self.store.settings.dark,
