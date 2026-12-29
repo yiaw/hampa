@@ -12,6 +12,67 @@ pub fn profile_slug(name: &str) -> String {
     name.to_ascii_lowercase()
 }
 
+/// Folder data tab sekali pakai yang tertinggal karena Hampa
+/// berhenti tidak normal dibersihkan diam-diam pada mulai
+/// berikutnya, sebelum sesi dipulihkan dan sebelum tab sekali
+/// pakai baru dibuat. Masa tenggang 24 jam melindungi folder
+/// milik instans lain yang mungkin sedang berjalan, dan batas
+/// 20 folder per mulai menjaga jendela pertama tidak tertahan;
+/// sisanya dicoba lagi pada mulai berikutnya. Tanpa dialog,
+/// jendela, proses, atau renderer baru.
+pub const ORPHAN_DISPOSABLE_MIN_AGE_SECS: u64 = 24 * 60 * 60;
+pub const ORPHAN_DISPOSABLE_MAX_PER_START: usize = 20;
+
+/// Nama folder tab sekali pakai persis `sekali-pakai-<id>`
+/// dengan id 1 sampai 10 digit tanpa nol di depan, sama
+/// seperti yang dibuat saat tab sekali pakai dibuka. Nama
+/// lain apa pun, termasuk folder profil normal, tidak cocok.
+pub fn is_disposable_folder_name(name: &str) -> bool {
+    let Some(id) = name.strip_prefix("sekali-pakai-") else {
+        return false;
+    };
+    !id.is_empty()
+        && id.len() <= 10
+        && !id.starts_with('0')
+        && id.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Keputusan layak hapus satu entri anak langsung folder
+/// lokal profil: nama persis pola folder sekali pakai, benar
+/// folder, bukan symlink/junction, dan umur mtime minimal
+/// masa tenggang. Umur tidak diketahui (mtime tidak terbaca
+/// atau di masa depan) berarti tidak dihapus.
+pub fn orphan_disposable_folder_eligible(
+    name: &str,
+    is_dir: bool,
+    is_symlink: bool,
+    age_secs: Option<u64>,
+) -> bool {
+    is_disposable_folder_name(name)
+        && is_dir
+        && !is_symlink
+        && age_secs.is_some_and(|age| age >= ORPHAN_DISPOSABLE_MIN_AGE_SECS)
+}
+
+/// Pilih nama folder yatim yang dicoba dihapus pada mulai ini
+/// dari daftar (nama, folder?, symlink?, umur detik) anak
+/// langsung folder lokal profil, urutan dipertahankan. Entri
+/// tidak layak tidak memakan jatah; paling banyak
+/// ORPHAN_DISPOSABLE_MAX_PER_START nama dikembalikan, sisanya
+/// menunggu mulai berikutnya.
+pub fn select_orphan_disposable_folders(
+    entries: &[(String, bool, bool, Option<u64>)],
+) -> Vec<String> {
+    entries
+        .iter()
+        .filter(|(name, is_dir, is_symlink, age)| {
+            orphan_disposable_folder_eligible(name, *is_dir, *is_symlink, *age)
+        })
+        .take(ORPHAN_DISPOSABLE_MAX_PER_START)
+        .map(|(name, _, _, _)| name.clone())
+        .collect()
+}
+
 /// URL terjemahan halaman lewat Google Translate (auto -> bahasa UI).
 pub fn translate_url(url: &str, lang: &str) -> Option<String> {
     if !(url.starts_with("http://") || url.starts_with("https://")) {
@@ -14347,5 +14408,113 @@ mod tests {
             private_bookmark_saved_label(true),
             "Bookmark saved to your profile."
         );
+    }
+
+    #[test]
+    fn nama_folder_sekali_pakai_persis_pola() {
+        for ok in [
+            "sekali-pakai-1",
+            "sekali-pakai-9",
+            "sekali-pakai-42",
+            "sekali-pakai-1234567890",
+        ] {
+            assert!(is_disposable_folder_name(ok), "{ok}");
+        }
+        for no in [
+            "",
+            "sekali-pakai-",
+            "sekali-pakai-0",
+            "sekali-pakai-01",
+            "sekali-pakai-12345678901",
+            "sekali-pakai--1",
+            "sekali-pakai-1a",
+            "sekali-pakai-1 ",
+            " sekali-pakai-1",
+            "Sekali-pakai-1",
+            "sekali-pakai-١",
+            "WebView2",
+            "profiles",
+            "sekali-pakai",
+        ] {
+            assert!(!is_disposable_folder_name(no), "{no}");
+        }
+    }
+
+    #[test]
+    fn folder_yatim_layak_hanya_folder_tua_bukan_symlink() {
+        let day = ORPHAN_DISPOSABLE_MIN_AGE_SECS;
+        assert!(orphan_disposable_folder_eligible(
+            "sekali-pakai-3",
+            true,
+            false,
+            Some(day)
+        ));
+        assert!(orphan_disposable_folder_eligible(
+            "sekali-pakai-3",
+            true,
+            false,
+            Some(day + 1)
+        ));
+        // Masih dalam masa tenggang: bisa milik instans lain
+        // yang sedang jalan, jangan disentuh.
+        assert!(!orphan_disposable_folder_eligible(
+            "sekali-pakai-3",
+            true,
+            false,
+            Some(day - 1)
+        ));
+        assert!(!orphan_disposable_folder_eligible(
+            "sekali-pakai-3",
+            true,
+            false,
+            Some(0)
+        ));
+        // Umur tidak diketahui atau mtime di masa depan.
+        assert!(!orphan_disposable_folder_eligible(
+            "sekali-pakai-3",
+            true,
+            false,
+            None
+        ));
+        // Symlink/junction dan berkas biasa ditolak walau tua.
+        assert!(!orphan_disposable_folder_eligible(
+            "sekali-pakai-3",
+            true,
+            true,
+            Some(day + 1)
+        ));
+        assert!(!orphan_disposable_folder_eligible(
+            "sekali-pakai-3",
+            false,
+            false,
+            Some(day + 1)
+        ));
+        // Folder profil normal tidak pernah disentuh.
+        assert!(!orphan_disposable_folder_eligible(
+            "WebView2",
+            true,
+            false,
+            Some(day + 1)
+        ));
+    }
+
+    #[test]
+    fn sapuan_folder_yatim_maks_dua_puluh_per_mulai() {
+        let day = ORPHAN_DISPOSABLE_MIN_AGE_SECS;
+        let mut entries: Vec<(String, bool, bool, Option<u64>)> = vec![
+            ("WebView2".into(), true, false, Some(day + 5)),
+            ("sekali-pakai-1".into(), true, false, Some(60)),
+            ("sekali-pakai-2".into(), true, true, Some(day + 5)),
+        ];
+        for id in 10..40 {
+            entries.push((format!("sekali-pakai-{id}"), true, false, Some(day + id)));
+        }
+        let picked = select_orphan_disposable_folders(&entries);
+        // Entri tidak layak tidak memakan jatah; urutan
+        // dipertahankan dan sisanya menunggu mulai berikutnya.
+        assert_eq!(picked.len(), ORPHAN_DISPOSABLE_MAX_PER_START);
+        assert_eq!(picked.first().map(String::as_str), Some("sekali-pakai-10"));
+        assert_eq!(picked.last().map(String::as_str), Some("sekali-pakai-29"));
+        assert!(select_orphan_disposable_folders(&[]).is_empty());
     }
 }

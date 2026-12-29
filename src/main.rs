@@ -363,6 +363,66 @@ mod app {
             .unwrap_or_else(|| PathBuf::from("."));
         base.join("Hampa")
     }
+    /// Sapuan folder yatim tab sekali pakai profil aktif,
+    /// sekali saat mulai sebelum sesi dipulihkan: hanya anak
+    /// langsung folder lokal profil bernama persis pola
+    /// sekali-pakai-<id>, bukan symlink/junction, berumur
+    /// minimal 24 jam, maks 20 folder. Diam-diam tanpa
+    /// dialog/jendela/proses baru; kegagalan satu folder
+    /// diabaikan, tidak menghentikan sisanya dan tidak
+    /// menggagalkan mulai, lalu dicoba lagi mulai berikutnya.
+    fn sweep_orphan_disposable_folders() {
+        let root = profile_local_dir();
+        let Ok(entries) = std::fs::read_dir(&root) else {
+            return;
+        };
+        let now = SystemTime::now();
+        let mut candidates: Vec<(String, bool, bool, Option<u64>)> = Vec::new();
+        for entry in entries.flatten() {
+            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            if !is_disposable_folder_name(&name) {
+                continue;
+            }
+            let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
+                continue;
+            };
+            let age = meta
+                .modified()
+                .ok()
+                .and_then(|mtime| now.duration_since(mtime).ok())
+                .map(|age| age.as_secs());
+            candidates.push((
+                name,
+                meta.file_type().is_dir(),
+                meta.file_type().is_symlink(),
+                age,
+            ));
+        }
+        for name in select_orphan_disposable_folders(&candidates) {
+            let path = root.join(&name);
+            // Periksa ulang tepat sebelum hapus: entri bisa
+            // berubah sejak pemindaian, dan yang berubah jadi
+            // symlink atau folder muda tidak boleh dihapus.
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            let age = meta
+                .modified()
+                .ok()
+                .and_then(|mtime| SystemTime::now().duration_since(mtime).ok())
+                .map(|age| age.as_secs());
+            if orphan_disposable_folder_eligible(
+                &name,
+                meta.file_type().is_dir(),
+                meta.file_type().is_symlink(),
+                age,
+            ) {
+                let _ = std::fs::remove_dir_all(&path);
+            }
+        }
+    }
     fn downloads_dir() -> PathBuf {
         let base = std::env::var_os("USERPROFILE")
             .map(PathBuf::from)
@@ -9766,6 +9826,9 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             let log = local_dir().join("debug.log");
             let _ = std::fs::write(&log, format!("panic: {info}\n"));
         }));
+        // Folder yatim tab sekali pakai dibersihkan sebelum
+        // sesi dipulihkan dan sebelum tab apa pun dibuat.
+        sweep_orphan_disposable_folders();
         let store = Store::load(profile_store_dir());
         let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
         let proxy = event_loop.create_proxy();
