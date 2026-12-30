@@ -8307,6 +8307,39 @@ pub const READER_MAX_SEPARATORS: usize = 300;
 pub const READER_MIN_ASIDE_CHARS: usize = 20;
 pub const READER_MAX_ASIDE_CHARS: usize = 1_000;
 pub const READER_MAX_ASIDES: usize = 50;
+/// Rumus MathML artikel mode baca: math display=block
+/// atau yang berdiri sendiri di alur artikel jadi blok
+/// math dengan label kecil buatan UI "Rumus"/"Formula"
+/// di atas isinya (Pangu/Fengbo/Daikoku); isinya
+/// alttext bila ada, selain itu teks MathML tersanitasi
+/// dengan struktur pangkat/akar/pecahan ditandai kurung
+/// supaya tidak ambigu (Fengbo). Math inline di tengah
+/// kalimat tetap teks sebaris di blok induknya tanpa
+/// label dan tanpa memutus paragraf (Daikoku), dibatasi
+/// READER_MAX_MATH_INLINE_CHARS di script; math di
+/// blockquote/li/dl/tabel/aside dan wadah rata lain
+/// turun jadi teks sebaris induknya sekali, tidak dobel
+/// (Bixia). Tautan dan annotation-xml HTML di dalam
+/// math tidak pernah jadi baris klik atau markup hidup,
+/// teksnya saja sesudah sanitasi (Eir); annotation yang
+/// mengulang rumus tidak ditampilkan dobel, annotation
+/// hanya dipakai bila tidak ada isi rumus lain (Idun).
+/// Math kosong dibuang tanpa blok kosong; math yang
+/// hanya berisi gambar tidak memuat gambar/sumber luar,
+/// tampil alttext-nya atau label UI rumus tidak terbaca
+/// (Idun). Math di dalam lipatan details tertutup
+/// membawa jalur lipatannya seperti blok lain, jadi
+/// tidak bocor sebelum lipatannya dibuka. Pindai math
+/// dibatasi node/kedalaman di script sebelum dirender
+/// (Pangu) dan teks/jumlah bloknya dibatasi host di
+/// sini. Hidup di memori saja bersama dokumennya,
+/// termasuk tab privat dan Sekali Pakai; nol
+/// proses/renderer/unduhan baru dan tanpa shortcut baru.
+pub const READER_MAX_MATH_CHARS: usize = 1_000;
+pub const READER_MAX_MATH_INLINE_CHARS: usize = 200;
+pub const READER_MAX_MATHS: usize = 200;
+pub const READER_MAX_MATH_NODES: usize = 200;
+pub const READER_MAX_MATH_DEPTH: usize = 12;
 
 /// Alasan mode baca tidak tersedia, dari script ekstraksi
 /// (allowlist, divalidasi host) atau keadaan tab. Labelnya
@@ -8408,6 +8441,18 @@ pub struct ReaderBlock {
     /// a sesudahnya dengan host asli dan userinfo
     /// dibuang, mailto:/tel: tetap teks biasa tidak bisa
     /// diklik),
+    /// math (rumus MathML display=block atau berdiri
+    /// sendiri di alur artikel: teksnya alttext atau
+    /// teks MathML tersanitasi, label kecil
+    /// "Rumus"/"Formula"-nya buatan UI di luar isi jadi
+    /// isi halaman tidak bisa menyamar jadi label
+    /// sistem; math inline dan math bersarang di wadah
+    /// rata sudah jadi teks sebaris induknya di script,
+    /// tautan/annotation-xml di dalamnya teks saja tidak
+    /// pernah jadi baris klik, math kosong dibuang, dan
+    /// math hanya-gambar berteks kosong dengan
+    /// image_count 1 tampil berlabel UI rumus tidak
+    /// terbaca tanpa memuat sumber luar),
     /// img (penanda gambar dihilangkan; teks = keterangan
     /// figcaption yang menyatu ke penanda, atau alt bila
     /// keterangan kosong, sudah disanitasi dan dibatasi,
@@ -8423,8 +8468,11 @@ pub struct ReaderBlock {
     pub text: String,
     /// Jumlah gambar yang diwakili penanda img: 1 buat
     /// gambar tunggal, lebih buat satu figure berisi
-    /// banyak gambar yang jadi satu penanda. Jenis blok
-    /// lain selalu 0. Hidup di memori saja bersama
+    /// banyak gambar yang jadi satu penanda. Blok math
+    /// hanya-gambar berteks kosong juga 1 (gambarnya
+    /// tidak pernah dimuat, label tidak terbacanya
+    /// buatan UI). Jenis blok lain selalu 0. Hidup di
+    /// memori saja bersama
     /// dokumen mode baca, tidak pernah ke disk/sesi/
     /// riwayat/log (Skadi).
     pub image_count: usize,
@@ -8982,7 +9030,7 @@ pub fn reader_note_label(number: usize, text: &str, en: bool) -> String {
 /// gambar img, penanda catatan fnref, kutipan blockquote
 /// beserta baris sumber qcite-nya, blok kontak address,
 /// blok table, pemisah tematik hr, blok catatan samping
-/// aside)
+/// aside, blok rumus math)
 /// tidak memutus
 /// kelompoknya. dt baru sesudah dd memulai kelompok
 /// berikutnya. dt tanpa dd sesudahnya dan dd tanpa dt
@@ -8998,7 +9046,7 @@ pub fn reader_note_label(number: usize, text: &str, en: bool) -> String {
 /// dokumennya, termasuk tab privat dan Sekali Pakai.
 pub fn normalize_reader_definition_lists(blocks: &mut [ReaderBlock]) {
     fn lampiran(kind: &str) -> bool {
-        matches!(kind, "a" | "img" | "fnref" | "blockquote" | "qcite" | "address" | "table" | "hr" | "aside")
+        matches!(kind, "a" | "img" | "fnref" | "blockquote" | "qcite" | "address" | "table" | "hr" | "aside" | "math")
     }
     let mut i = 0;
     while i < blocks.len() {
@@ -9190,6 +9238,77 @@ pub fn normalize_reader_asides(blocks: &mut Vec<ReaderBlock>) -> bool {
         }
         count += 1;
         if count > READER_MAX_ASIDES {
+            blocks.remove(idx);
+            truncated = true;
+            continue;
+        }
+        idx += 1;
+    }
+    truncated
+}
+
+/// Label kepala blok rumus MathML: kata buatan UI saja
+/// di barisnya sendiri yang kecil di atas isi, jadi isi
+/// halaman tidak bisa menyamar jadi label sistem dan
+/// labelnya tidak pernah terbaca sebagai isi rumus
+/// (Fengbo).
+pub fn reader_math_label(en: bool) -> &'static str {
+    if en {
+        "Formula"
+    } else {
+        "Rumus"
+    }
+}
+
+/// Label isi blok rumus yang hanya berisi gambar tanpa
+/// alttext/teks terbaca: kata buatan UI saja, gambarnya
+/// tidak pernah dimuat dan sumber luarnya tidak pernah
+/// dihubungi (Idun).
+pub fn reader_math_unreadable_label(en: bool) -> &'static str {
+    if en {
+        "Formula could not be read."
+    } else {
+        "Rumus tidak terbaca."
+    }
+}
+
+/// Potong teks rumus ke READER_MAX_MATH_CHARS dengan
+/// elipsis. Rumus tidak dipotong di batas kata seperti
+/// teks biasa karena satu token rumus panjang tetap
+/// harus terpotong jujur di batasnya (Pangu). Nilai
+/// kedua true bila terpotong.
+fn truncate_reader_math_text(text: &str) -> (String, bool) {
+    if text.chars().count() <= READER_MAX_MATH_CHARS {
+        return (text.to_string(), false);
+    }
+    let cut: String = text
+        .chars()
+        .take(READER_MAX_MATH_CHARS - 1)
+        .collect();
+    (format!("{}…", cut.trim_end()), true)
+}
+
+/// Blok rumus MathML yang diakui panel sesudah semua
+/// batas (payload script tidak dipercaya): math kosong
+/// tanpa penanda hanya-gambar dibuang tanpa blok
+/// kosong, dan jumlah blok rumus dibatasi
+/// READER_MAX_MATHS. Mengembalikan true bila batas
+/// jumlah tercapai.
+pub fn normalize_reader_maths(blocks: &mut Vec<ReaderBlock>) -> bool {
+    let mut truncated = false;
+    let mut count = 0usize;
+    let mut idx = 0;
+    while idx < blocks.len() {
+        if blocks[idx].kind != "math" {
+            idx += 1;
+            continue;
+        }
+        if blocks[idx].text.is_empty() && blocks[idx].image_count == 0 {
+            blocks.remove(idx);
+            continue;
+        }
+        count += 1;
+        if count > READER_MAX_MATHS {
             blocks.remove(idx);
             truncated = true;
             continue;
@@ -9801,6 +9920,16 @@ pub fn normalize_reader_separators(blocks: &mut Vec<ReaderBlock>) -> bool {
 /// yang sama (http/https berhost saja yang bisa diklik,
 /// host asli tampil, userinfo dibuang; mailto:/tel:
 /// tetap teks biasa, tidak membuka aplikasi luar).
+/// Rumus MathML display=block/berdiri sendiri jadi blok
+/// math yang disanitasi dan dibatasi READER_MAX_MATH_CHARS
+/// di host, label kecilnya buatan UI di luar isi; math
+/// inline/bersarang sudah jadi teks sebaris induknya di
+/// script, tautan/annotation-xml di dalamnya teks saja
+/// tidak pernah jadi baris klik, math kosong dibuang,
+/// math hanya-gambar (`n` >= 1, teks kosong) tampil
+/// berlabel UI rumus tidak terbaca tanpa memuat sumber
+/// luar, dan jumlahnya dibatasi READER_MAX_MATHS di
+/// normalize_reader_maths.
 /// Alasan tidak
 /// tersedia dan penanda media aktif allowlist boolean/
 /// enum pendek dari script, bukan teks bebas halaman.
@@ -9849,7 +9978,7 @@ pub fn parse_reader_payload(body: &str) -> Option<(u64, u64, ReaderDoc)> {
                 kind,
                 "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "p" | "li"
                     | "blockquote" | "qcite" | "pre" | "dt" | "dd" | "img" | "a"
-                    | "fnref" | "fn" | "summary" | "address" | "table" | "hr" | "aside"
+                    | "fnref" | "fn" | "summary" | "address" | "table" | "hr" | "aside" | "math"
             ) {
                 continue;
             }
@@ -9859,7 +9988,9 @@ pub fn parse_reader_payload(body: &str) -> Option<(u64, u64, ReaderDoc)> {
             // (label lipatannya buatan UI), table isinya
             // terstruktur di `c`/`rows` dan bentuk ratanya
             // dibangun host, hr memang tanpa teks (garis
-            // pemisahnya dilukis UI); jenis lain wajib teks.
+            // pemisahnya dilukis UI), math hanya-gambar
+            // boleh tanpa teks bila `n` >= 1 (label tidak
+            // terbacanya buatan UI); jenis lain wajib teks.
             let text_raw = raw.get("t").and_then(|t| t.as_str());
             if text_raw.is_none()
                 && kind != "img"
@@ -9867,6 +9998,7 @@ pub fn parse_reader_payload(body: &str) -> Option<(u64, u64, ReaderDoc)> {
                 && kind != "summary"
                 && kind != "table"
                 && kind != "hr"
+                && kind != "math"
             {
                 continue;
             }
@@ -9945,6 +10077,22 @@ pub fn parse_reader_payload(body: &str) -> Option<(u64, u64, ReaderDoc)> {
                 let (clean, _) =
                     sanitize_reader_text(text_raw, 2_000, false);
                 truncate_reader_aside_text(&clean)
+            } else if kind == "math" {
+                // Rumus MathML: sanitasi seperti teks lain
+                // lalu batasi panjangnya di host, label
+                // kecilnya buatan UI di luar isi. Penanda
+                // hanya-gambar `n` dibatasi 1 dan hanya
+                // berarti bila teksnya kosong; gambarnya
+                // tidak pernah dimuat.
+                let claimed = raw
+                    .get("n")
+                    .and_then(|n| n.as_u64())
+                    .map(|n| n as usize)
+                    .unwrap_or(0);
+                image_count = claimed.min(1);
+                let (clean, _) =
+                    sanitize_reader_text(text_raw, 2_000, false);
+                truncate_reader_math_text(&clean)
             } else if kind == "summary" {
                 // Judul lipatan: sanitasi seperti teks lain
                 // lalu batasi panjangnya di host, chevron
@@ -10053,6 +10201,7 @@ pub fn parse_reader_payload(body: &str) -> Option<(u64, u64, ReaderDoc)> {
                 && kind != "fnref"
                 && kind != "summary"
                 && kind != "hr"
+                && !(kind == "math" && image_count > 0)
             {
                 if cut {
                     doc.truncated = true;
@@ -10086,7 +10235,9 @@ pub fn parse_reader_payload(body: &str) -> Option<(u64, u64, ReaderDoc)> {
             // samping aside juga tidak di sini (pengulangan
             // paragraf artikelnya dibuang
             // normalize_reader_asides sesudah semua blok
-            // terkumpul, di posisi mana pun aslinya), dan blok
+            // terkumpul, di posisi mana pun aslinya), rumus
+            // math juga tidak (dua rumus berurutan yang
+            // isinya sama tetap dua rumus), dan blok
             // berteks sama di jalur lipatan berbeda tidak
             // didedupe: isi lipatan tertutup yang teksnya
             // sama dengan blok tampil di luarnya tetap isi
@@ -10102,6 +10253,7 @@ pub fn parse_reader_payload(body: &str) -> Option<(u64, u64, ReaderDoc)> {
                 && kind != "table"
                 && kind != "hr"
                 && kind != "aside"
+                && kind != "math"
                 && doc.blocks.last().is_some_and(|b| {
                     b.text == text
                         && b.fold_path == fold_path
@@ -10182,8 +10334,14 @@ pub fn parse_reader_payload(body: &str) -> Option<(u64, u64, ReaderDoc)> {
     if normalize_reader_asides(&mut doc.blocks) {
         doc.truncated = true;
     }
-    // Lipatan yang isinya tinggal pemisah/catatan samping
-    // yang baru saja dibuang bukan lipatan lagi:
+    // Blok rumus math divalidasi ulang di host sesudah
+    // semua batas: yang kosong tanpa penanda
+    // hanya-gambar dibuang, jumlahnya dibatasi.
+    if normalize_reader_maths(&mut doc.blocks) {
+        doc.truncated = true;
+    }
+    // Lipatan yang isinya tinggal pemisah/catatan samping/
+    // rumus yang baru saja dibuang bukan lipatan lagi:
     // summary-nya turun jadi paragraf biasa, bukan judul
     // yang membuka kosong.
     normalize_reader_folds(&mut doc.blocks);
@@ -10244,8 +10402,8 @@ pub fn reader_link_label(text: &str, url: &str) -> String {
 /// blok paragraf, jadi halaman tabel saja tetap tidak
 /// tersedia. Alt penanda gambar,
 /// teks tautan, atribusi kutipan, judul lipatan
-/// summary, blok kontak address, pemisah hr, dan catatan
-/// samping aside tidak menghitung,
+/// summary, blok kontak address, pemisah hr, catatan
+/// samping aside, dan blok rumus math tidak menghitung,
 /// jadi halaman galeri/menu pendek jujur
 /// tidak tersedia.
 pub fn reader_available(doc: &ReaderDoc) -> bool {
@@ -10262,7 +10420,7 @@ pub fn reader_available(doc: &ReaderDoc) -> bool {
         .filter(|b| {
             !matches!(
                 b.kind.as_str(),
-                "img" | "a" | "fn" | "fnref" | "qcite" | "summary" | "address" | "hr" | "aside"
+                "img" | "a" | "fn" | "fnref" | "qcite" | "summary" | "address" | "hr" | "aside" | "math"
             )
         })
         .map(|b| b.text.chars().count())
@@ -10754,6 +10912,33 @@ pub fn reader_result_current(
 /// catatan samping dibatasi 50 di script sebagai
 /// penghemat payload (host memvalidasi ulang, termasuk
 /// membuang aside yang mengulang paragraf artikel).
+/// Rumus MathML: math display=block atau yang berdiri
+/// sendiri di alur artikel jadi blok math di posisi
+/// dokumennya dengan label kecil buatan UI di panel di
+/// luar isinya, isinya alttext bila ada selain itu teks
+/// MathML tersanitasi dengan tanda kurung struktur
+/// pangkat/akar/pecahan; paragraf yang memuat math blok
+/// dipecah di posisi rumusnya jadi teks sebelum, blok
+/// rumus, teks sesudah tanpa dobel. Math inline di
+/// tengah kalimat tetap teks sebaris di blok induknya
+/// tanpa label dan tanpa memutus paragraf, dan math di
+/// blockquote/li/dl/tabel/aside/heading/summary/caption/
+/// figcaption/pre/address/tautan turun jadi teks sebaris
+/// induknya sekali. Tautan di dalam math tidak pernah
+/// jadi baris klik dan annotation-xml HTML di dalamnya
+/// tidak pernah dirender, teksnya saja; annotation yang
+/// mengulang rumus dilewati dan hanya dipakai bila
+/// tidak ada isi lain. Math kosong dibuang, math
+/// hanya-gambar tidak memuat sumber luar (alttext atau
+/// penanda hanya-gambar buat label UI tidak terbaca),
+/// math bersarang dikonsumsi math terluarnya sekali,
+/// dan pindai satu math dibatasi 200 node/kedalaman 12
+/// sebelum dirender dengan penanda terpotong bila
+/// melewatinya. Math di dalam details tertutup membawa
+/// jalur lipatannya seperti blok lain, jadi tidak bocor
+/// sebelum lipatannya dibuka. Jumlah blok rumus dibatasi
+/// 200 di script sebagai penghemat payload (host
+/// memvalidasi ulang).
 /// Nol proses/renderer/
 /// unduhan baru dan tanpa shortcut baru; hasilnya memori
 /// saja semua tab termasuk privat/Sekali Pakai.
@@ -10846,7 +11031,7 @@ if(det.closest('figure,figcaption,pre,table,tr,td,th,caption,h1,h2,h3,h4,h5,h6,s
 if(!visibleReader(det)||!visibleReader(firstSum))continue;
 if(foldPathOf(det).length>=6)continue;
 foldEls.push(det);foldIds.push(foldEls.length);}
-var els=root.querySelectorAll('h1,h2,h3,h4,h5,h6,p,li,blockquote,pre,figure,img,figcaption,caption,tr,table,dl,details,summary,address,hr,aside');
+var els=root.querySelectorAll('h1,h2,h3,h4,h5,h6,p,li,blockquote,pre,figure,img,figcaption,caption,tr,table,dl,details,summary,address,hr,aside,math');
 var linkCount=0;var currentFoldPath=[];
 function foldKey(path){return path.join(',');}
 function pushLinks(el,dlScope,direct){
@@ -10857,6 +11042,7 @@ if(linkCount>=200)return;var as=el.querySelectorAll('a[href]');var added=0;
 for(var i=0;i<as.length&&added<8&&linkCount<200&&blocks.length<1500;i++){var a=as[i];
 var href='';try{href=a.href||'';}catch(e){}
 if(!/^https?:\/\//i.test(href))continue;
+if(a.closest('math'))continue;
 var aDl=a.closest('dl');
 if(dlScope){if(aDl!==dlScope)continue;
 if(a.closest('figure')&&!el.closest('figure'))continue;}
@@ -10904,6 +11090,7 @@ var allAnchors=root.querySelectorAll('a[href]');
 for(var ai=0;ai<allAnchors.length;ai++){if(++scanned>25000)break;var aa=allAnchors[ai];
 var hrefRaw=aa.getAttribute('href')||'';
 if(hrefRaw.charAt(0)!=='#'||hrefRaw.length<2)continue;
+if(aa.closest('math'))continue;
 if(/(backref|backlink)/.test(classId(aa)))continue;
 var aaSkip=aa.closest(skip);
 var aaAside=aa.closest('aside');
@@ -10949,7 +11136,8 @@ var emittedNotes=[];
 function emitNote(el,frag){if(emittedNotes.indexOf(el)>=0)return true;emittedNotes.push(el);
 currentFoldPath=foldPathOf(el);
 if(blocks.length>=1500){trunc=true;return false;}
-var cl=el.cloneNode(true);var as=cl.querySelectorAll('a[href]');
+var cl=el.cloneNode(true);replaceMathInClone(cl);
+var as=cl.querySelectorAll('a[href]');
 for(var i=0;i<as.length;i++){var h=as[i].getAttribute('href')||'';
 if(h.charAt(0)==='#')as[i].remove();}
 var t=(cl.textContent||'').replace(/\s+/g,' ').trim();if(!t)return true;
@@ -10969,14 +11157,14 @@ out.push(im);}return out;}
 function ownCaptions(fig){var caps=fig.querySelectorAll('figcaption');var out=[];
 for(var i=0;i<caps.length;i++){var cap=caps[i];if(cap.closest('figure')!==fig)continue;
 if(cap.closest(skip)||inJunk(cap,root)||!visibleReader(cap))continue;
-var ct=cap.querySelector('details')?blockText(cap):textOf(cap,false);
+var ct=cap.querySelector('details,math')?blockText(cap):textOf(cap,false);
 if(ct)out.push({el:cap,t:ct});}return out;}
 function blockText(el){var btag=el.tagName.toLowerCase();
 var extra=(btag==='li'||btag==='dt'||btag==='dd')?',blockquote,footer,address':
 (btag==='dl'?',address':'');
 var dets=el.querySelectorAll('details');
-if(!el.querySelector('figure,figcaption,dl'+extra)&&dets.length===0)return textOf(el,false);
-var cl=el.cloneNode(true);
+if(!el.querySelector('figure,figcaption,dl,math'+extra)&&dets.length===0)return textOf(el,false);
+var cl=el.cloneNode(true);replaceMathInClone(cl);
 var rm=cl.querySelectorAll('figure,figcaption,dl'+extra+',script,style,iframe,noscript,svg');
 for(var i=0;i<rm.length;i++)rm[i].remove();
 var cdets=cl.querySelectorAll('details');
@@ -10986,8 +11174,8 @@ var cblks=cl.querySelectorAll('p,li,ul,ol,div,section,article,details,summary,bl
 for(var b2=0;b2<cblks.length;b2++)cblks[b2].insertAdjacentText('beforeend',' ');
 return (cl.textContent||'').replace(/\s+/g,' ').trim();}
 function summaryText(el){
-if(!el.querySelector('details'))return textOf(el,false);
-var cl=el.cloneNode(true);
+if(!el.querySelector('details,math'))return textOf(el,false);
+var cl=el.cloneNode(true);replaceMathInClone(cl);
 var rm=cl.querySelectorAll('script,style,iframe,noscript,svg');
 for(var i=0;i<rm.length;i++)rm[i].remove();
 var cblks=cl.querySelectorAll('p,li,ul,ol,div,section,article,details,summary,blockquote,dt,dd,dl,table,tr,td,th,caption,figcaption,h1,h2,h3,h4,h5,h6,pre');
@@ -10995,7 +11183,10 @@ for(var b2=0;b2<cblks.length;b2++)cblks[b2].insertAdjacentText('beforeend',' ');
 return (cl.textContent||'').replace(/\s+/g,' ').trim();}
 function directText(el){var parts=[];
 for(var i=0;i<el.childNodes.length;i++){var c=el.childNodes[i];
-if(c.nodeType===3)parts.push(c.data);}
+if(c.nodeType===3)parts.push(c.data);
+else if(c.nodeType===1&&c.tagName.toLowerCase()==='math'&&
+!mathDisplayBlock(c)&&!mathStandalone(c))
+parts.push(mathInlineText(c));}
 return parts.join(' ').replace(/\s+/g,' ').trim();}
 function emitTextBlock(kind,t,extra){if(!t&&kind!=='summary')return true;
 if(blocks.length>=1500){trunc=true;return false;}
@@ -11036,6 +11227,7 @@ var disp='';try{var cs=window.getComputedStyle(c);
 if(cs.display==='none'||cs.visibility==='hidden')continue;disp=cs.display||'';}catch(e){}
 if(inJunk(c,el))continue;
 if(t==='br'){parts.push('\n');continue;}
+if(t==='math'){parts.push(' '+mathInlineText(c)+' ');continue;}
 if(t==='details'&&!c.open){var sum=c.firstElementChild;
 if(sum&&sum.tagName.toLowerCase()==='summary')walk(sum);continue;}
 var blocky=/^(p|div|li|dt|dd|tr|td|th|h[1-6]|blockquote|figure|figcaption|dl|details|summary|address|footer|header|nav|aside|section|article|form|dialog|table|ul|ol|pre|hr|button|label)$/.test(t)||
@@ -11064,6 +11256,7 @@ if(c.nodeType===3){parts.push(c.data);continue;}
 if(c.nodeType!==1)continue;
 if(++count>10000){stop=true;trunc=true;break;}
 var t=c.tagName.toLowerCase();
+if(t==='math'){parts.push(' '+mathInlineText(c)+' ');continue;}
 if(t==='script'||t==='style'||t==='iframe'||t==='noscript'||t==='svg'||t==='button'||t==='select'||t==='textarea'||t==='input'||t==='nav'||t==='header'||t==='form'||t==='dialog'||t==='aside'||t==='figure'||t==='figcaption'||t==='dl'||t==='table'||t==='ul'||t==='ol'||t==='details'||t==='summary'||t==='address'||t==='hr'||t==='img'||t==='video'||t==='audio'||t==='canvas'||t==='object'||t==='embed'||t==='fieldset'||t==='pre'||t==='li'||t==='dt'||t==='dd'||t==='section'||t==='article'||/^h[1-6]$/.test(t))continue;
 if(c.hidden||c.getAttribute('aria-hidden')==='true')continue;
 try{var cs=window.getComputedStyle(c);if(cs.display==='none'||cs.visibility==='hidden')continue;}catch(e){}
@@ -11083,15 +11276,17 @@ if(root===document.body&&!el.closest('article,main,[role="main"]'))return false;
 var all=el.querySelectorAll('*');
 if(all.length>200)return false;
 for(var i=0;i<all.length;i++){var t=all[i].tagName.toLowerCase();
+if(all[i].closest('math'))continue;
 if(!/^(p|div|blockquote|cite|footer|span|a|br|strong|em|b|i|u|s|small|sub|sup|abbr|time|code|kbd|samp|mark|wbr|data|dfn|q)$/.test(t))return false;
 var drole=(all[i].getAttribute('role')||'').trim().toLowerCase();
 if(drole==='complementary'||drole==='navigation'||drole==='banner'||drole==='contentinfo'||drole==='dialog'||drole==='search')return false;
 if(inJunk(all[i],el))return false;}
 var text=asideText(el);
 if(text.length<20||text.length>1000)return false;
-var links=el.querySelectorAll('a[href]');var linkText=0;
-if(links.length>8)return false;
-for(var j=0;j<links.length;j++)linkText+=textOf(links[j],false).length;
+var links=el.querySelectorAll('a[href]');var linkText=0;var linkN=0;
+for(var j=0;j<links.length;j++){if(links[j].closest('math'))continue;
+linkN++;linkText+=textOf(links[j],false).length;}
+if(linkN>8)return false;
 if(linkText>text.length*0.5)return false;
 return true;}
 var doneAside=[];
@@ -11102,6 +11297,205 @@ currentFoldPath=foldPathOf(el);
 var t=asideText(el);if(!t)return true;
 if(!emitTextBlock('aside',t))return false;
 prev='';pushLinks(el);pushFnRefs(el);prev='';return true;}
+var mathCount=0;
+function mathClean(t){return t.replace(/\s+/g,' ').trim()
+.replace(/\s+([,.;:!?%\)\]\}])/g,'$1')
+.replace(/([\(\[\{√])\s+/g,'$1')
+.replace(/\s*([\^_])\s*/g,'$1')
+.replace(/\s*\/\s*/g,'/');}
+function mathHidden(el){var n=el;
+while(n&&n.nodeType===1){
+if(n.hidden||n.getAttribute('aria-hidden')==='true')return true;
+var st=(n.getAttribute('style')||'').toLowerCase();
+if(/display\s*:\s*none|visibility\s*:\s*hidden/.test(st))return true;
+n=n.parentElement;}
+return false;}
+function mathVisible(el){
+if(mathHidden(el))return false;
+var n=el;
+while(n&&n!==document.body){
+try{var cs=window.getComputedStyle(n);
+if(cs.display==='none'||cs.visibility==='hidden')return false;}catch(e){}
+n=n.parentElement;}
+return true;}
+function mathData(el){
+if(mathHidden(el))return null;
+var alt=(el.getAttribute('alttext')||'').replace(/\s+/g,' ').trim();
+var hasImg=!!el.querySelector('img');
+if(alt){if(alt.length>2000)trunc=true;return {t:alt.slice(0,2000),img:false};}
+var state={nodes:0,over:false};
+function elKids(n){var out=[];for(var i=0;i<n.childNodes.length;i++)
+if(n.childNodes[i].nodeType===1)out.push(n.childNodes[i]);return out;}
+function render(n,depth){
+if(state.over)return '';
+if(++state.nodes>200){state.over=true;return '';}
+if(depth>12){state.over=true;return '';}
+if(n.nodeType===3)return n.data;
+if(n.nodeType!==1)return '';
+var t=n.tagName.toLowerCase();
+if(t==='annotation'||t==='annotation-xml'||t==='script'||t==='style'||
+t==='iframe'||t==='noscript'||t==='svg'||t==='img'||t==='object'||
+t==='embed'||t==='form'||t==='button'||t==='input'||t==='select'||
+t==='textarea'||t==='mphantom')return '';
+if(t==='mglyph')return n.getAttribute('alt')||'';
+if(t==='mspace')return ' ';
+var cs=elKids(n);
+function part(i){return cs[i]?render(cs[i],depth+1):'';}
+function joined(sep){var ps=[];for(var i=0;i<cs.length;i++){
+var r=render(cs[i],depth+1);if(r&&r.trim())ps.push(r.trim());}
+return ps.join(sep);}
+if(t==='msup'&&cs.length>=2)return part(0)+'^('+part(1)+')';
+if(t==='msub'&&cs.length>=2)return part(0)+'_('+part(1)+')';
+if(t==='msubsup'&&cs.length>=3)
+return part(0)+'_('+part(1)+')^('+part(2)+')';
+if(t==='mfrac'&&cs.length>=2)return '('+part(0)+')/('+part(1)+')';
+if(t==='msqrt')return '√('+joined(' ')+')';
+if(t==='mroot'&&cs.length>=2)
+return '('+part(0)+')^(1/('+part(1)+'))';
+if(t==='mover'&&cs.length>=2)return part(0)+'^('+part(1)+')';
+if(t==='munder'&&cs.length>=2)return part(0)+'_('+part(1)+')';
+if(t==='munderover'&&cs.length>=3)
+return part(0)+'_('+part(1)+')^('+part(2)+')';
+if(t==='mfenced'){var open=n.getAttribute('open');
+var close=n.getAttribute('close');
+var seps=n.getAttribute('separators')||',';
+return (open===null?'(':open)+joined(seps.charAt(0)||',')+
+(close===null?')':close);}
+if(t==='mtable')return joined('; ');
+if(t==='mtr'||t==='mlabeledtr')return joined(' | ');
+if(t==='maction')return part(0);
+var parts=[];
+for(var i=0;i<n.childNodes.length;i++){
+var r2=render(n.childNodes[i],depth+1);
+if(r2)parts.push(r2);}
+return parts.join(' ');}
+var text=mathClean(render(el,0));
+if(state.over){trunc=true;
+if(text)text=text.slice(0,999).trim()+' …';}
+if(!text){
+var anns=el.querySelectorAll('annotation,annotation-xml');
+for(var ai=0;ai<anns.length&&!text;ai++){
+var annParts=[];var annCount=0;
+function annWalk(n,depth){
+if(annCount>200||depth>12)return;
+if(n.nodeType===3){annParts.push(n.data);return;}
+if(n.nodeType!==1)return;
+if(++annCount>200)return;
+var at=n.tagName.toLowerCase();
+if(at==='script'||at==='style'||at==='iframe'||at==='noscript'||
+at==='svg'||at==='img'||at==='object'||at==='embed'||at==='form'||
+at==='button'||at==='input'||at==='select'||at==='textarea'||
+(depth>0&&(at==='annotation'||at==='annotation-xml')))return;
+for(var i=0;i<n.childNodes.length;i++)annWalk(n.childNodes[i],depth+1);
+annParts.push(' ');}
+annWalk(anns[ai],0);
+text=mathClean(annParts.join(' '));}
+if(text.length>2000){text=text.slice(0,2000);trunc=true;}}
+if(!text&&state.over)return {t:'…',img:false};
+if(!text&&hasImg)return {t:'',img:true};
+if(!text)return null;
+if(text.length>2000){text=text.slice(0,2000);trunc=true;}
+return {t:text,img:false};}
+function mathInlineText(el){
+var data=mathData(el);
+if(!data)return '';
+if(!data.t)return '[rumus]';
+if(data.t.length>200)return data.t.slice(0,199).trim()+'…';
+return data.t;}
+function replaceMathInClone(cl){
+var ms=cl.querySelectorAll('math');
+for(var i=0;i<ms.length;i++){
+var m=ms[i];
+if(m.parentElement&&m.parentElement.closest('math'))continue;
+var t=mathInlineText(m);
+if(m.parentNode)m.parentNode.replaceChild(
+document.createTextNode(t?' '+t+' ':' '),m);}}
+function mathDisplayBlock(el){
+return (el.getAttribute('display')||'').trim().toLowerCase()==='block';}
+function onlyMathChildren(par,node){
+for(var i=0;i<par.childNodes.length;i++){
+var c=par.childNodes[i];
+if(c===node)continue;
+if(c.nodeType===3){if(c.data.trim())return false;continue;}
+if(c.nodeType!==1)continue;
+var t=c.tagName.toLowerCase();
+if(t==='br'||t==='math')continue;
+if(/^(p|div|section|article|main|ul|ol|li|blockquote|table|figure|figcaption|details|summary|dl|dt|dd|h[1-6]|pre|hr|aside|address|header|footer|nav|form|dialog)$/.test(t))continue;
+if((c.textContent||'').trim())return false;
+if(c.querySelector('img,math,figure,table,video,audio'))return false;}
+return true;}
+function mathStandalone(el){
+var node=el;
+while(node.parentElement){
+var par=node.parentElement;
+if(!onlyMathChildren(par,node))return false;
+var pt=par.tagName.toLowerCase();
+if(/^(span|font|b|i|em|strong|small|sub|sup)$/.test(pt)){
+node=par;continue;}
+return true;}
+return true;}
+function emitMath(el){
+currentFoldPath=foldPathOf(el);
+if(mathCount>=200){trunc=true;return true;}
+if(blocks.length>=1500){trunc=true;return false;}
+var data=mathData(el);
+if(!data)return true;
+var t=data.t;
+if(total+t.length>200000){t=t.slice(0,200000-total);trunc=true;
+if(t||data.img){var b0={k:'math',t:t};if(data.img&&!t)b0.n=1;
+blocks.push(b0);mathCount++;}prev='';return false;}
+var b={k:'math',t:t};if(data.img&&!t)b.n=1;
+blocks.push(b);mathCount++;total+=t.length;prev='';return true;}
+function mathBlockInP(m,p){
+if(m.parentElement&&m.parentElement.closest('math'))return false;
+if(m.closest('a,button,select,textarea,input,details,summary'))return false;
+if(!mathVisible(m))return false;
+return mathDisplayBlock(m)||mathStandalone(m);}
+function pHasBlockMath(el){
+var ms=el.querySelectorAll('math');
+for(var i=0;i<ms.length;i++)if(mathBlockInP(ms[i],el))return true;
+return false;}
+function emitParagraphWithMath(el){
+var linkText=0;var as=el.querySelectorAll('a');
+for(var i=0;i<as.length;i++){
+if(as[i].closest('math'))continue;
+var aDet=as[i].closest('details');
+if(aDet&&foldIdOf(aDet)&&el.contains(aDet))continue;
+linkText+=textOf(as[i],false).length;}
+if(linkText>blockText(el).length*0.6)return true;
+var segments=[];var cur='';
+function flush(){var t=cur.replace(/\s+/g,' ').trim();
+if(t)segments.push({k:'p',t:t});cur='';}
+function walk(n){
+for(var i=0;i<n.childNodes.length;i++){
+var c=n.childNodes[i];
+if(c.nodeType===3){cur+=c.data;continue;}
+if(c.nodeType!==1)continue;
+var t=c.tagName.toLowerCase();
+if(t==='math'&&!(c.parentElement&&c.parentElement.closest('math'))){
+if(mathBlockInP(c,el)){flush();segments.push({k:'math',el:c});}
+else cur+=' '+mathInlineText(c)+' ';
+continue;}
+if(t==='script'||t==='style'||t==='iframe'||t==='noscript'||
+t==='svg'||t==='button'||t==='select'||t==='textarea'||t==='input'||
+t==='form'||t==='dialog'||t==='nav'||t==='header'||t==='footer'||
+t==='aside'||t==='figure'||t==='figcaption'||t==='dl'||t==='table'||
+t==='details'||t==='summary'||t==='address'||t==='hr'||t==='img'||
+t==='video'||t==='audio'||t==='canvas'||t==='object'||t==='embed')
+continue;
+if(c.hidden||c.getAttribute('aria-hidden')==='true')continue;
+try{var cs=window.getComputedStyle(c);
+if(cs.display==='none'||cs.visibility==='hidden')continue;}catch(e){}
+if(t==='br'){cur+=' ';continue;}
+walk(c);
+if(/^(p|div|li|dt|dd|tr|td|th|blockquote|section|article|ul|ol|pre)$/.test(t))cur+=' ';}}
+walk(el);flush();
+for(var si=0;si<segments.length;si++){
+currentFoldPath=foldPathOf(el);
+if(segments[si].k==='p'){
+if(!emitTextBlock('p',segments[si].t))return false;}
+else if(!emitMath(segments[si].el))return false;}
+pushLinks(el);pushFnRefs(el);prev='';return true;}
 var doneTables=[];
 function tableImgMarker(alt){return alt?'[gambar: '+alt+']':'[gambar]';}
 function tableCellData(cell){var parts=[];var alts=[];var count=0;var stop=false;var hasHr=false;
@@ -11116,6 +11510,7 @@ try{var cs=window.getComputedStyle(c);
 if(cs.display==='none'||cs.visibility==='hidden')continue;}catch(e){}
 if(inJunk(c,cell))continue;
 if(t==='br'){parts.push(' ');continue;}
+if(t==='math'){parts.push(' '+mathInlineText(c)+' ');continue;}
 if(t==='hr'){var hrole=(c.getAttribute('role')||'').toLowerCase();
 if(hrole!=='presentation'&&hrole!=='none')hasHr=true;
 parts.push(' ');continue;}
@@ -11245,6 +11640,7 @@ if(c.nodeType===3){parts.push(c.data);continue;}
 if(c.nodeType!==1)continue;
 if(++count>10000){stop=true;trunc=true;break;}
 var t=c.tagName.toLowerCase();
+if(t==='math'){parts.push(' '+mathInlineText(c)+' ');continue;}
 if(t==='script'||t==='style'||t==='iframe'||t==='noscript'||t==='svg'||t==='button'||t==='select'||t==='textarea'||t==='input'||t==='nav'||t==='header'||t==='aside'||t==='form'||t==='dialog'||t==='footer'||t==='figure'||t==='figcaption'||t==='dl'||t==='blockquote'||t==='address')continue;
 if(t==='details'&&foldIdOf(c))continue;
 if(isQuote&&t==='cite'&&c.parentElement===el)continue;
@@ -11527,6 +11923,14 @@ falts.push((fimgs[fa].getAttribute('alt')||'').slice(0,300));
 blocks.push({k:'img',t:falts.length?falts[0]:'',c:fcap.slice(0,2000),n:fimgs.length,alts:falts});
 for(var fl2=0;fl2<fcaps.length;fl2++){pushLinks(fcaps[fl2].el);pushFnRefs(fcaps[fl2].el);}continue;}
 if((tag==='img'||tag==='figcaption')&&el.closest('figure'))continue;
+if(tag==='math'){
+if(el.parentElement&&el.parentElement.closest('math'))continue;
+if(el.closest('p,li,blockquote,dt,dd,td,th,figcaption,caption,summary,h1,h2,h3,h4,h5,h6,pre,address,a,button,select,textarea,input'))continue;
+if(!mathVisible(el))continue;
+if(mathDisplayBlock(el)||mathStandalone(el)||
+(el.parentElement&&el.parentElement.tagName.toLowerCase()==='figure')){
+if(!emitMath(el))break;}
+continue;}
 var anc=el.parentElement;var nested=false;var quoteNested=false;
 var quoteDecided=false;var depth=0;
 while(anc&&anc!==root){var tn=anc.tagName.toLowerCase();
@@ -11540,6 +11944,9 @@ if(!emitQuote(el))break;continue;}
 if((nested||quoteNested)&&tag!=='img')continue;
 if(tag==='li'&&depth>6)continue;
 if(!visibleReader(el))continue;
+if(tag==='p'&&pHasBlockMath(el)){
+if(!emitParagraphWithMath(el))break;
+continue;}
 if(tag==='img'){var r=el.getBoundingClientRect();
 if(r.width<8&&r.height<8&&!closedDetailsAncestor(el))continue;
 if(el.getAttribute('role')==='presentation')continue;
@@ -11550,12 +11957,16 @@ var kind=tag==='tr'?'pre':(tag==='figcaption'||tag==='caption')?'p':tag;
 var t='';
 if(tag==='tr'){var cells=el.querySelectorAll('th,td');var parts=[];
 for(var ci=0;ci<cells.length;ci++){
-var ct=cells[ci].querySelector('details')?blockText(cells[ci]):textOf(cells[ci],false);
+var ct=cells[ci].querySelector('details,math')?blockText(cells[ci]):textOf(cells[ci],false);
 if(ct)parts.push(ct);}
-t=parts.join(' | ');}else{t=tag==='pre'?textOf(el,true):blockText(el);}
+t=parts.join(' | ');}else if(tag==='pre'&&el.querySelector('math')){
+var pcl=el.cloneNode(true);replaceMathInClone(pcl);
+t=(pcl.textContent||'').trim();}
+else{t=tag==='pre'?textOf(el,true):blockText(el);}
 if(!t||(t===prev&&foldKey(currentFoldPath)===prevFoldKey))continue;
 if(tag==='p'||tag==='li'){var la=el.querySelectorAll('a');var lt=0;
 for(var a=0;a<la.length;a++){
+if(la[a].closest('math'))continue;
 var laDet=la[a].closest('details');
 if(laDet&&foldIdOf(laDet)&&el.contains(laDet))continue;
 var laSum=la[a].closest('summary');
@@ -19179,7 +19590,7 @@ mod tests {
             "doneDl",
             "ancDl",
             "closest('dl')",
-            "querySelector('figure,figcaption,dl'+extra)",
+            "querySelector('figure,figcaption,dl,math'+extra)",
             "caption,dt,dd",
             "pushLinks(el,dl)",
         ] {
@@ -20382,6 +20793,178 @@ mod tests {
             "el.tagName.toLowerCase()==='aside'&&aSkip===el",
             "summary,address,aside,td,th",
             "root===document.body",
+        ] {
+            assert!(script.contains(wajib), "{wajib}");
+        }
+        for terlarang in ["mailto", "tel:"] {
+            assert!(!script.contains(terlarang), "{terlarang}");
+        }
+    }
+
+    #[test]
+    fn mode_baca_math_rumus_label_dan_batas() {
+        // Rumus MathML display=block/berdiri sendiri jadi
+        // blok math: isinya disanitasi host (bidi/kontrol
+        // dibuang), label kecilnya buatan UI di luar isi,
+        // dan tidak ada baris tautan dari dalam rumus.
+        let body = format!(
+            "{{\"cmd\":\"reader\",\"id\":7,\"token\":42,\"title\":\"Judul\",\"blocks\":[\
+             {{\"k\":\"p\",\"t\":\"Pembuka artikel yang cukup panjang buat dibaca.\"}},\
+             {{\"k\":\"math\",\"t\":{}}},\
+             {{\"k\":\"p\",\"t\":\"Penutup artikel yang juga cukup panjang.\"}}]}}",
+            serde_json::to_string("E\u{202e}\u{0007} = m c^(2)").unwrap()
+        );
+        let (_, _, doc) = parse_reader_payload(&body).unwrap();
+        let kinds: Vec<&str> =
+            doc.blocks.iter().map(|b| b.kind.as_str()).collect();
+        assert_eq!(kinds, ["p", "math", "p"]);
+        assert_eq!(doc.blocks[1].text, "E = m c^(2)");
+        assert_eq!(reader_math_label(false), "Rumus");
+        assert_eq!(reader_math_label(true), "Formula");
+        assert_eq!(
+            reader_math_unreadable_label(false),
+            "Rumus tidak terbaca."
+        );
+        assert_eq!(
+            reader_math_unreadable_label(true),
+            "Formula could not be read."
+        );
+        // math kosong tanpa penanda hanya-gambar dibuang
+        // tanpa blok kosong; math hanya-gambar berteks
+        // kosong dipertahankan buat label UI tidak terbaca
+        // dan gambarnya tidak pernah dimuat
+        let body = "{\"cmd\":\"reader\",\"id\":7,\"token\":42,\"title\":\"Judul\",\"blocks\":[\
+            {\"k\":\"p\",\"t\":\"Pembuka artikel yang cukup panjang buat dibaca.\"},\
+            {\"k\":\"math\",\"t\":\"\"},\
+            {\"k\":\"math\"},\
+            {\"k\":\"math\",\"t\":\"\",\"n\":1},\
+            {\"k\":\"p\",\"t\":\"Penutup artikel yang juga cukup panjang.\"}]}";
+        let (_, _, doc) = parse_reader_payload(body).unwrap();
+        let maths: Vec<&ReaderBlock> =
+            doc.blocks.iter().filter(|b| b.kind == "math").collect();
+        assert_eq!(maths.len(), 1);
+        assert!(maths[0].text.is_empty());
+        assert_eq!(maths[0].image_count, 1);
+        // dua rumus berurutan yang isinya sama tetap dua
+        // rumus, tidak didedupe dari teks berurutan
+        let (_, _, doc) = parse_reader_payload(&reader_payload(&[
+            ("p", "Pembuka artikel yang cukup panjang buat dibaca."),
+            ("math", "x + y = z"),
+            ("math", "x + y = z"),
+        ]))
+        .unwrap();
+        assert_eq!(
+            doc.blocks.iter().filter(|b| b.kind == "math").count(),
+            2
+        );
+        // di atas batas panjang dipotong elipsis di host
+        let panjang = "x + ".repeat(400);
+        let (_, _, doc) = parse_reader_payload(&reader_payload(&[
+            ("p", "Pembuka artikel yang cukup panjang buat dibaca."),
+            ("math", panjang.trim()),
+        ]))
+        .unwrap();
+        let math = doc.blocks.iter().find(|b| b.kind == "math").unwrap();
+        assert!(math.text.chars().count() <= READER_MAX_MATH_CHARS);
+        assert!(math.text.ends_with('…'));
+        assert!(doc.truncated);
+        // jumlah blok rumus dibatasi host
+        let mut blocks: Vec<serde_json::Value> = vec![serde_json::json!(
+            {"k": "p", "t": "Pembuka artikel yang cukup panjang buat dibaca."}
+        )];
+        for i in 0..(READER_MAX_MATHS + 5) {
+            blocks.push(serde_json::json!({
+                "k": "math",
+                "t": format!("x{i} + y = z")
+            }));
+        }
+        let body = serde_json::json!({
+            "cmd": "reader", "id": 7, "token": 42,
+            "title": "Judul", "blocks": blocks
+        })
+        .to_string();
+        let (_, _, doc) = parse_reader_payload(&body).unwrap();
+        assert_eq!(
+            doc.blocks.iter().filter(|b| b.kind == "math").count(),
+            READER_MAX_MATHS
+        );
+        assert!(doc.truncated);
+        // blok rumus tidak menghitung ambang ketersediaan
+        let doc_math_saja = ReaderDoc {
+            blocks: vec![
+                ReaderBlock {
+                    kind: "math".into(),
+                    text: "x".repeat(500),
+                    ..Default::default()
+                },
+                ReaderBlock {
+                    kind: "math".into(),
+                    text: "y".repeat(500),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        assert!(!reader_available(&doc_math_saja));
+        // math di jalur lipatan tidak tampil sebelum
+        // dibuka, tampil di posisinya sesudah dibuka
+        let body = "{\"cmd\":\"reader\",\"id\":7,\"token\":42,\"title\":\"Judul\",\"blocks\":[\
+            {\"k\":\"summary\",\"t\":\"Rincian tambahan\",\"fid\":1},\
+            {\"k\":\"math\",\"t\":\"x + y = z\",\"f\":[1]}]}";
+        let (_, _, doc) = parse_reader_payload(body).unwrap();
+        assert_eq!(doc.blocks[1].kind, "math");
+        assert_eq!(doc.blocks[1].fold_path, [1]);
+        assert!(!reader_block_visible(&doc.blocks[1], &[]));
+        assert!(reader_block_visible(&doc.blocks[1], &[1]));
+        // blok rumus di antara dt/dd tidak memutus
+        // kelompok definisinya
+        let (_, _, doc) = parse_reader_payload(&reader_payload(&[
+            ("dt", "Energi"),
+            ("math", "E = m c^(2)"),
+            ("dd", "Kemampuan melakukan usaha atau kerja."),
+        ]))
+        .unwrap();
+        let kinds: Vec<&str> =
+            doc.blocks.iter().map(|b| b.kind.as_str()).collect();
+        assert_eq!(kinds, ["dt", "math", "dd"]);
+    }
+
+    #[test]
+    fn mode_baca_math_script_blok_inline_dan_yang_dibuang() {
+        // Script ekstraksi: math ikut dipindai, yang
+        // display=block/berdiri sendiri jadi blok rumus
+        // berlabel UI, yang inline tetap teks sebaris
+        // induknya, tautan/annotation-xml di dalamnya teks
+        // saja tidak pernah jadi baris klik, math kosong
+        // dibuang, math hanya-gambar tidak memuat sumber
+        // luar, dan pindai satu math dibatasi node/
+        // kedalaman sebelum dirender.
+        let script = reader_extract_script(7, 42);
+        for wajib in [
+            "address,hr,aside,math",
+            "mathData",
+            "mathInlineText",
+            "replaceMathInClone",
+            "mathDisplayBlock",
+            "mathStandalone",
+            "mathVisible",
+            "mathHidden",
+            "emitMath",
+            "emitParagraphWithMath",
+            "pHasBlockMath",
+            "getAttribute('alttext')",
+            "state.nodes>200",
+            "depth>12",
+            "mathCount>=200",
+            "a.closest('math')",
+            "aa.closest('math')",
+            "annotation-xml",
+            "k:'math',t:t",
+            "b0.n=1",
+            "data.t.length>200",
+            "t==='msup'",
+            "t==='mfrac'",
+            "t==='msqrt'",
         ] {
             assert!(script.contains(wajib), "{wajib}");
         }

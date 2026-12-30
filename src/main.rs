@@ -9312,6 +9312,32 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                                 b.text.clone(),
                                 kind_at("aside", depth),
                             ));
+                        } else if b.kind == "math" {
+                            // Rumus MathML display=block/
+                            // berdiri sendiri: label kecil
+                            // buatan UI di barisnya sendiri
+                            // di atas isi, isinya di bawahnya
+                            // menjorok sebaris kolom dengan
+                            // garis kiri yang sama. Rumus
+                            // hanya-gambar berteks kosong
+                            // tampil berlabel UI tidak
+                            // terbaca, gambarnya tidak pernah
+                            // dimuat. Tautan/annotation di
+                            // dalam rumus teks saja, tidak
+                            // pernah jadi baris klik.
+                            rows.push((
+                                reader_math_label(en).into(),
+                                kind_at("mathhead", depth),
+                            ));
+                            rows.push((
+                                if b.text.is_empty() {
+                                    reader_math_unreadable_label(en)
+                                        .into()
+                                } else {
+                                    b.text.clone()
+                                },
+                                kind_at("math", depth),
+                            ));
                         } else if b.kind == "table" {
                             // Tabel data sederhana satu blok
                             // utuh: caption isi halaman di

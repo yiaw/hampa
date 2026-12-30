@@ -1105,6 +1105,10 @@ fn reader_kind_depth(kind: &str) -> (&str, usize) {
 /// asidehead/aside 18px (label kecilnya buatan UI di
 /// baris sendiri di atas isi, isinya sebaris kolom teks
 /// tanpa lebar tetap, garis kiri aksen yang sama),
+/// kepala+isi rumus mathhead/math 18px (label kecilnya
+/// buatan UI di baris sendiri di atas isi rumus, isinya
+/// sebaris kolom teks membungkus tanpa gulir mendatar,
+/// garis kiri aksen yang sama),
 /// pemisah hr 0px (garisnya selebar
 /// kolom teks, hanya menjorok sedalam lipatannya),
 /// entri daftar isi toc0-toc3
@@ -1116,7 +1120,7 @@ fn reader_row_indent(kind: &str, scale: f64) -> i32 {
         "dd" => s(scale, 24),
         "li" | "blockquote" | "a" | "fnref" | "fn" | "summary"
         | "address" | "addresshead" | "tablecaption" | "tablerow"
-        | "tablehead" | "aside" | "asidehead" => s(scale, 18),
+        | "tablehead" | "aside" | "asidehead" | "math" | "mathhead" => s(scale, 18),
         "toc1" => s(scale, 14),
         "toc2" => s(scale, 28),
         "toc3" => s(scale, 42),
@@ -1128,6 +1132,7 @@ fn reader_row_indent(kind: &str, scale: f64) -> i32 {
 /// qcite rapat 6px menempel kutipannya, isi blok kontak
 /// address rapat 6px menempel label kepalanya, isi
 /// catatan samping aside rapat 6px menempel label
+/// kecilnya, isi rumus math rapat 6px menempel label
 /// kecilnya, baris tabel tablerow/tablehead rapat 6px
 /// menempel caption dan baris sebelumnya jadi satu tabel
 /// utuh, baris
@@ -1138,6 +1143,7 @@ fn reader_row_gap(kind: &str, scale: f64) -> i32 {
     if kind == "qcite"
         || kind == "address"
         || kind == "aside"
+        || kind == "math"
         || kind == "tablerow"
         || kind == "tablehead"
     {
@@ -1209,6 +1215,14 @@ fn reader_active_toc_row(
 /// dari isi halaman; tautan di dalamnya baris a
 /// tersendiri, mailto/tel tetap teks biasa tidak bisa
 /// diklik),
+/// mathhead label kecil (14px) rumus MathML buatan UI
+/// aksen di barisnya sendiri di atas isi dan math isinya
+/// menjorok sebaris kolom teks membungkus bergaris kiri
+/// yang sama, jarak tegaknya rapat ke labelnya (label
+/// buatan UI, isi halaman tidak bisa menirunya; rumus
+/// hanya-gambar berlabel UI tidak terbaca tanpa memuat
+/// sumber luar, tautan/annotation di dalam rumus teks
+/// saja tidak bisa diklik),
 /// tablecaption caption tabel isi halaman di atas
 /// tabelnya lebih kecil (14px) dan redup rata kiri
 /// menjorok bergaris kiri yang sama, bukan label sistem,
@@ -1271,7 +1285,7 @@ unsafe fn paint_reader(hdc: HDC, w: i32, h: i32, sh: &Shared, p: &Palette) {
                 || base_kind == "tablehead"
             {
                 sh.font_reader_bold
-            } else if base_kind == "tablecaption" || base_kind == "asidehead" {
+            } else if base_kind == "tablecaption" || base_kind == "asidehead" || base_kind == "mathhead" {
                 sh.font
             } else {
                 sh.font_reader
@@ -1332,7 +1346,7 @@ unsafe fn paint_reader(hdc: HDC, w: i32, h: i32, sh: &Shared, p: &Palette) {
                     || base_kind == "tablehead"
                 {
                     sh.font_reader_bold
-                } else if base_kind == "tablecaption" || base_kind == "asidehead" {
+                } else if base_kind == "tablecaption" || base_kind == "asidehead" || base_kind == "mathhead" {
                     sh.font
                 } else if base_kind == "a" || base_kind == "fnref" || toc_entry {
                     sh.font_reader_link
@@ -1357,6 +1371,8 @@ unsafe fn paint_reader(hdc: HDC, w: i32, h: i32, sh: &Shared, p: &Palette) {
                 || base_kind == "addresshead"
                 || base_kind == "aside"
                 || base_kind == "asidehead"
+                || base_kind == "math"
+                || base_kind == "mathhead"
                 || base_kind == "tablecaption"
                 || base_kind == "tablerow"
                 || base_kind == "tablehead"
@@ -1384,7 +1400,7 @@ unsafe fn paint_reader(hdc: HDC, w: i32, h: i32, sh: &Shared, p: &Palette) {
             let color = match base_kind {
                 "h2" | "h3" | "h4" | "h5" | "h6" | "a" | "tochead" | "toc0"
                 | "toc1" | "toc2" | "toc3" | "fnref" | "notehead"
-                | "summary" | "addresshead" | "asidehead" => p.accent,
+                | "summary" | "addresshead" | "asidehead" | "mathhead" => p.accent,
                 "blockquote" | "qcite" | "pre" | "note" | "tablecaption" | "aside" => p.muted,
                 _ => p.fg,
             };
