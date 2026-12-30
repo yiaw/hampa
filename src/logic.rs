@@ -8248,6 +8248,35 @@ pub const READER_MAX_TABLE_CELL_CHARS: usize = 1_000;
 /// tidak pernah dimuat.
 pub const READER_MAX_TABLE_CELL_IMAGES: usize = 4;
 pub const READER_MAX_TABLE_CELL_IMAGE_ALT_CHARS: usize = 120;
+/// Pemisah tematik hr artikel mode baca: hr jadi blok
+/// hr berteks selalu kosong di posisi dokumennya, panel
+/// melukisnya sebagai garis pemisah visual buatan UI
+/// selebar kolom teksnya (Pangu/Daikoku), bukan teks
+/// tanda hubung atau label dari halaman. Atribut hr di
+/// halaman (title, aria-label, class, id, style, dan
+/// sejenisnya) tidak pernah dibaca script apalagi jadi
+/// label sistem, dan teks titipan payload hr dibuang
+/// host. Hr berurutan diringkas jadi satu pemisah, hr di
+/// awal/akhir dokumen atau di awal/akhir isi satu
+/// lipatan dibuang karena tidak memisahkan apa pun
+/// (Fengbo), dan jumlah pemisah yang dipertahankan
+/// dibatasi supaya halaman penuh hr tidak membengkakkan
+/// panel. Hr di dalam lipatan details tertutup membawa
+/// jalur lipatannya seperti blok lain, jadi tidak bocor
+/// sebelum lipatannya dibuka dan tampil di posisinya
+/// sesudah dibuka tanpa dobel (Bixia); hr tidak pernah
+/// masuk daftar isi atau daftar catatan (Idun). Hr di
+/// nav/footer/header/aside/form/dialog, junk, atau
+/// ber-role presentation/none, dan hr di dalam
+/// heading/summary/caption/figcaption/pre/address/
+/// tabel yang rata sebagai teks wadahnya dilewati; hr di
+/// sel tabel kompleks ikut posisi baris tabelnya yang
+/// turun jadi paragraf, dan hr di sekitar tabel/layout
+/// tetap di posisi dokumennya (Eir). Hidup di memori
+/// saja bersama dokumennya, termasuk tab privat dan
+/// Sekali Pakai; nol proses/renderer/unduhan baru dan
+/// tanpa shortcut baru.
+pub const READER_MAX_SEPARATORS: usize = 300;
 
 /// Alasan mode baca tidak tersedia, dari script ekstraksi
 /// (allowlist, divalidasi host) atau keadaan tab. Labelnya
@@ -8330,6 +8359,12 @@ pub struct ReaderBlock {
     /// baris a sesudahnya dengan host asli dan userinfo
     /// dibuang, mailto:/tel: tetap teks sel biasa, gambar
     /// di sel penanda teks ringkas tanpa unduhan),
+    /// hr (pemisah tematik: teksnya selalu kosong karena
+    /// garis pemisahnya dilukis UI selebar kolom teks,
+    /// atribut halaman tidak pernah jadi label; yang
+    /// berurutan diringkas satu dan yang di awal/akhir
+    /// dokumen atau isi lipatan dibuang host, lihat
+    /// normalize_reader_separators),
     /// img (penanda gambar dihilangkan; teks = keterangan
     /// figcaption yang menyatu ke penanda, atau alt bila
     /// keterangan kosong, sudah disanitasi dan dibatasi,
@@ -8835,8 +8870,12 @@ fn truncate_reader_quote_cite(text: &str) -> (String, bool) {
 /// sebelumnya, termasuk sesudah blok lain) diturunkan
 /// jadi paragraf biasa, teksnya tetap tampil polos
 /// tersanitasi tapi tidak pernah tampil sebagai sumber
-/// kutipan. Mengembalikan true bila penggabungan
-/// memotong teks melewati batas atribusi.
+/// kutipan. Pemisah hr titipan di antara kutipan dan
+/// atribusi-nya tidak memutus pasangan itu: atribusi
+/// digeser ke persis sesudah kutipannya dan pemisahnya
+/// tetap sesudah baris sumbernya. Mengembalikan true
+/// bila penggabungan memotong teks melewati batas
+/// atribusi.
 pub fn normalize_reader_quote_citations(
     blocks: &mut Vec<ReaderBlock>,
 ) -> bool {
@@ -8846,6 +8885,22 @@ pub fn normalize_reader_quote_citations(
         if blocks[i].kind != "qcite" {
             i += 1;
             continue;
+        }
+        if i > 0 && blocks[i - 1].kind == "hr" {
+            // Atribusi persis sesudah kutipannya, pemisah
+            // tematiknya sesudah baris sumber.
+            let mut k = i;
+            while k > 0 && blocks[k - 1].kind == "hr" {
+                k -= 1;
+            }
+            if k > 0
+                && matches!(blocks[k - 1].kind.as_str(), "blockquote" | "qcite")
+            {
+                let qcite = blocks.remove(i);
+                blocks.insert(k, qcite);
+                i = k;
+                continue;
+            }
         }
         if i > 0 && blocks[i - 1].kind == "qcite" {
             // Baris sumber kedua sesudah kutipan yang sama:
@@ -8883,7 +8938,7 @@ pub fn reader_note_label(number: usize, text: &str, en: bool) -> String {
 /// lampiran sesudah istilah/definisi (tautan a, penanda
 /// gambar img, penanda catatan fnref, kutipan blockquote
 /// beserta baris sumber qcite-nya, blok kontak address,
-/// blok table)
+/// blok table, pemisah tematik hr)
 /// tidak memutus
 /// kelompoknya. dt baru sesudah dd memulai kelompok
 /// berikutnya. dt tanpa dd sesudahnya dan dd tanpa dt
@@ -8899,7 +8954,7 @@ pub fn reader_note_label(number: usize, text: &str, en: bool) -> String {
 /// dokumennya, termasuk tab privat dan Sekali Pakai.
 pub fn normalize_reader_definition_lists(blocks: &mut [ReaderBlock]) {
     fn lampiran(kind: &str) -> bool {
-        matches!(kind, "a" | "img" | "fnref" | "blockquote" | "qcite" | "address" | "table")
+        matches!(kind, "a" | "img" | "fnref" | "blockquote" | "qcite" | "address" | "table" | "hr")
     }
     let mut i = 0;
     while i < blocks.len() {
@@ -9423,6 +9478,102 @@ pub fn reader_block_visible(block: &ReaderBlock, open_folds: &[usize]) -> bool {
         .all(|id| open_folds.contains(id))
 }
 
+/// Pemisah tematik hr yang diakui panel, divalidasi
+/// ulang di host (payload script tidak dipercaya):
+/// teks dan field lain blok hr selalu dikosongkan jadi
+/// atribut/teks titipan halaman tidak pernah jadi label
+/// sistem, garisnya dilukis UI selebar kolom teks
+/// (Pangu/Daikoku). Hr berurutan diringkas jadi satu
+/// pemisah, yang dipertahankan yang jalur lipatannya
+/// paling dangkal supaya pemisah sesudah details tetap
+/// tampil saat lipatannya tertutup dan tetap satu saat
+/// dibuka (Fengbo). Hr yang tidak memisahkan dua blok
+/// isi pada jalur lipatan yang sama dibuang: hr di
+/// awal/akhir dokumen, hr pertama/terakhir di dalam isi
+/// satu lipatan (judul lipatannya sendiri sudah jadi
+/// pemisah visualnya), dan hr yatim tanpa isi di salah
+/// satu sisinya pada jalur itu. Jumlah pemisah yang
+/// dipertahankan dibatasi READER_MAX_SEPARATORS,
+/// selebihnya dibuang dengan penanda terpotong. Hr
+/// tidak pernah masuk daftar isi atau daftar catatan
+/// karena kedua daftar itu hanya dibangun dari heading
+/// dan penanda/isi catatan (Idun). Mengembalikan true
+/// bila batas jumlah pemisah tercapai.
+pub fn normalize_reader_separators(blocks: &mut Vec<ReaderBlock>) -> bool {
+    for b in blocks.iter_mut() {
+        if b.kind == "hr" {
+            b.text.clear();
+            b.image_count = 0;
+            b.url.clear();
+            b.note_id.clear();
+            b.fold_id = 0;
+            b.fold_open = false;
+            b.table_caption.clear();
+            b.table_rows.clear();
+        }
+    }
+    // Berurutan jadi satu, jalur lipatan terdangkal yang
+    // dipertahankan di posisi rentangnya.
+    let mut i = 0;
+    while i < blocks.len() {
+        if blocks[i].kind != "hr" {
+            i += 1;
+            continue;
+        }
+        let mut j = i + 1;
+        let mut keep = i;
+        while j < blocks.len() && blocks[j].kind == "hr" {
+            if blocks[j].fold_path.len() < blocks[keep].fold_path.len() {
+                keep = j;
+            }
+            j += 1;
+        }
+        if j > i + 1 {
+            let kept = blocks[keep].clone();
+            blocks.splice(i..j, [kept]);
+        }
+        i += 1;
+    }
+    // Awal/akhir dokumen dan awal/akhir isi lipatan:
+    // wajib ada blok isi sebelum dan sesudahnya pada
+    // jalur lipatan yang sama persis.
+    let mut idx = 0;
+    while idx < blocks.len() {
+        if blocks[idx].kind != "hr" {
+            idx += 1;
+            continue;
+        }
+        let path = blocks[idx].fold_path.clone();
+        let before = blocks[..idx]
+            .iter()
+            .any(|b| b.kind != "hr" && b.fold_path == path);
+        let after = blocks[idx + 1..]
+            .iter()
+            .any(|b| b.kind != "hr" && b.fold_path == path);
+        if before && after {
+            idx += 1;
+        } else {
+            blocks.remove(idx);
+        }
+    }
+    // Batas jumlah pemisah yang dipertahankan.
+    let mut truncated = false;
+    let mut count = 0usize;
+    let mut idx = 0;
+    while idx < blocks.len() {
+        if blocks[idx].kind == "hr" {
+            count += 1;
+            if count > READER_MAX_SEPARATORS {
+                blocks.remove(idx);
+                truncated = true;
+                continue;
+            }
+        }
+        idx += 1;
+    }
+    truncated
+}
+
 /// Parse + validasi payload IPC mode baca dari halaman.
 /// Ukuran diperiksa sebelum parse. Semua teks disanitasi
 /// dan dibatasi di host (batas script tidak dipercaya):
@@ -9490,6 +9641,16 @@ pub fn reader_block_visible(block: &ReaderBlock, open_folds: &[usize]) -> bool {
 /// yang sama (http/https berhost saja yang bisa diklik,
 /// host asli tampil, userinfo dibuang; mailto:/tel:
 /// tetap teks sel biasa, tidak membuka aplikasi luar).
+/// Pemisah tematik hr jadi blok hr berteks selalu kosong
+/// di posisi dokumennya: teks/atribut titipan payload
+/// dibuang host dan garisnya dilukis UI selebar kolom
+/// teks, bukan label halaman; yang berurutan diringkas
+/// satu, yang di awal/akhir dokumen atau isi lipatan
+/// dibuang, dan jumlahnya dibatasi di
+/// normalize_reader_separators. Hr di dalam lipatan
+/// tertutup membawa jalur lipatannya jadi tidak bocor
+/// sebelum dibuka, dan hr tidak masuk daftar isi atau
+/// daftar catatan.
 /// Alasan tidak
 /// tersedia dan penanda media aktif allowlist boolean/
 /// enum pendek dari script, bukan teks bebas halaman.
@@ -9538,7 +9699,7 @@ pub fn parse_reader_payload(body: &str) -> Option<(u64, u64, ReaderDoc)> {
                 kind,
                 "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "p" | "li"
                     | "blockquote" | "qcite" | "pre" | "dt" | "dd" | "img" | "a"
-                    | "fnref" | "fn" | "summary" | "address" | "table"
+                    | "fnref" | "fn" | "summary" | "address" | "table" | "hr"
             ) {
                 continue;
             }
@@ -9547,13 +9708,15 @@ pub fn parse_reader_payload(body: &str) -> Option<(u64, u64, ReaderDoc)> {
             // (labelnya buatan UI), summary boleh kosong
             // (label lipatannya buatan UI), table isinya
             // terstruktur di `c`/`rows` dan bentuk ratanya
-            // dibangun host; jenis lain wajib teks.
+            // dibangun host, hr memang tanpa teks (garis
+            // pemisahnya dilukis UI); jenis lain wajib teks.
             let text_raw = raw.get("t").and_then(|t| t.as_str());
             if text_raw.is_none()
                 && kind != "img"
                 && kind != "fnref"
                 && kind != "summary"
                 && kind != "table"
+                && kind != "hr"
             {
                 continue;
             }
@@ -9632,10 +9795,13 @@ pub fn parse_reader_payload(body: &str) -> Option<(u64, u64, ReaderDoc)> {
                 let (clean, _) =
                     sanitize_reader_text(text_raw, 2_000, false);
                 truncate_reader_summary(&clean)
-            } else if kind == "fnref" {
-                // Teks label penanda dari halaman dibuang:
-                // yang tampil label buatan UI, pasangan dari
-                // fragment targetnya saja.
+            } else if kind == "fnref" || kind == "hr" {
+                // Teks label penanda dan teks/atribut
+                // titipan pemisah dari halaman dibuang:
+                // penanda tampil berlabel buatan UI dengan
+                // pasangan dari fragment targetnya saja,
+                // pemisah tampil sebagai garis buatan UI
+                // tanpa label apa pun.
                 (String::new(), false)
             } else {
                 let max_chars = if kind == "a" {
@@ -9729,6 +9895,7 @@ pub fn parse_reader_payload(body: &str) -> Option<(u64, u64, ReaderDoc)> {
                 && kind != "img"
                 && kind != "fnref"
                 && kind != "summary"
+                && kind != "hr"
             {
                 if cut {
                     doc.truncated = true;
@@ -9756,7 +9923,9 @@ pub fn parse_reader_payload(body: &str) -> Option<(u64, u64, ReaderDoc)> {
             // address juga tidak (dua kontak berurutan yang
             // isinya sama tetap dua blok kontak), blok
             // table juga tidak (dua tabel berurutan yang
-            // isinya sama tetap dua tabel), dan blok
+            // isinya sama tetap dua tabel), pemisah hr
+            // juga tidak (teksnya selalu kosong, ringkasnya
+            // di normalize_reader_separators), dan blok
             // berteks sama di jalur lipatan berbeda tidak
             // didedupe: isi lipatan tertutup yang teksnya
             // sama dengan blok tampil di luarnya tetap isi
@@ -9770,6 +9939,7 @@ pub fn parse_reader_payload(body: &str) -> Option<(u64, u64, ReaderDoc)> {
                 && kind != "summary"
                 && kind != "address"
                 && kind != "table"
+                && kind != "hr"
                 && doc.blocks.last().is_some_and(|b| {
                     b.text == text
                         && b.fold_path == fold_path
@@ -9836,6 +10006,17 @@ pub fn parse_reader_payload(body: &str) -> Option<(u64, u64, ReaderDoc)> {
     // batas: summary kembar/tanpa isi jadi paragraf
     // biasa, jalur ke lipatan yang belum ada dibuang.
     normalize_reader_folds(&mut doc.blocks);
+    // Pemisah hr diringkas/dibuang di host sesudah jalur
+    // lipatannya sah: berurutan jadi satu terdangkal,
+    // awal/akhir dokumen dan isi lipatan dibuang,
+    // jumlahnya dibatasi.
+    if normalize_reader_separators(&mut doc.blocks) {
+        doc.truncated = true;
+    }
+    // Lipatan yang isinya tinggal pemisah yang baru saja
+    // dibuang bukan lipatan lagi: summary-nya turun jadi
+    // paragraf biasa, bukan judul yang membuka kosong.
+    normalize_reader_folds(&mut doc.blocks);
     Some((id, token, doc))
 }
 
@@ -9893,7 +10074,8 @@ pub fn reader_link_label(text: &str, url: &str) -> String {
 /// blok paragraf, jadi halaman tabel saja tetap tidak
 /// tersedia. Alt penanda gambar,
 /// teks tautan, atribusi kutipan, judul lipatan
-/// summary, dan blok kontak address tidak menghitung,
+/// summary, blok kontak address, dan pemisah hr tidak
+/// menghitung,
 /// jadi halaman galeri/menu pendek jujur
 /// tidak tersedia.
 pub fn reader_available(doc: &ReaderDoc) -> bool {
@@ -9910,7 +10092,7 @@ pub fn reader_available(doc: &ReaderDoc) -> bool {
         .filter(|b| {
             !matches!(
                 b.kind.as_str(),
-                "img" | "a" | "fn" | "fnref" | "qcite" | "summary" | "address"
+                "img" | "a" | "fn" | "fnref" | "qcite" | "summary" | "address" | "hr"
             )
         })
         .map(|b| b.text.chars().count())
@@ -10354,6 +10536,27 @@ pub fn reader_result_current(
 /// jalur lipatannya seperti blok lain, jadi tidak bocor
 /// dan tidak dobel sebelum lipatannya dibuka; details
 /// tertutup di dalam sel hanya summary-nya yang rata.
+/// Pemisah tematik hr artikel jadi blok hr berteks
+/// kosong di posisi dokumennya (termasuk di dalam li,
+/// blockquote, dan dt/dd atau anak langsung dl tanpa
+/// memutus kelompok definisinya, dan di sekitar tabel/
+/// layout tetap posisinya); atribut hr halaman tidak
+/// pernah dibaca, garisnya dilukis UI selebar kolom
+/// teks, bukan teks tanda hubung dari halaman. Hr
+/// berurutan pada jalur lipatan yang sama dan hr di
+/// awal hasil diringkas di script sebagai penghemat
+/// payload, host memvalidasi ulang ringkas awal/akhir
+/// dokumen dan isi lipatan serta batas jumlahnya. Hr di
+/// nav/footer/header/aside/form/dialog/junk, hr
+/// ber-role presentation/none atau tersembunyi, dan hr
+/// di dalam heading/summary/caption/figcaption/pre/
+/// address/figure/tautan dilewati; hr di sel/caption
+/// tabel kompleks ikut posisi baris/caption tabelnya
+/// yang turun jadi paragraf, bukan blok lepas dobel.
+/// Hr di dalam details tertutup membawa jalur
+/// lipatannya seperti blok lain, jadi tidak bocor ke
+/// panel/daftar isi/daftar catatan sebelum lipatannya
+/// dibuka dan tampil di posisinya sesudah dibuka.
 /// Nol proses/renderer/
 /// unduhan baru dan tanpa shortcut baru; hasilnya memori
 /// saja semua tab termasuk privat/Sekali Pakai.
@@ -10445,7 +10648,7 @@ if(det.closest('figure,figcaption,pre,table,tr,td,th,caption,h1,h2,h3,h4,h5,h6,s
 if(!visibleReader(det)||!visibleReader(firstSum))continue;
 if(foldPathOf(det).length>=6)continue;
 foldEls.push(det);foldIds.push(foldEls.length);}
-var els=root.querySelectorAll('h1,h2,h3,h4,h5,h6,p,li,blockquote,pre,figure,img,figcaption,caption,tr,table,dl,details,summary,address');
+var els=root.querySelectorAll('h1,h2,h3,h4,h5,h6,p,li,blockquote,pre,figure,img,figcaption,caption,tr,table,dl,details,summary,address,hr');
 var linkCount=0;var currentFoldPath=[];
 function foldKey(path){return path.join(',');}
 function pushLinks(el,dlScope,direct){
@@ -10598,6 +10801,16 @@ if(t||kind==='summary')blocks.push(b);prev='';return false;}
 blocks.push(b);total+=t.length;
 if(kind==='p'||kind==='li')paras++;
 prev=t;prevFoldKey=foldKey(currentFoldPath);return true;}
+var separatorCount=0;
+function emitSeparator(el){
+currentFoldPath=foldPathOf(el);
+if(blocks.length>=1500){trunc=true;return false;}
+if(separatorCount>=300){trunc=true;return true;}
+if(blocks.length===0)return true;
+var last=blocks[blocks.length-1];
+if(last.k==='hr'&&foldKey(last.f||[])===foldKey(currentFoldPath))
+return true;
+blocks.push({k:'hr',t:''});separatorCount++;prev='';return true;}
 var doneAddress=[];var deferredAddress=[];var dlDepth=0;
 function addressSimple(el){var all=el.querySelectorAll('*');
 if(all.length>200)return false;
@@ -10641,7 +10854,7 @@ if(!emitTextBlock(simple?'address':'p',t))return false;
 prev='';pushLinks(el);pushFnRefs(el);prev='';return true;}
 var doneTables=[];
 function tableImgMarker(alt){return alt?'[gambar: '+alt+']':'[gambar]';}
-function tableCellData(cell){var parts=[];var alts=[];var count=0;var stop=false;
+function tableCellData(cell){var parts=[];var alts=[];var count=0;var stop=false;var hasHr=false;
 function walk(n){for(var i=0;i<n.childNodes.length&&!stop;i++){var c=n.childNodes[i];
 if(c.nodeType===3){parts.push(c.data);continue;}
 if(c.nodeType!==1)continue;
@@ -10653,6 +10866,9 @@ try{var cs=window.getComputedStyle(c);
 if(cs.display==='none'||cs.visibility==='hidden')continue;}catch(e){}
 if(inJunk(c,cell))continue;
 if(t==='br'){parts.push(' ');continue;}
+if(t==='hr'){var hrole=(c.getAttribute('role')||'').toLowerCase();
+if(hrole!=='presentation'&&hrole!=='none')hasHr=true;
+parts.push(' ');continue;}
 if(t==='img'){if(imgOk(c)&&alts.length<8)
 alts.push((c.getAttribute('alt')||'').replace(/\s+/g,' ').trim().slice(0,160));continue;}
 if(t==='details'&&!c.open){var sum=c.firstElementChild;
@@ -10662,14 +10878,14 @@ if(/^(p|div|li|dt|dd|tr|td|th|caption|figcaption|h[1-6]|blockquote|figure|dl|det
 walk(cell);
 var text=parts.join(' ').replace(/\s+/g,' ').trim();
 if(text.length>20000){text=text.slice(0,20000);trunc=true;}
-return {t:text,alts:alts};}
+return {t:text,alts:alts,hr:hasHr};}
 function emitTable(tbl){
 doneTables.push(tbl);
 currentFoldPath=foldPathOf(tbl);
 var captionEl=tbl.caption&&tbl.caption.parentElement===tbl?tbl.caption:null;
-var captionText='';
+var captionText='';var captionHr=false;
 if(captionEl&&!inJunk(captionEl,tbl)&&visibleReader(captionEl)){
-var capData=tableCellData(captionEl);captionText=capData.t;
+var capData=tableCellData(captionEl);captionText=capData.t;captionHr=!!capData.hr;
 for(var ca=0;ca<capData.alts.length;ca++)
 captionText=(captionText?captionText+' ':'')+tableImgMarker(capData.alts[ca]);}
 if(captionText.length>1000){captionText=captionText.slice(0,1000);trunc=true;}
@@ -10715,7 +10931,9 @@ for(var ai=0;ai<data.alts.length;ai++){
 var altRoom=Math.max(0,budget);
 if(data.alts[ai].length>altRoom){data.alts[ai]=data.alts[ai].slice(0,altRoom);trunc=true;}
 budget-=data.alts[ai].length;}}
-rowData.cells.push({t:data.t,h:header,s:scope,alts:data.alts});
+var cellOut={t:data.t,h:header,s:scope,alts:data.alts};
+if(data.hr)cellOut.hr=true;
+rowData.cells.push(cellOut);
 cellTotal++;totalTextLen+=data.t.length;
 if(data.t||data.alts.length)anyContent=true;
 if(simple&&!hasHeader&&!captionText){
@@ -10747,16 +10965,18 @@ if(captionEl)pushLinks(captionEl);
 for(var pi=0;pi<rowsData.length;pi++)pushLinks(rowEls[pi]);
 pushFnRefs(tbl);prev='';return true;}}
 if(captionText&&!emitTextBlock('p',captionText))return false;
+if(captionHr&&!emitSeparator(tbl))return false;
 for(var bi=0;bi<rowsData.length;bi++){
-var rowParts=[];var rowAny=false;
+var rowParts=[];var rowAny=false;var rowHr=false;
 for(var bj=0;bj<rowsData[bi].cells.length;bj++){
 var bc=rowsData[bi].cells[bj];var cellText=bc.t;
+if(bc.hr)rowHr=true;
 for(var ba=0;ba<bc.alts.length;ba++)
 cellText=(cellText?cellText+' ':'')+tableImgMarker(bc.alts[ba]);
 if(cellText)rowAny=true;
 rowParts.push(cellText||'—');}
-if(!rowAny)continue;
-if(!emitTextBlock('p',rowParts.join(' | ')))return false;}
+if(rowAny&&!emitTextBlock('p',rowParts.join(' | ')))return false;
+if(rowHr&&!emitSeparator(tbl))return false;}
 prev='';
 if(captionEl)pushLinks(captionEl);
 for(var qi=0;qi<rowsData.length;qi++)pushLinks(rowEls[qi]);
@@ -10815,7 +11035,7 @@ blocks.push({k:'qcite',t:cite});total+=cite.length;}
 pushLinks(el,dlScope);pushFnRefs(el);return true;}
 var doneDl=[];
 function emitDlAttachments(el,dl){
-var media=el.querySelectorAll('figure,img,blockquote,address');
+var media=el.querySelectorAll('figure,img,blockquote,address,hr');
 for(var i=0;i<media.length;i++){var m=media[i];var mt=m.tagName.toLowerCase();
 if(m.closest('dl')!==dl)continue;
 var mDet=m.closest('details');
@@ -10828,6 +11048,12 @@ if(mt==='address'){
 if(m.closest('figcaption,caption,pre,tr,td,th,summary,h1,h2,h3,h4,h5,h6'))continue;
 if(!visibleReader(m))continue;
 deferredAddress.push(m);continue;}
+if(mt==='hr'){
+if(m.closest('figure,figcaption,pre,table,tr,td,th,caption,h1,h2,h3,h4,h5,h6,summary,address,a'))continue;
+var mrole=(m.getAttribute('role')||'').toLowerCase();
+if(mrole==='presentation'||mrole==='none')continue;
+if(!visibleReader(m))continue;
+if(!emitSeparator(m))return false;continue;}
 if(blocks.length>=1500){trunc=true;return false;}
 if(mt==='figure'){var fimgs=ownImgs(m);var fcaps=ownCaptions(m);var fparts=[];
 for(var fi=0;fi<fcaps.length;fi++)fparts.push(fcaps[fi].t);
@@ -10867,10 +11093,10 @@ function emitDlInner(dl){
 doneDl.push(dl);currentFoldPath=foldPathOf(dl);
 var items=[];var kids=dl.children;
 for(var i=0;i<kids.length;i++){var k=kids[i];var kt=k.tagName.toLowerCase();
-if(kt==='dt'||kt==='dd'||kt==='p')items.push(k);
+if(kt==='dt'||kt==='dd'||kt==='p'||kt==='hr')items.push(k);
 else if(kt==='div'){var sub=k.children;
 for(var s2=0;s2<sub.length;s2++){var st=sub[s2].tagName.toLowerCase();
-if(st==='dt'||st==='dd'||st==='p')items.push(sub[s2]);}}}
+if(st==='dt'||st==='dd'||st==='p'||st==='hr')items.push(sub[s2]);}}}
 var entries=[];
 for(var a=0;a<items.length;a++){var it=items[a];
 if(it.closest(skip)||inJunk(it,root)||!visibleReader(it))continue;
@@ -10878,6 +11104,10 @@ var noteIdx=-1;
 for(var n2=0;n2<noteEls.length;n2++){
 if(noteEls[n2]===it||noteEls[n2].contains(it)){noteIdx=n2;break;}}
 if(noteIdx>=0){entries.push({el:it,kind:'fn',t:'',note:noteIdx});continue;}
+if(it.tagName.toLowerCase()==='hr'){
+var irole=(it.getAttribute('role')||'').toLowerCase();
+if(irole==='presentation'||irole==='none')continue;
+entries.push({el:it,kind:'hr',t:'',note:-1});continue;}
 var t=blockText(it);
 if(!t&&!it.querySelector('dl,figure,img,blockquote,address'))continue;
 entries.push({el:it,kind:t?it.tagName.toLowerCase():'p',t:t,note:-1});}
@@ -10896,6 +11126,7 @@ function closeGroup(){
 if(!(hasDt&&hasDd)){for(var g=0;g<group.length;g++)group[g].kind='p';}
 group=[];hasDt=false;hasDd=false;}
 for(var e=0;e<entries.length;e++){var en=entries[e];
+if(en.kind==='hr')continue;
 if(en.kind==='fn'||en.kind==='p'){closeGroup();continue;}
 if(en.kind==='dt'&&hasDd)closeGroup();
 if(en.kind==='dt')hasDt=true;else hasDd=true;
@@ -10905,6 +11136,9 @@ for(var e2=0;e2<entries.length;e2++){var en2=entries[e2];
 currentFoldPath=foldPathOf(dl);
 if(en2.kind==='fn'){
 if(!emitNote(noteEls[en2.note],noteFrags[en2.note])){prev='';return false;}
+continue;}
+if(en2.kind==='hr'){
+if(!emitSeparator(en2.el)){prev='';return false;}
 continue;}
 if(en2.t){
 if(blocks.length>=1500){trunc=true;prev='';return false;}
@@ -10974,6 +11208,17 @@ while(bn&&bn!==ancDl){
 if(bn.tagName.toLowerCase()==='details'&&foldIdOf(bn)){betweenFold=true;break;}
 bn=bn.parentElement;}
 if(!betweenFold)continue;}
+if(tag==='hr'){
+if(el.closest('figure,figcaption,pre,table,tr,td,th,caption,h1,h2,h3,h4,h5,h6,summary,address,a,button,select,textarea,input'))continue;
+var hrole=(el.getAttribute('role')||'').toLowerCase();
+if(hrole==='presentation'||hrole==='none')continue;
+if(!visibleReader(el))continue;
+var hdepth=0;var hanc=el.parentElement;
+while(hanc&&hanc!==root){var htn=hanc.tagName.toLowerCase();
+if(htn==='ul'||htn==='ol')hdepth++;hanc=hanc.parentElement;}
+if(hdepth>6)continue;
+if(!emitSeparator(el))break;
+continue;}
 if(tag==='details'){
 if(foldIdOf(el))continue;
 if(el.closest('figure,figcaption,pre,tr,td,th,caption,h1,h2,h3,h4,h5,h6,summary,li,blockquote,dt,dd'))continue;
@@ -19484,6 +19729,229 @@ mod tests {
             assert!(script.contains(wajib), "{wajib}");
         }
         for terlarang in ["mailto", "tel:"] {
+            assert!(!script.contains(terlarang), "{terlarang}");
+        }
+    }
+
+    #[test]
+    fn mode_baca_hr_pemisah_visual_tanpa_label_halaman() {
+        // Hr jadi blok pemisah berteks selalu kosong di
+        // posisi dokumennya: teks/atribut titipan payload
+        // dibuang host, yang berurutan diringkas satu,
+        // yang di awal/akhir dibuang, dan paragraf berteks
+        // sama di dua sisi pemisah tidak didedupe.
+        let body = serde_json::json!({
+            "cmd": "reader", "id": 7, "token": 42, "title": "Judul",
+            "blocks": [
+                {"k": "hr", "t": "--- awal ---"},
+                {"k": "p", "t": "Bagian pertama."},
+                {"k": "hr", "t": "--- Sistem ---",
+                 "title": "Label jahat", "aria-label": "Sistem",
+                 "class": "separator", "id": "hr1",
+                 "style": "color:red"},
+                {"k": "hr"},
+                {"k": "hr", "t": "***"},
+                {"k": "p", "t": "Bagian pertama."},
+                {"k": "h2", "t": "Bab dua"},
+                {"k": "hr"},
+                {"k": "p", "t": "Bagian kedua."},
+                {"k": "hr"}
+            ]
+        })
+        .to_string();
+        let (_, _, doc) = parse_reader_payload(&body).unwrap();
+        let kinds: Vec<&str> =
+            doc.blocks.iter().map(|b| b.kind.as_str()).collect();
+        assert_eq!(kinds, ["p", "hr", "p", "h2", "hr", "p"]);
+        for b in doc.blocks.iter().filter(|b| b.kind == "hr") {
+            assert_eq!(b.text, "");
+            assert_eq!(b.url, "");
+            assert_eq!(b.note_id, "");
+            assert_eq!(b.image_count, 0);
+            assert!(b.table_rows.is_empty());
+        }
+        // hr tidak masuk daftar isi: hanya heading h2-h6,
+        // dan ambang daftar isi tidak terbantu pemisah
+        let body = serde_json::json!({
+            "cmd": "reader", "id": 7, "token": 42, "title": "Judul",
+            "blocks": [
+                {"k": "h2", "t": "Satu"}, {"k": "hr"},
+                {"k": "h2", "t": "Dua"}, {"k": "hr"},
+                {"k": "h2", "t": "Tiga"}, {"k": "hr"},
+                {"k": "h2", "t": "Empat"},
+                {"k": "p", "t": "Isi sesudah heading."}
+            ]
+        })
+        .to_string();
+        let (_, _, doc) = parse_reader_payload(&body).unwrap();
+        let toc = reader_toc_entries(&doc);
+        assert_eq!(toc.len(), 4);
+        assert!(toc.iter().all(|e| doc.blocks[e.block_index].kind == "h2"));
+        // hr tidak masuk daftar catatan dan tidak memutus
+        // pasangan penanda-catatan
+        let body = serde_json::json!({
+            "cmd": "reader", "id": 7, "token": 42, "title": "Judul",
+            "blocks": [
+                {"k": "p", "t": "Klaim dengan catatan."},
+                {"k": "fnref", "id": "cat1"},
+                {"k": "hr"},
+                {"k": "p", "t": "Paragraf berikutnya."},
+                {"k": "fn", "t": "Isi catatan.", "id": "cat1"}
+            ]
+        })
+        .to_string();
+        let (_, _, doc) = parse_reader_payload(&body).unwrap();
+        let notes = reader_notes(&doc);
+        assert_eq!(notes.len(), 1);
+        assert_eq!(doc.blocks[notes[0].note_block_index].kind, "fn");
+        // hr di antara dt/dd tidak memutus kelompok
+        // definisi, hr di antara kutipan dan atribusinya
+        // tidak memutus baris sumbernya
+        let body = serde_json::json!({
+            "cmd": "reader", "id": 7, "token": 42, "title": "Judul",
+            "blocks": [
+                {"k": "dt", "t": "Beras"},
+                {"k": "hr"},
+                {"k": "dd", "t": "Bahan pokok."},
+                {"k": "blockquote", "t": "Kutipan."},
+                {"k": "hr"},
+                {"k": "qcite", "t": "Ani"},
+                {"k": "p", "t": "Penutup."}
+            ]
+        })
+        .to_string();
+        let (_, _, doc) = parse_reader_payload(&body).unwrap();
+        let kinds: Vec<&str> =
+            doc.blocks.iter().map(|b| b.kind.as_str()).collect();
+        assert_eq!(
+            kinds,
+            ["dt", "hr", "dd", "blockquote", "qcite", "hr", "p"]
+        );
+        // pemisah bukan blok paragraf dan tidak menghitung
+        // total ketersediaan
+        let body = serde_json::json!({
+            "cmd": "reader", "id": 7, "token": 42, "title": "Judul",
+            "blocks": [
+                {"k": "p", "t": "a".repeat(150)},
+                {"k": "hr"},
+                {"k": "p", "t": "b".repeat(150)},
+                {"k": "hr"},
+                {"k": "p", "t": "c".repeat(99)}
+            ]
+        })
+        .to_string();
+        let (_, _, doc) = parse_reader_payload(&body).unwrap();
+        assert!(!reader_available(&doc));
+    }
+
+    #[test]
+    fn mode_baca_hr_lipatan_awal_akhir_dan_batas() {
+        // Hr di dalam lipatan tertutup tidak bocor, tampil
+        // di posisinya sesudah dibuka; hr pertama/terakhir
+        // isi lipatan dibuang, hr berurutan beda jalur
+        // lipatan diringkas ke yang terdangkal.
+        let body = serde_json::json!({
+            "cmd": "reader", "id": 7, "token": 42, "title": "Judul",
+            "blocks": [
+                {"k": "p", "t": "Pembuka."},
+                {"k": "summary", "t": "Rincian", "fid": 1},
+                {"k": "hr", "f": [1]},
+                {"k": "p", "t": "Isi lipatan satu.", "f": [1]},
+                {"k": "hr", "f": [1]},
+                {"k": "p", "t": "Isi lipatan dua.", "f": [1]},
+                {"k": "hr", "f": [1]},
+                {"k": "hr"},
+                {"k": "p", "t": "Penutup."}
+            ]
+        })
+        .to_string();
+        let (_, _, doc) = parse_reader_payload(&body).unwrap();
+        let kinds: Vec<&str> =
+            doc.blocks.iter().map(|b| b.kind.as_str()).collect();
+        // hr awal/akhir isi lipatan dibuang; hr akhir
+        // lipatan + hr sesudah details diringkas satu
+        // pemisah jalur luar, jadi tetap tampil saat
+        // lipatan tertutup dan tetap satu saat dibuka
+        assert_eq!(
+            kinds,
+            ["p", "summary", "p", "hr", "p", "hr", "p"]
+        );
+        assert_eq!(doc.blocks[3].fold_path, vec![1]);
+        assert!(doc.blocks[5].fold_path.is_empty());
+        assert!(!reader_block_visible(&doc.blocks[3], &[]));
+        assert!(reader_block_visible(&doc.blocks[3], &[1]));
+        assert!(reader_block_visible(&doc.blocks[5], &[]));
+        // lipatan yang isinya tinggal pemisah bukan
+        // lipatan: pemisahnya dibuang dan summary-nya
+        // turun jadi paragraf biasa
+        let body = serde_json::json!({
+            "cmd": "reader", "id": 7, "token": 42, "title": "Judul",
+            "blocks": [
+                {"k": "p", "t": "Pembuka."},
+                {"k": "summary", "t": "Kosong", "fid": 1},
+                {"k": "hr", "f": [1]},
+                {"k": "p", "t": "Penutup."}
+            ]
+        })
+        .to_string();
+        let (_, _, doc) = parse_reader_payload(&body).unwrap();
+        let kinds: Vec<&str> =
+            doc.blocks.iter().map(|b| b.kind.as_str()).collect();
+        assert_eq!(kinds, ["p", "p", "p"]);
+        // batas jumlah pemisah yang dipertahankan
+        let mut blocks = vec![serde_json::json!({"k": "p", "t": "Awal."})];
+        for i in 0..(READER_MAX_SEPARATORS + 5) {
+            blocks.push(serde_json::json!({"k": "hr"}));
+            blocks.push(serde_json::json!({
+                "k": "p", "t": format!("Bagian {i}.")
+            }));
+        }
+        let body = serde_json::json!({
+            "cmd": "reader", "id": 7, "token": 42, "title": "Judul",
+            "blocks": blocks
+        })
+        .to_string();
+        let (_, _, doc) = parse_reader_payload(&body).unwrap();
+        assert_eq!(
+            doc.blocks.iter().filter(|b| b.kind == "hr").count(),
+            READER_MAX_SEPARATORS
+        );
+        assert!(doc.truncated);
+    }
+
+    #[test]
+    fn mode_baca_hr_script_posisi_dan_yang_dilewati() {
+        // Script ekstraksi: hr ikut dipindai di posisi
+        // dokumennya, atributnya tidak dibaca jadi label,
+        // yang berurutan/awal diringkas sebagai penghemat
+        // payload, hr di wadah rata/junk/presentation
+        // dilewati, hr di sel tabel kompleks ikut barisnya,
+        // dan hr di dl/dt/dd tidak memutus definisi.
+        let script = reader_extract_script(7, 42);
+        for wajib in [
+            "summary,address,hr",
+            "emitSeparator",
+            "separatorCount>=300",
+            "k:'hr',t:''",
+            "hrole==='presentation'||hrole==='none'",
+            "closest('figure,figcaption,pre,table,tr,td,th,caption",
+            "figure,img,blockquote,address,hr",
+            "captionHr",
+            "rowHr",
+            "emitSeparator(tbl)",
+            "kt==='dt'||kt==='dd'||kt==='p'||kt==='hr'",
+            "en.kind==='hr'",
+        ] {
+            assert!(script.contains(wajib), "{wajib}");
+        }
+        for terlarang in [
+            "hr.getAttribute('title')",
+            "hr.getAttribute('aria-label')",
+            "el.getAttribute('title')",
+            "el.getAttribute('aria-label')",
+            "mailto",
+            "tel:",
+        ] {
             assert!(!script.contains(terlarang), "{terlarang}");
         }
     }

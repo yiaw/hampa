@@ -1101,7 +1101,8 @@ fn reader_kind_depth(kind: &str) -> (&str, usize) {
 /// caption+baris tabel tablecaption/tablerow/tablehead
 /// 18px (caption isi halaman di atas tabelnya, baris
 /// header tebal, garis kiri aksen yang sama mengikat
-/// satu tabel utuh),
+/// satu tabel utuh), pemisah hr 0px (garisnya selebar
+/// kolom teks, hanya menjorok sedalam lipatannya),
 /// entri daftar isi toc0-toc3
 /// 14px per langkah relatif terdangkal (maks 42px, Frigg),
 /// sisanya rata kiri kolom.
@@ -1124,7 +1125,9 @@ fn reader_row_indent(kind: &str, scale: f64) -> i32 {
 /// address rapat 6px menempel label kepalanya, baris
 /// tabel tablerow/tablehead rapat 6px menempel caption
 /// dan baris sebelumnya jadi satu tabel utuh, baris
-/// lain 18px.
+/// lain 18px. Baris hr sendiri tingginya tetap 12px
+/// dengan garis 2px di tengahnya, jadi jarak total
+/// pemisah tematik dari isi sebelum/sesudahnya simetris.
 fn reader_row_gap(kind: &str, scale: f64) -> i32 {
     if kind == "qcite"
         || kind == "address"
@@ -1205,7 +1208,10 @@ fn reader_active_toc_row(
 /// menjorok per kedalaman lewat akhiran #kedalaman jenis
 /// barisnya), dt istilah daftar definisi tebal rata kiri
 /// dan dd definisinya menjorok 24px (penanda buatan UI,
-/// isi halaman tidak bisa menirunya); entri aktif
+/// isi halaman tidak bisa menirunya), hr pemisah
+/// tematik berupa garis redup buatan UI selebar kolom
+/// teksnya (menjorok hanya sedalam lipatannya, tanpa
+/// teks/label halaman dan tidak bisa diklik); entri aktif
 /// mengikuti gulir diberi
 /// garis kiri aksen, bukan cuma beda warna (Hathor).
 /// Tombol Tutup
@@ -1257,7 +1263,13 @@ unsafe fn paint_reader(hdc: HDC, w: i32, h: i32, sh: &Shared, p: &Palette) {
         );
         let indent = reader_row_indent(base_kind, scale)
             + s(scale, 18 * depth as i32);
-        heights.push(wrapped_text_height(hdc, col_w - indent, main));
+        // Pemisah hr bukan teks: tinggi tetap buat garis
+        // visualnya di tengah, teks barisnya selalu kosong.
+        heights.push(if base_kind == "hr" {
+            s(scale, 12)
+        } else {
+            wrapped_text_height(hdc, col_w - indent, main)
+        });
     }
     let content_h: i32 = heights.iter().sum::<i32>()
         + gaps.iter().skip(1).sum::<i32>();
@@ -1368,7 +1380,24 @@ unsafe fn paint_reader(hdc: HDC, w: i32, h: i32, sh: &Shared, p: &Palette) {
                 // tautan atau tujuan daftar isi.
                 sh.reader_click_rects.borrow_mut().push((row, r));
             }
-            text(hdc, &r, main, color, DT_WORDBREAK | DT_NOPREFIX);
+            if base_kind == "hr" {
+                // Garis pemisah visual buatan UI selebar
+                // kolom teksnya: dari indentasi lipatannya
+                // sampai tepi kanan kolom, 2px redup di
+                // tengah tinggi baris tetapnya. Bukan teks
+                // tanda hubung atau label dari halaman, dan
+                // barisnya tidak pernah jadi area klik.
+                let line_h = s(scale, 2).max(1);
+                let line = RECT {
+                    left: x0 + depth_indent,
+                    top: y + (height - line_h) / 2,
+                    right: x0 + col_w,
+                    bottom: y + (height - line_h) / 2 + line_h,
+                };
+                fill(hdc, &line, p.muted);
+            } else {
+                text(hdc, &r, main, color, DT_WORDBREAK | DT_NOPREFIX);
+            }
         }
         y = bottom + gaps.get(row + 1).copied().unwrap_or(gap);
         if y >= h && scroll > 0 {

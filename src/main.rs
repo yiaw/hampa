@@ -9329,6 +9329,19 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                                     ),
                                 ));
                             }
+                        } else if b.kind == "hr" {
+                            // Pemisah tematik: baris teks
+                            // kosong, native melukis garis
+                            // pemisah visual buatan UI selebar
+                            // kolom teksnya (menjorok hanya
+                            // sedalam lipatannya). Bukan teks
+                            // tanda hubung atau label halaman,
+                            // tidak bisa diklik, dan tidak
+                            // masuk daftar isi/catatan.
+                            rows.push((
+                                String::new(),
+                                kind_at("hr", depth),
+                            ));
                         } else if b.kind == "qcite" {
                             // Baris sumber kutipan berlabel
                             // buatan UI, jenis qcite membuat
