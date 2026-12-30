@@ -9419,6 +9419,42 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                                 ),
                                 kind_at("embedhead", depth),
                             ));
+                        } else if b.kind == "canvas" || b.kind == "svg" {
+                            // Penanda grafis berdiri
+                            // sendiri: label kecil buatan UI
+                            // jujur tidak digambar di
+                            // barisnya sendiri di atas teks
+                            // pendampingnya, menjorok sebaris
+                            // kolom dengan garis kiri yang
+                            // sama. Tanpa gambar, tombol, atau
+                            // area klik, jadi kliknya tidak
+                            // diam-diam menggambar/memuat
+                            // apa pun dari halaman.
+                            rows.push((
+                                reader_graphic_placeholder_label(
+                                    &b.kind, en,
+                                )
+                                .into(),
+                                kind_at("graphichead", depth),
+                            ));
+                            if !b.text.is_empty() {
+                                rows.push((
+                                    b.text.clone(),
+                                    kind_at("graphic", depth),
+                                ));
+                            }
+                        } else if b.kind == "graphicextra" {
+                            // Ringkasan kelebihan blok grafis
+                            // di atas batas host: label
+                            // jumlah buatan UI saja, tidak
+                            // bisa diklik dan tidak
+                            // menggambar grafis tambahannya.
+                            rows.push((
+                                reader_graphic_extra_label(
+                                    b.image_count, en,
+                                ),
+                                kind_at("graphichead", depth),
+                            ));
                         } else if b.kind == "table" {
                             // Tabel data sederhana satu blok
                             // utuh: caption isi halaman di

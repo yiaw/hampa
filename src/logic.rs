@@ -8425,6 +8425,45 @@ pub const READER_MAX_EMBED_TEXT_CHARS: usize = 240;
 /// Batas jumlah sematan tambahan yang dipercaya dari
 /// payload buat label ringkasan embedextra.
 pub const READER_MAX_EMBED_EXTRA: usize = 10_000;
+/// Penanda grafis canvas/svg artikel mode baca: canvas
+/// dan svg yang berdiri sendiri di alur artikel jadi
+/// satu blok canvas/svg dengan label buatan UI jujur
+/// "Canvas — tidak digambar di mode baca"/"SVG — tidak
+/// digambar di mode baca" di atas teks pendamping aman
+/// bila ada (figcaption, lalu aria-label, lalu title,
+/// dan buat svg judul <title> anak langsungnya;
+/// disanitasi, pola kredensial alamat di dalamnya
+/// dibuang, dan dibatasi READER_MAX_GRAPHIC_TEXT_CHARS
+/// di host), tanpa menggambar, memuat, atau menjalankan
+/// apa pun dari isinya: isi fallback canvas, teks/script/
+/// tautan di dalam svg, dan atribut sumbernya tidak
+/// pernah dibaca sebagai isi, ditampilkan, atau jadi
+/// baris klik. Grafis kecil seukuran ikon (kedua sisi
+/// tampilnya <= 48px), dekoratif (aria-hidden/role
+/// presentasi/none), tersembunyi, di nav/header/footer/
+/// sidebar/promosi/junk, di tengah kalimat, di dalam
+/// tautan/tombol, dan di details tertutup dibuang total
+/// di script jadi tidak bocor; grafis di figure menyatu
+/// dengan caption-nya sekali, tidak dobel, dan svg
+/// bersarang di svg lain hanya yang terluar dihitung.
+/// Jumlah blok grafis dibatasi READER_MAX_GRAPHIC_BLOCKS
+/// di host; kelebihannya diringkas satu blok
+/// graphicextra per jalur lipatan berlabel UI jumlah
+/// grafis lain yang tidak ditampilkan. Penanda grafis
+/// tidak masuk daftar isi/catatan dan teks pendamping
+/// yang mengulang paragraf artikel persis dibuang host.
+/// Hidup di memori saja bersama dokumennya, termasuk
+/// tab privat dan Sekali Pakai; nol proses/renderer/
+/// unduhan baru dan tanpa shortcut baru.
+pub const READER_MAX_GRAPHIC_BLOCKS: usize = 20;
+pub const READER_MAX_GRAPHIC_TEXT_CHARS: usize = 240;
+/// Batas jumlah grafis tambahan yang dipercaya dari
+/// payload buat label ringkasan graphicextra.
+pub const READER_MAX_GRAPHIC_EXTRA: usize = 10_000;
+/// Sisi tampil maksimum ikon grafis: canvas/svg yang
+/// kedua sisi tampilnya tidak lebih dari ini dianggap
+/// ikon kecil dan dibuang di script, bukan penanda.
+pub const READER_MAX_GRAPHIC_ICON_PX: usize = 48;
 
 /// Alasan mode baca tidak tersedia, dari script ekstraksi
 /// (allowlist, divalidasi host) atau keadaan tab. Labelnya
@@ -8571,6 +8610,22 @@ pub struct ReaderBlock {
     /// host: teksnya selalu kosong karena label
     /// jumlahnya buatan UI, jumlah sematan tambahannya
     /// di `image_count`),
+    /// canvas/svg (penanda grafis berdiri sendiri di
+    /// artikel: teksnya teks pendamping aman dari
+    /// figcaption/aria-label/title yang sudah disanitasi
+    /// dan dibatasi host, boleh kosong, label jujur
+    /// "Canvas/SVG — tidak digambar di mode baca"-nya
+    /// buatan UI di luar isi jadi isi halaman tidak bisa
+    /// menyamar jadi label sistem dan bloknya tidak
+    /// tampak/berperilaku seperti bisa digambar atau
+    /// diklik; grafis ikon kecil/dekoratif/nav/sidebar/
+    /// promosi/tengah kalimat/tautan/tombol/details
+    /// tertutup sudah dibuang di script, isi fallback
+    /// canvas dan isi svg tidak pernah tampil, digambar,
+    /// dimuat, atau dijalankan), graphicextra (ringkasan
+    /// kelebihan blok grafis di atas batas host: teksnya
+    /// selalu kosong karena label jumlahnya buatan UI,
+    /// jumlah grafis tambahannya di `image_count`),
     /// img (penanda gambar dihilangkan; teks = keterangan
     /// figcaption yang menyatu ke penanda, atau alt bila
     /// keterangan kosong, sudah disanitasi dan dibatasi,
@@ -8585,8 +8640,9 @@ pub struct ReaderBlock {
     pub kind: String,
     pub text: String,
     /// Jumlah gambar yang diwakili penanda img, atau
-    /// jumlah media/sematan tambahan yang diringkas blok
-    /// mediaextra/embedextra: 1 buat
+    /// jumlah media/sematan/grafis tambahan yang
+    /// diringkas blok mediaextra/embedextra/graphicextra:
+    /// 1 buat
     /// gambar tunggal, lebih buat satu figure berisi
     /// banyak gambar yang jadi satu penanda. Blok math
     /// hanya-gambar berteks kosong juga 1 (gambarnya
@@ -9160,7 +9216,8 @@ pub fn reader_note_label(number: usize, text: &str, en: bool) -> String {
 /// blok table, pemisah tematik hr, blok catatan samping
 /// aside, blok rumus math, blok penanda media
     /// video/audio/mediaextra, blok penanda sematan
-/// embed/embedextra)
+/// embed/embedextra, blok penanda grafis
+/// canvas/svg/graphicextra)
 /// tidak memutus
 /// kelompoknya. dt baru sesudah dd memulai kelompok
 /// berikutnya. dt tanpa dd sesudahnya dan dd tanpa dt
@@ -9176,7 +9233,7 @@ pub fn reader_note_label(number: usize, text: &str, en: bool) -> String {
 /// dokumennya, termasuk tab privat dan Sekali Pakai.
 pub fn normalize_reader_definition_lists(blocks: &mut [ReaderBlock]) {
     fn lampiran(kind: &str) -> bool {
-        matches!(kind, "a" | "img" | "fnref" | "blockquote" | "qcite" | "address" | "table" | "hr" | "aside" | "math" | "video" | "audio" | "mediaextra" | "embed" | "embedextra")
+        matches!(kind, "a" | "img" | "fnref" | "blockquote" | "qcite" | "address" | "table" | "hr" | "aside" | "math" | "video" | "audio" | "mediaextra" | "embed" | "embedextra" | "canvas" | "svg" | "graphicextra")
     }
     let mut i = 0;
     while i < blocks.len() {
@@ -9802,6 +9859,167 @@ pub fn normalize_reader_embeds(blocks: &mut Vec<ReaderBlock>) -> bool {
                         .image_count
                         .saturating_add(n)
                         .min(READER_MAX_EMBED_EXTRA);
+                    blocks.remove(idx);
+                    continue;
+                }
+                blocks[idx].text.clear();
+                blocks[idx].embed_host.clear();
+                blocks[idx].image_count = n;
+                blocks[idx].url.clear();
+                blocks[idx].note_id.clear();
+                idx += 1;
+            }
+            _ => idx += 1,
+        }
+    }
+    truncated
+}
+
+/// Label kepala blok penanda grafis: kata buatan UI
+/// saja di barisnya sendiri yang kecil di atas teks
+/// pendampingnya, jujur menyebut grafisnya tidak
+/// digambar di mode baca, jadi isi halaman tidak bisa
+/// menyamar jadi label sistem dan bloknya tidak
+/// menjanjikan gambar yang tidak tampil. Jenis selain
+/// svg dianggap canvas.
+pub fn reader_graphic_placeholder_label(kind: &str, en: bool) -> &'static str {
+    match (kind == "svg", en) {
+        (true, true) => "SVG — not drawn in reader mode",
+        (true, false) => "SVG — tidak digambar di mode baca",
+        (false, true) => "Canvas — not drawn in reader mode",
+        (false, false) => "Canvas — tidak digambar di mode baca",
+    }
+}
+
+/// Label ringkasan kelebihan blok grafis di atas batas
+/// host: kata buatan UI saja dengan jumlah grafis lain
+/// yang tidak ditampilkan, tanpa menggambar isinya.
+pub fn reader_graphic_extra_label(count: usize, en: bool) -> String {
+    if en {
+        format!("{count} more graphics are not shown in reader mode")
+    } else {
+        format!("{count} grafis lain tidak ditampilkan di mode baca")
+    }
+}
+
+/// Potong teks pendamping grafis ke
+/// READER_MAX_GRAPHIC_TEXT_CHARS di batas kata dengan
+/// elipsis. Nilai kedua true bila terpotong.
+fn truncate_reader_graphic_text(text: &str) -> (String, bool) {
+    truncate_reader_table_text(text, READER_MAX_GRAPHIC_TEXT_CHARS)
+}
+
+/// Blok penanda grafis yang diakui panel sesudah semua
+/// batas (payload script tidak dipercaya): teks
+/// pendamping yang mengulang paragraf artikel persis
+/// sesudah normalisasi teks dibuang supaya tidak dobel,
+/// jumlah blok canvas/svg dibatasi
+/// READER_MAX_GRAPHIC_BLOCKS, dan kelebihannya
+/// diringkas jadi satu blok graphicextra per jalur
+/// lipatan di posisi kelebihan pertamanya dengan jumlah
+/// kelebihan di jalur itu, jadi hitungan grafis di
+/// lipatan tertutup tidak bocor ke ringkasan di luar
+/// lipatannya. Blok graphicextra titipan script
+/// divalidasi ulang: teksnya dibuang, jumlahnya
+/// dibatasi READER_MAX_GRAPHIC_EXTRA, yang berjumlah
+/// nol dibuang, dan yang sejalur lipatan disatukan.
+/// Mengembalikan true bila batas jumlah tercapai.
+pub fn normalize_reader_graphics(blocks: &mut Vec<ReaderBlock>) -> bool {
+    let paragraf: Vec<String> = blocks
+        .iter()
+        .filter(|b| {
+            matches!(b.kind.as_str(), "p" | "li" | "blockquote" | "dd")
+        })
+        .map(|b| normalize_reader_aside_compare(&b.text))
+        .collect();
+    let mut truncated = false;
+    let mut count = 0usize;
+    let mut kelebihan: Vec<(Vec<usize>, usize)> = Vec::new();
+    for b in blocks.iter() {
+        if b.kind != "canvas" && b.kind != "svg" {
+            continue;
+        }
+        count += 1;
+        if count > READER_MAX_GRAPHIC_BLOCKS {
+            match kelebihan
+                .iter_mut()
+                .find(|(path, _)| *path == b.fold_path)
+            {
+                Some((_, n)) => *n += 1,
+                None => kelebihan.push((b.fold_path.clone(), 1)),
+            }
+        }
+    }
+    if !kelebihan.is_empty() {
+        truncated = true;
+    }
+    let mut count = 0usize;
+    let mut ringkas_dibuat: Vec<Vec<usize>> = Vec::new();
+    let mut idx = 0;
+    while idx < blocks.len() {
+        match blocks[idx].kind.as_str() {
+            "canvas" | "svg" => {
+                let banding =
+                    normalize_reader_aside_compare(&blocks[idx].text);
+                if !banding.is_empty() && paragraf.contains(&banding) {
+                    blocks[idx].text.clear();
+                }
+                count += 1;
+                if count > READER_MAX_GRAPHIC_BLOCKS {
+                    let path = blocks[idx].fold_path.clone();
+                    if ringkas_dibuat.contains(&path) {
+                        blocks.remove(idx);
+                        continue;
+                    }
+                    ringkas_dibuat.push(path.clone());
+                    let n = kelebihan
+                        .iter()
+                        .find(|(p, _)| *p == path)
+                        .map(|(_, n)| *n)
+                        .unwrap_or(1);
+                    if let Some(prev) = blocks[..idx]
+                        .iter_mut()
+                        .find(|b| {
+                            b.kind == "graphicextra"
+                                && b.fold_path == path
+                        })
+                    {
+                        prev.image_count = prev
+                            .image_count
+                            .saturating_add(n)
+                            .min(READER_MAX_GRAPHIC_EXTRA);
+                        blocks.remove(idx);
+                        continue;
+                    }
+                    blocks[idx].kind = "graphicextra".to_string();
+                    blocks[idx].text.clear();
+                    blocks[idx].embed_host.clear();
+                    blocks[idx].image_count =
+                        n.min(READER_MAX_GRAPHIC_EXTRA);
+                    blocks[idx].url.clear();
+                    blocks[idx].note_id.clear();
+                }
+                idx += 1;
+            }
+            "graphicextra" => {
+                let path = blocks[idx].fold_path.clone();
+                let n = blocks[idx]
+                    .image_count
+                    .min(READER_MAX_GRAPHIC_EXTRA);
+                if n == 0 {
+                    blocks.remove(idx);
+                    continue;
+                }
+                if let Some(prev) = blocks[..idx]
+                    .iter_mut()
+                    .find(|b| {
+                        b.kind == "graphicextra" && b.fold_path == path
+                    })
+                {
+                    prev.image_count = prev
+                        .image_count
+                        .saturating_add(n)
+                        .min(READER_MAX_GRAPHIC_EXTRA);
                     blocks.remove(idx);
                     continue;
                 }
@@ -10456,7 +10674,19 @@ pub fn normalize_reader_separators(blocks: &mut Vec<ReaderBlock>) -> bool {
 /// host); isi srcdoc/fallback dan alamat penuh tidak
 /// pernah diterima payload apalagi dimuat atau jadi
 /// baris klik, dan mailto:/tel: tidak pernah jadi
-/// host/tautan sematan.
+/// host/tautan sematan. Penanda grafis canvas/svg
+/// berdiri sendiri jadi blok canvas/svg yang teks
+/// pendampingnya (figcaption/aria-label/title dari
+/// script) disanitasi, pola kredensial alamat di
+/// dalamnya dibuang, dan dibatasi
+/// READER_MAX_GRAPHIC_TEXT_CHARS di host, label tidak
+/// digambarnya buatan UI di luar isi, dan jumlahnya
+/// dibatasi READER_MAX_GRAPHIC_BLOCKS di
+/// normalize_reader_graphics dengan kelebihan diringkas
+/// blok graphicextra (`n` jumlah grafis lain, teks
+/// titipannya dibuang host); isi fallback canvas dan
+/// isi svg tidak pernah diterima payload apalagi
+/// digambar, dimuat, dijalankan, atau jadi baris klik.
 /// Alasan tidak
 /// tersedia dan penanda media aktif allowlist boolean/
 /// enum pendek dari script, bukan teks bebas halaman.
@@ -10505,7 +10735,7 @@ pub fn parse_reader_payload(body: &str) -> Option<(u64, u64, ReaderDoc)> {
                 kind,
                 "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "p" | "li"
                     | "blockquote" | "qcite" | "pre" | "dt" | "dd" | "img" | "a"
-                    | "fnref" | "fn" | "summary" | "address" | "table" | "hr" | "aside" | "math" | "video" | "audio" | "mediaextra" | "embed" | "embedextra"
+                    | "fnref" | "fn" | "summary" | "address" | "table" | "hr" | "aside" | "math" | "video" | "audio" | "mediaextra" | "embed" | "embedextra" | "canvas" | "svg" | "graphicextra"
             ) {
                 continue;
             }
@@ -10524,7 +10754,10 @@ pub fn parse_reader_payload(body: &str) -> Option<(u64, u64, ReaderDoc)> {
             // tanpa teks pendamping (label tidak dimuatnya
             // buatan UI, hostnya di `h`), embedextra
             // memang tanpa teks (label jumlahnya buatan
-            // UI); jenis lain wajib teks.
+            // UI), canvas/svg boleh tanpa teks pendamping
+            // (label tidak digambarnya buatan UI),
+            // graphicextra memang tanpa teks (label
+            // jumlahnya buatan UI); jenis lain wajib teks.
             let text_raw = raw.get("t").and_then(|t| t.as_str());
             if text_raw.is_none()
                 && kind != "img"
@@ -10538,6 +10771,9 @@ pub fn parse_reader_payload(body: &str) -> Option<(u64, u64, ReaderDoc)> {
                 && kind != "mediaextra"
                 && kind != "embed"
                 && kind != "embedextra"
+                && kind != "canvas"
+                && kind != "svg"
+                && kind != "graphicextra"
             {
                 continue;
             }
@@ -10685,6 +10921,31 @@ pub fn parse_reader_payload(body: &str) -> Option<(u64, u64, ReaderDoc)> {
                     .unwrap_or(0)
                     .min(READER_MAX_EMBED_EXTRA);
                 (String::new(), false)
+            } else if kind == "canvas" || kind == "svg" {
+                // Penanda grafis: teks pendamping
+                // disanitasi seperti teks lain, pola
+                // kredensial alamat di dalamnya dibuang
+                // seluruh userinfo-nya, lalu dibatasi di
+                // host; label tidak digambarnya buatan UI
+                // di luar isi. Jumlah titipan `n` diabaikan:
+                // satu elemen grafis satu penanda, dan isi
+                // fallback canvas/isi svg tidak pernah
+                // diterima.
+                let (clean, _) =
+                    sanitize_reader_text(text_raw, 2_000, false);
+                let (clean, _) = clean_credential_text(&clean, false);
+                truncate_reader_graphic_text(&clean)
+            } else if kind == "graphicextra" {
+                // Ringkasan kelebihan grafis: teks titipan
+                // dibuang, jumlahnya (`n`) dibatasi host
+                // dan labelnya buatan UI.
+                image_count = raw
+                    .get("n")
+                    .and_then(|n| n.as_u64())
+                    .map(|n| n as usize)
+                    .unwrap_or(0)
+                    .min(READER_MAX_GRAPHIC_EXTRA);
+                (String::new(), false)
             } else if kind == "summary" {
                 // Judul lipatan: sanitasi seperti teks lain
                 // lalu batasi panjangnya di host, chevron
@@ -10798,6 +11059,9 @@ pub fn parse_reader_payload(body: &str) -> Option<(u64, u64, ReaderDoc)> {
                 && kind != "mediaextra"
                 && kind != "embed"
                 && kind != "embedextra"
+                && kind != "canvas"
+                && kind != "svg"
+                && kind != "graphicextra"
                 && !(kind == "math" && image_count > 0)
             {
                 if cut {
@@ -10840,7 +11104,9 @@ pub fn parse_reader_payload(body: &str) -> Option<(u64, u64, ReaderDoc)> {
             // penanda), penanda sematan embed/embedextra
             // juga tidak (dua sematan berurutan berhost/
             // berteks pendamping sama tetap dua penanda),
-            // dan blok
+            // penanda grafis canvas/svg/graphicextra juga
+            // tidak (dua grafis berurutan berteks
+            // pendamping sama tetap dua penanda), dan blok
             // berteks sama di jalur lipatan berbeda tidak
             // didedupe: isi lipatan tertutup yang teksnya
             // sama dengan blok tampil di luarnya tetap isi
@@ -10862,6 +11128,9 @@ pub fn parse_reader_payload(body: &str) -> Option<(u64, u64, ReaderDoc)> {
                 && kind != "mediaextra"
                 && kind != "embed"
                 && kind != "embedextra"
+                && kind != "canvas"
+                && kind != "svg"
+                && kind != "graphicextra"
                 && doc.blocks.last().is_some_and(|b| {
                     b.text == text
                         && b.fold_path == fold_path
@@ -10966,8 +11235,17 @@ pub fn parse_reader_payload(body: &str) -> Option<(u64, u64, ReaderDoc)> {
     if normalize_reader_embeds(&mut doc.blocks) {
         doc.truncated = true;
     }
+    // Penanda grafis divalidasi ulang di host sesudah
+    // semua batas: teks pendamping yang mengulang
+    // paragraf artikel dibuang, jumlah blok grafis
+    // dibatasi dan kelebihannya diringkas graphicextra
+    // per jalur lipatan.
+    if normalize_reader_graphics(&mut doc.blocks) {
+        doc.truncated = true;
+    }
     // Lipatan yang isinya tinggal pemisah/catatan samping/
-    // rumus/penanda media/sematan yang baru saja dibuang bukan
+    // rumus/penanda media/sematan/grafis yang baru saja
+    // dibuang bukan
     // lipatan lagi:
     // summary-nya turun jadi paragraf biasa, bukan judul
     // yang membuka kosong.
@@ -11031,8 +11309,9 @@ pub fn reader_link_label(text: &str, url: &str) -> String {
 /// teks tautan, atribusi kutipan, judul lipatan
 /// summary, blok kontak address, pemisah hr, catatan
 /// samping aside, blok rumus math, penanda media
-/// video/audio/mediaextra, dan penanda sematan
-/// embed/embedextra tidak menghitung,
+/// video/audio/mediaextra, penanda sematan
+/// embed/embedextra, dan penanda grafis
+/// canvas/svg/graphicextra tidak menghitung,
 /// jadi halaman galeri/menu pendek jujur
 /// tidak tersedia.
 pub fn reader_available(doc: &ReaderDoc) -> bool {
@@ -11049,7 +11328,7 @@ pub fn reader_available(doc: &ReaderDoc) -> bool {
         .filter(|b| {
             !matches!(
                 b.kind.as_str(),
-                "img" | "a" | "fn" | "fnref" | "qcite" | "summary" | "address" | "hr" | "aside" | "math" | "video" | "audio" | "mediaextra" | "embed" | "embedextra"
+                "img" | "a" | "fn" | "fnref" | "qcite" | "summary" | "address" | "hr" | "aside" | "math" | "video" | "audio" | "mediaextra" | "embed" | "embedextra" | "canvas" | "svg" | "graphicextra"
             )
         })
         .map(|b| b.text.chars().count())
@@ -11631,6 +11910,32 @@ pub fn reader_result_current(
 /// diringkas satu blok embedextra di posisi kelebihan
 /// pertama (host memvalidasi ulang, termasuk membuang
 /// teks pendamping yang mengulang paragraf artikel).
+/// Penanda grafis: canvas/svg yang berdiri sendiri di
+/// alur artikel (termasuk di figure, li, blockquote, dd,
+/// dan details terbuka) jadi satu blok canvas/svg di
+/// posisi dokumennya dengan label persis "Canvas — tidak
+/// digambar di mode baca"/"SVG — tidak digambar di mode
+/// baca" buatan UI di panel di luar isinya dan teks
+/// pendampingnya figcaption figure-nya bila ada selain
+/// itu aria-label lalu title (buat svg judul <title>
+/// anak langsungnya terakhir), tanpa menggambar/memuat/
+/// menjalankan apa pun; satu elemen grafis satu penanda
+/// dan caption figure menyatu sekali tidak dobel.
+/// Grafis ikon kecil (kedua sisi tampil <= 48px),
+/// dekoratif (aria-hidden, role presentasi/none),
+/// tersembunyi, di nav/header/footer/sidebar/promosi/
+/// junk, di tengah kalimat, di dalam tautan/tombol, dan
+/// di details tertutup dibuang total jadi tidak bocor;
+/// svg bersarang di svg lain hanya yang terluar
+/// dihitung. Isi fallback canvas dan isi svg (teks,
+/// script, tautan) tidak pernah dibaca sebagai isi,
+/// ditampilkan, atau jadi baris klik, dan tautan di
+/// dalam svg/canvas tidak pernah jadi baris klik.
+/// Jumlah blok grafis dibatasi 20 di script sebagai
+/// penghemat payload, kelebihannya dihitung dan
+/// diringkas satu blok graphicextra di posisi kelebihan
+/// pertama (host memvalidasi ulang, termasuk membuang
+/// teks pendamping yang mengulang paragraf artikel).
 /// Nol proses/renderer/
 /// unduhan baru dan tanpa shortcut baru; hasilnya memori
 /// saja semua tab termasuk privat/Sekali Pakai.
@@ -11723,7 +12028,7 @@ if(det.closest('figure,figcaption,pre,table,tr,td,th,caption,h1,h2,h3,h4,h5,h6,s
 if(!visibleReader(det)||!visibleReader(firstSum))continue;
 if(foldPathOf(det).length>=6)continue;
 foldEls.push(det);foldIds.push(foldEls.length);}
-var els=root.querySelectorAll('h1,h2,h3,h4,h5,h6,p,li,blockquote,pre,figure,img,figcaption,caption,tr,table,dl,details,summary,address,hr,aside,math,video,audio,iframe,embed,object');
+var els=root.querySelectorAll('h1,h2,h3,h4,h5,h6,p,li,blockquote,pre,figure,img,figcaption,caption,tr,table,dl,details,summary,address,hr,aside,math,video,audio,iframe,embed,object,canvas,svg');
 var linkCount=0;var currentFoldPath=[];
 function foldKey(path){return path.join(',');}
 function pushLinks(el,dlScope,direct){
@@ -11737,6 +12042,7 @@ if(!/^https?:\/\//i.test(href))continue;
 if(a.closest('math'))continue;
 if(a.closest('video,audio')||a.querySelector('video,audio'))continue;
 if(a.closest('iframe,embed,object')||a.querySelector('iframe,embed,object'))continue;
+if(a.closest('svg,canvas'))continue;
 var aDl=a.closest('dl');
 if(dlScope){if(aDl!==dlScope)continue;
 if(a.closest('figure')&&!el.closest('figure'))continue;}
@@ -11787,6 +12093,7 @@ if(hrefRaw.charAt(0)!=='#'||hrefRaw.length<2)continue;
 if(aa.closest('math'))continue;
 if(aa.closest('video,audio')||aa.querySelector('video,audio'))continue;
 if(aa.closest('iframe,embed,object')||aa.querySelector('iframe,embed,object'))continue;
+if(aa.closest('svg,canvas'))continue;
 if(/(backref|backlink)/.test(classId(aa)))continue;
 var aaSkip=aa.closest(skip);
 var aaAside=aa.closest('aside');
@@ -11835,6 +12142,8 @@ if(blocks.length>=1500){trunc=true;return false;}
 var cl=el.cloneNode(true);replaceMathInClone(cl);
 replaceMediaInClone(cl,el,true);
 replaceEmbedInClone(cl,el,true);
+var grm=cl.querySelectorAll('canvas,svg');
+for(var gi=0;gi<grm.length;gi++)grm[gi].remove();
 var as=cl.querySelectorAll('a[href]');
 for(var i=0;i<as.length;i++){var h=as[i].getAttribute('href')||'';
 if(h.charAt(0)==='#')as[i].remove();}
@@ -11855,17 +12164,17 @@ out.push(im);}return out;}
 function ownCaptions(fig){var caps=fig.querySelectorAll('figcaption');var out=[];
 for(var i=0;i<caps.length;i++){var cap=caps[i];if(cap.closest('figure')!==fig)continue;
 if(cap.closest(skip)||inJunk(cap,root)||!visibleReader(cap))continue;
-var ct=cap.querySelector('details,math,video,audio,iframe,embed,object')?blockText(cap):textOf(cap,false);
+var ct=cap.querySelector('details,math,video,audio,iframe,embed,object,canvas,svg')?blockText(cap):textOf(cap,false);
 if(ct)out.push({el:cap,t:ct});}return out;}
 function blockText(el){var btag=el.tagName.toLowerCase();
 var extra=(btag==='li'||btag==='dt'||btag==='dd')?',blockquote,footer,address':
 (btag==='dl'?',address':'');
 var dets=el.querySelectorAll('details');
-if(!el.querySelector('figure,figcaption,dl,math,video,audio,iframe,embed,object'+extra)&&dets.length===0)return textOf(el,false);
+if(!el.querySelector('figure,figcaption,dl,math,video,audio,iframe,embed,object,canvas,svg'+extra)&&dets.length===0)return textOf(el,false);
 var cl=el.cloneNode(true);replaceMathInClone(cl);
 replaceMediaInClone(cl,el,false);
 replaceEmbedInClone(cl,el,false);
-var rm=cl.querySelectorAll('figure,figcaption,dl'+extra+',script,style,iframe,embed,object,noscript,svg,video,audio');
+var rm=cl.querySelectorAll('figure,figcaption,dl'+extra+',script,style,iframe,embed,object,noscript,svg,canvas,video,audio');
 for(var i=0;i<rm.length;i++)rm[i].remove();
 var cdets=cl.querySelectorAll('details');
 for(var d2=0;d2<dets.length&&d2<cdets.length;d2++){
@@ -11874,11 +12183,11 @@ var cblks=cl.querySelectorAll('p,li,ul,ol,div,section,article,details,summary,bl
 for(var b2=0;b2<cblks.length;b2++)cblks[b2].insertAdjacentText('beforeend',' ');
 return (cl.textContent||'').replace(/\s+/g,' ').trim();}
 function summaryText(el){
-if(!el.querySelector('details,math,video,audio,iframe,embed,object'))return textOf(el,false);
+if(!el.querySelector('details,math,video,audio,iframe,embed,object,canvas,svg'))return textOf(el,false);
 var cl=el.cloneNode(true);replaceMathInClone(cl);
 replaceMediaInClone(cl,el,true);
 replaceEmbedInClone(cl,el,true);
-var rm=cl.querySelectorAll('script,style,iframe,embed,object,noscript,svg,video,audio');
+var rm=cl.querySelectorAll('script,style,iframe,embed,object,noscript,svg,canvas,video,audio');
 for(var i=0;i<rm.length;i++)rm[i].remove();
 var cblks=cl.querySelectorAll('p,li,ul,ol,div,section,article,details,summary,blockquote,dt,dd,dl,table,tr,td,th,caption,figcaption,h1,h2,h3,h4,h5,h6,pre');
 for(var b2=0;b2<cblks.length;b2++)cblks[b2].insertAdjacentText('beforeend',' ');
@@ -11925,7 +12234,7 @@ if(++count>10000){stop=true;trunc=true;break;}
 var t=c.tagName.toLowerCase();
 if(t==='iframe'||t==='embed'||t==='object'){
 if(embedOk(c))parts.push(' '+embedInlineText(c)+' ');continue;}
-if(t==='script'||t==='style'||t==='noscript'||t==='svg'||t==='input'||t==='select'||t==='textarea'||t==='video'||t==='audio')continue;
+if(t==='script'||t==='style'||t==='noscript'||t==='svg'||t==='canvas'||t==='input'||t==='select'||t==='textarea'||t==='video'||t==='audio')continue;
 if(c.hidden||c.getAttribute('aria-hidden')==='true')continue;
 var disp='';try{var cs=window.getComputedStyle(c);
 if(cs.display==='none'||cs.visibility==='hidden')continue;disp=cs.display||'';}catch(e){}
@@ -12314,6 +12623,86 @@ var txt='';
 if(embedOk(m)&&(inlineAll||!embedStandalone(m)))
 txt=' '+embedInlineText(m)+' ';
 cm.parentNode.replaceChild(document.createTextNode(txt),cm);}}
+var graphicCount=0;var graphicExtraBlock=null;var doneGraphic=[];
+function graphicKind(el){return el.tagName.toLowerCase();}
+function graphicCompanion(el){
+var t=(el.getAttribute('aria-label')||'').replace(/\s+/g,' ').trim();
+if(!t)t=(el.getAttribute('title')||'').replace(/\s+/g,' ').trim();
+if(!t&&graphicKind(el)==='svg'){
+for(var i=0;i<el.children.length;i++){
+var c=el.children[i];
+if(c.tagName.toLowerCase()==='title'){
+t=(c.textContent||'').replace(/\s+/g,' ').trim();break;}}}
+return t.slice(0,1000);}
+function graphicVisible(el){var n=el;
+while(n&&n!==document.body){
+if(n.hidden||(n.getAttribute&&n.getAttribute('aria-hidden')==='true'))return false;
+try{var cs=window.getComputedStyle(n);
+if(cs.display==='none'||cs.visibility==='hidden')return false;
+if(parseFloat(cs.opacity)===0)return false;}catch(e){}
+n=n.parentElement;}return true;}
+function graphicOk(el){
+var par=el.parentElement;
+if(par&&par.closest('svg,canvas,math,video,audio,iframe,embed,object,template'))return false;
+if(inJunk(el,root))return false;
+if(closedDetailsAncestor(el))return false;
+var role=(el.getAttribute('role')||'').trim().toLowerCase();
+if(role==='presentation'||role==='none')return false;
+if(par&&par.closest('nav,header,footer,aside,form,dialog,a,button,select,textarea,input,label,[role="navigation"],[role="banner"],[role="contentinfo"],[role="complementary"],[role="dialog"],[role="search"]'))return false;
+if(!graphicVisible(el))return false;
+var r=el.getBoundingClientRect();
+if(!(r.width>0)||!(r.height>0))return false;
+if(r.width<=48&&r.height<=48)return false;
+return true;}
+function textOutsideGraphics(c){
+if(!c.querySelector('canvas,svg'))return c.textContent||'';
+var cl=c.cloneNode(true);
+var gs=cl.querySelectorAll('canvas,svg');
+for(var i=0;i<gs.length;i++)gs[i].remove();
+return cl.textContent||'';}
+function onlyGraphicChildren(par,node){
+for(var i=0;i<par.childNodes.length;i++){
+var c=par.childNodes[i];
+if(c===node)continue;
+if(c.nodeType===3){if(c.data.trim())return false;continue;}
+if(c.nodeType!==1)continue;
+var t=c.tagName.toLowerCase();
+if(t==='br'||t==='canvas'||t==='svg')continue;
+if(/^(p|div|section|article|main|ul|ol|li|blockquote|table|figure|figcaption|details|summary|dl|dt|dd|h[1-6]|pre|hr|aside|address|header|footer|nav|form|dialog|button|select|textarea|input|label)$/.test(t))continue;
+if(textOutsideGraphics(c).trim())return false;
+if(c.querySelector('img,figure,table,video,audio,iframe,embed,object'))return false;}
+return true;}
+function graphicStandalone(el){
+var node=el;
+while(node.parentElement){
+var par=node.parentElement;
+if(!onlyGraphicChildren(par,node))return false;
+var pt=par.tagName.toLowerCase();
+if(/^(span|font|b|i|em|strong|small|sub|sup)$/.test(pt)){
+node=par;continue;}
+return /^(p|div|section|article|main|li|blockquote|dd|figure|details|body)$/.test(pt);}
+return false;}
+function emitGraphic(el,cap){
+if(doneGraphic.indexOf(el)>=0)return true;doneGraphic.push(el);
+currentFoldPath=foldPathOf(el);
+if(blocks.length>=1500){trunc=true;return false;}
+if(graphicCount>=20){
+if(!graphicExtraBlock){
+graphicExtraBlock={k:'graphicextra',t:'',n:0};
+blocks.push(graphicExtraBlock);}
+graphicExtraBlock.n++;trunc=true;prev='';return true;}
+var t=(cap||graphicCompanion(el)).slice(0,1000);
+if(total+t.length>200000){t=t.slice(0,200000-total);trunc=true;
+blocks.push({k:graphicKind(el),t:t});graphicCount++;prev='';return false;}
+blocks.push({k:graphicKind(el),t:t});graphicCount++;
+total+=t.length;prev='';return true;}
+function ownGraphics(fig){var ms=fig.querySelectorAll('canvas,svg');
+var out=[];
+for(var i=0;i<ms.length;i++){var m=ms[i];
+if(m.closest('figure')!==fig)continue;
+if(m.closest('figcaption,blockquote,li,dl,table,details,summary,pre,address,dt,a,button,select,textarea,input'))continue;
+if(!graphicOk(m)||!graphicStandalone(m))continue;
+out.push(m);}return out;}
 function ownEmbeds(fig){var ms=fig.querySelectorAll('iframe,embed,object');
 var out=[];
 for(var i=0;i<ms.length;i++){var m=ms[i];
@@ -12330,12 +12719,12 @@ if(!mediaOk(m))continue;
 out.push(m);}return out;}
 function emitFigure(fig,dlScope){
 var fimgs=ownImgs(fig);var fmedia=ownMedia(fig);
-var fembeds=ownEmbeds(fig);
+var fembeds=ownEmbeds(fig);var fgraphics=ownGraphics(fig);
 var fcaps=ownCaptions(fig);var fparts=[];
 for(var fi=0;fi<fcaps.length;fi++)fparts.push(fcaps[fi].t);
 var fcap=fparts.join(' ');
 currentFoldPath=foldPathOf(fig);
-if(fimgs.length===0&&fmedia.length===0&&fembeds.length===0){
+if(fimgs.length===0&&fmedia.length===0&&fembeds.length===0&&fgraphics.length===0){
 if(fcap&&!(fcap===prev&&foldKey(currentFoldPath)===prevFoldKey)){
 var ft=fcap;
 if(ft.length>20000){ft=ft.slice(0,20000);trunc=true;}
@@ -12353,23 +12742,33 @@ for(var fa=0;fa<fimgs.length&&falts.length<20;fa++)
 falts.push((fimgs[fa].getAttribute('alt')||'').slice(0,300));
 currentFoldPath=foldPathOf(fig);
 blocks.push({k:'img',t:falts.length?falts[0]:'',
-c:(fmedia.length||fembeds.length)?'':fcap.slice(0,2000),n:fimgs.length,alts:falts});
+c:(fmedia.length||fembeds.length||fgraphics.length)?'':fcap.slice(0,2000),n:fimgs.length,alts:falts});
 return true;}
-var capForMedia=fmedia.length>0&&(fembeds.length===0||
-(fmedia[0].compareDocumentPosition(fembeds[0])&
-Node.DOCUMENT_POSITION_FOLLOWING)!==0);
+var capHeads=[];
+if(fmedia.length)capHeads.push({k:'media',el:fmedia[0]});
+if(fembeds.length)capHeads.push({k:'embed',el:fembeds[0]});
+if(fgraphics.length)capHeads.push({k:'graphic',el:fgraphics[0]});
+capHeads.sort(function(x,y){
+return (x.el.compareDocumentPosition(y.el)&
+Node.DOCUMENT_POSITION_FOLLOWING)!==0?-1:1;});
+var capTarget=capHeads.length?capHeads[0].k:'';
 function emitMedias(){
 for(var fm=0;fm<fmedia.length;fm++){
-if(!emitMedia(fmedia[fm],fm===0&&capForMedia?fcap:''))return false;}
+if(!emitMedia(fmedia[fm],fm===0&&capTarget==='media'?fcap:''))return false;}
 return true;}
 function emitEmbeds(){
 for(var fe=0;fe<fembeds.length;fe++){
-if(!emitEmbed(fembeds[fe],fe===0&&!capForMedia?fcap:''))return false;}
+if(!emitEmbed(fembeds[fe],fe===0&&capTarget==='embed'?fcap:''))return false;}
+return true;}
+function emitGraphics(){
+for(var fg2=0;fg2<fgraphics.length;fg2++){
+if(!emitGraphic(fgraphics[fg2],fg2===0&&capTarget==='graphic'?fcap:''))return false;}
 return true;}
 var figGroups=[];
 if(fimgs.length)figGroups.push({el:fimgs[0],fn:emitImgs});
 if(fmedia.length)figGroups.push({el:fmedia[0],fn:emitMedias});
 if(fembeds.length)figGroups.push({el:fembeds[0],fn:emitEmbeds});
+if(fgraphics.length)figGroups.push({el:fgraphics[0],fn:emitGraphics});
 figGroups.sort(function(x,y){
 return (x.el.compareDocumentPosition(y.el)&
 Node.DOCUMENT_POSITION_FOLLOWING)!==0?-1:1;});
@@ -12448,7 +12847,7 @@ continue;}
 if(t==='iframe'||t==='embed'||t==='object'){
 if(embedOk(c))parts.push(' '+embedInlineText(c)+' ');
 continue;}
-if(t==='script'||t==='style'||t==='noscript'||t==='svg'||t==='button'||t==='select'||t==='textarea'||t==='input')continue;
+if(t==='script'||t==='style'||t==='noscript'||t==='svg'||t==='canvas'||t==='button'||t==='select'||t==='textarea'||t==='input')continue;
 if(c.hidden||c.getAttribute('aria-hidden')==='true')continue;
 try{var cs=window.getComputedStyle(c);
 if(cs.display==='none'||cs.visibility==='hidden')continue;}catch(e){}
@@ -12483,7 +12882,7 @@ for(var ri=0;ri<allRows.length;ri++){var rowEl=allRows[ri];
 if(rowEl.closest('table')!==tbl)continue;
 if(inJunk(rowEl,tbl)||!visibleReader(rowEl))continue;
 rowEls.push(rowEl);}
-var complexSel='ul,ol,dl,figure,figcaption,blockquote,address,details,summary,h1,h2,h3,h4,h5,h6,pre,form,iframe,video,audio,button,select,textarea,input,table,hr,section,article,header,footer,nav,aside,fieldset,object,embed,canvas';
+var complexSel='ul,ol,dl,figure,figcaption,blockquote,address,details,summary,h1,h2,h3,h4,h5,h6,pre,form,iframe,video,audio,button,select,textarea,input,table,hr,section,article,header,footer,nav,aside,fieldset,object,embed,canvas,svg';
 var role=(tbl.getAttribute('role')||'').toLowerCase();
 var simple=role!=='presentation'&&role!=='none'&&!tbl.querySelector('table');
 if(captionEl&&captionEl.querySelector(complexSel))simple=false;
@@ -12593,7 +12992,7 @@ if(t==='iframe'||t==='embed'||t==='object'){
 if(embedOk(c)&&!embedStandalone(c))
 parts.push(' '+embedInlineText(c)+' ');
 continue;}
-if(t==='script'||t==='style'||t==='noscript'||t==='svg'||t==='button'||t==='select'||t==='textarea'||t==='input'||t==='nav'||t==='header'||t==='aside'||t==='form'||t==='dialog'||t==='footer'||t==='figure'||t==='figcaption'||t==='dl'||t==='blockquote'||t==='address')continue;
+if(t==='script'||t==='style'||t==='noscript'||t==='svg'||t==='canvas'||t==='button'||t==='select'||t==='textarea'||t==='input'||t==='nav'||t==='header'||t==='aside'||t==='form'||t==='dialog'||t==='footer'||t==='figure'||t==='figcaption'||t==='dl'||t==='blockquote'||t==='address')continue;
 if(t==='details'&&foldIdOf(c))continue;
 if(isQuote&&t==='cite'&&c.parentElement===el)continue;
 if(c.hidden||c.getAttribute('aria-hidden')==='true')continue;
@@ -12633,7 +13032,7 @@ blocks.push({k:'qcite',t:cite});total+=cite.length;}
 pushLinks(el,dlScope);pushFnRefs(el);return true;}
 var doneDl=[];
 function emitDlAttachments(el,dl){
-var media=el.querySelectorAll('figure,img,blockquote,address,hr,video,audio,iframe,embed,object');
+var media=el.querySelectorAll('figure,img,blockquote,address,hr,video,audio,iframe,embed,object,canvas,svg');
 for(var i=0;i<media.length;i++){var m=media[i];var mt=m.tagName.toLowerCase();
 if(m.closest('dl')!==dl)continue;
 var mDet=m.closest('details');
@@ -12660,6 +13059,10 @@ if(mt==='iframe'||mt==='embed'||mt==='object'){
 if(m.closest('figure,figcaption,pre,table,tr,td,th,caption,h1,h2,h3,h4,h5,h6,summary,address,dt,button,select,textarea,input'))continue;
 if(!embedOk(m)||!embedStandalone(m))continue;
 if(!emitEmbed(m))return false;continue;}
+if(mt==='canvas'||mt==='svg'){
+if(m.closest('figure,figcaption,pre,table,tr,td,th,caption,h1,h2,h3,h4,h5,h6,summary,address,dt,a,button,select,textarea,input'))continue;
+if(!graphicOk(m)||!graphicStandalone(m))continue;
+if(!emitGraphic(m))return false;continue;}
 if(blocks.length>=1500){trunc=true;return false;}
 if(mt==='figure'){if(!emitFigure(m,dl))return false;continue;}
 if(!imgOk(m))continue;
@@ -12703,7 +13106,7 @@ var irole=(it.getAttribute('role')||'').toLowerCase();
 if(irole==='presentation'||irole==='none')continue;
 entries.push({el:it,kind:'hr',t:'',note:-1});continue;}
 var t=blockText(it);
-if(!t&&!it.querySelector('dl,figure,img,blockquote,address,video,audio,iframe,embed,object'))continue;
+if(!t&&!it.querySelector('dl,figure,img,blockquote,address,video,audio,iframe,embed,object,canvas,svg'))continue;
 var itTag=it.tagName.toLowerCase();
 entries.push({el:it,kind:(t||itTag==='dt'||itTag==='dd')?itTag:'p',t:t,note:-1});}
 if(entries.length===0){
@@ -12792,7 +13195,7 @@ if(!emitAddress(el,forceAddrP))break;
 continue;}
 if(tag!=='img'&&el.closest('address'))continue;
 if((el.closest(skip)&&tag!=='iframe'&&tag!=='embed'&&
-tag!=='object')||inJunk(el,root))continue;
+tag!=='object'&&tag!=='canvas'&&tag!=='svg')||inJunk(el,root))continue;
 var ownerNote=-1;for(var oni=0;oni<noteEls.length;oni++){
 if(noteEls[oni]===el||noteEls[oni].contains(el)){ownerNote=oni;break;}}
 if(ownerNote>=0){if(!emitNote(noteEls[ownerNote],noteFrags[ownerNote]))break;continue;}
@@ -12890,6 +13293,16 @@ if(etn==='ul'||etn==='ol')edepth++;eanc=eanc.parentElement;}
 if(edepth>6)continue;
 if(!emitEmbed(el))break;
 continue;}
+if(tag==='canvas'||tag==='svg'){
+if(el.closest('figure,figcaption,pre,table,tr,td,th,caption,h1,h2,h3,h4,h5,h6,summary,address,dt,a,button,select,textarea,input'))continue;
+if(el.closest('aside'))continue;
+if(!graphicOk(el)||!graphicStandalone(el))continue;
+var gdepth=0;var ganc=el.parentElement;
+while(ganc&&ganc!==root){var gtn=ganc.tagName.toLowerCase();
+if(gtn==='ul'||gtn==='ol')gdepth++;ganc=ganc.parentElement;}
+if(gdepth>6)continue;
+if(!emitGraphic(el))break;
+continue;}
 var anc=el.parentElement;var nested=false;var quoteNested=false;
 var quoteDecided=false;var depth=0;
 while(anc&&anc!==root){var tn=anc.tagName.toLowerCase();
@@ -12916,12 +13329,14 @@ var kind=tag==='tr'?'pre':(tag==='figcaption'||tag==='caption')?'p':tag;
 var t='';
 if(tag==='tr'){var cells=el.querySelectorAll('th,td');var parts=[];
 for(var ci=0;ci<cells.length;ci++){
-var ct=cells[ci].querySelector('details,math,video,audio,iframe,embed,object')?blockText(cells[ci]):textOf(cells[ci],false);
+var ct=cells[ci].querySelector('details,math,video,audio,iframe,embed,object,canvas,svg')?blockText(cells[ci]):textOf(cells[ci],false);
 if(ct)parts.push(ct);}
-t=parts.join(' | ');}else if(tag==='pre'&&el.querySelector('math,video,audio,iframe,embed,object')){
+t=parts.join(' | ');}else if(tag==='pre'&&el.querySelector('math,video,audio,iframe,embed,object,canvas,svg')){
 var pcl=el.cloneNode(true);replaceMathInClone(pcl);
 replaceMediaInClone(pcl,el,true);
 replaceEmbedInClone(pcl,el,true);
+var prm=pcl.querySelectorAll('canvas,svg');
+for(var pri=0;pri<prm.length;pri++)prm[pri].remove();
 t=(pcl.textContent||'').trim();}
 else{t=tag==='pre'?textOf(el,true):blockText(el);}
 if(!t||(t===prev&&foldKey(currentFoldPath)===prevFoldKey))continue;
@@ -19908,7 +20323,7 @@ mod tests {
             "closest('figure')",
             "closest('picture')",
             "seenPictures",
-            "c:(fmedia.length||fembeds.length)?'':fcap.slice(0,2000)",
+            "c:(fmedia.length||fembeds.length||fgraphics.length)?'':fcap.slice(0,2000)",
             "n:fimgs.length",
             "alts:falts",
             "fimgs.length===0&&fmedia.length===0",
@@ -20551,7 +20966,7 @@ mod tests {
             "doneDl",
             "ancDl",
             "closest('dl')",
-            "querySelector('figure,figcaption,dl,math,video,audio,iframe,embed,object'+extra)",
+            "querySelector('figure,figcaption,dl,math,video,audio,iframe,embed,object,canvas,svg'+extra)",
             "caption,dt,dd",
             "pushLinks(el,dl)",
         ] {
@@ -22141,8 +22556,8 @@ mod tests {
             "hasAttribute('autoplay')",
             "a.closest('video,audio')",
             "aa.closest('video,audio')",
-            "c:(fmedia.length||fembeds.length)?'':fcap.slice(0,2000)",
-            "emitMedia(fmedia[fm],fm===0&&capForMedia?fcap:'')",
+            "c:(fmedia.length||fembeds.length||fgraphics.length)?'':fcap.slice(0,2000)",
+            "emitMedia(fmedia[fm],fm===0&&capTarget==='media'?fcap:'')",
             "figure,img,blockquote,address,hr,video,audio",
         ] {
             assert!(script.contains(wajib), "{wajib}");
@@ -22400,8 +22815,8 @@ mod tests {
             "[sematan: ",
             "a.closest('iframe,embed,object')",
             "aa.closest('iframe,embed,object')",
-            "c:(fmedia.length||fembeds.length)?'':fcap.slice(0,2000)",
-            "emitEmbed(fembeds[fe],fe===0&&!capForMedia?fcap:'')",
+            "c:(fmedia.length||fembeds.length||fgraphics.length)?'':fcap.slice(0,2000)",
+            "emitEmbed(fembeds[fe],fe===0&&capTarget==='embed'?fcap:'')",
             "figure,img,blockquote,address,hr,video,audio,iframe,embed,object",
             "par.closest('iframe,embed,object')",
         ] {
@@ -22411,6 +22826,243 @@ mod tests {
             "getAttribute('srcdoc')",
             "mailto",
             "tel:",
+        ] {
+            assert!(!script.contains(terlarang), "{terlarang}");
+        }
+    }
+
+    #[test]
+    fn mode_baca_grafis_penanda_label_dan_batas() {
+        // Canvas/svg berdiri sendiri jadi blok penanda:
+        // label jujur buatan UI beda per jenis, teks
+        // pendamping disanitasi host (bidi/kontrol
+        // dibuang, pola kredensial alamat di dalamnya
+        // dibuang seluruh userinfo-nya), tanpa teks
+        // pendamping pun bloknya tetap ada berlabel UI.
+        let body = format!(
+            "{{\"cmd\":\"reader\",\"id\":7,\"token\":42,\"title\":\"Judul\",\"blocks\":[\
+             {{\"k\":\"p\",\"t\":\"Pembuka artikel yang cukup panjang buat dibaca.\"}},\
+             {{\"k\":\"canvas\",\"t\":{}}},\
+             {{\"k\":\"svg\"}},\
+             {{\"k\":\"p\",\"t\":\"Penutup artikel yang juga cukup panjang.\"}}]}}",
+            serde_json::to_string(
+                "Grafik\u{202e}\u{0007} https://pengguna:rahasia@contoh.id/grafik di pelabuhan"
+            )
+            .unwrap()
+        );
+        let (_, _, doc) = parse_reader_payload(&body).unwrap();
+        let kinds: Vec<&str> =
+            doc.blocks.iter().map(|b| b.kind.as_str()).collect();
+        assert_eq!(kinds, ["p", "canvas", "svg", "p"]);
+        assert_eq!(
+            doc.blocks[1].text,
+            "Grafik https://contoh.id/grafik di pelabuhan"
+        );
+        assert!(!doc.blocks[1].text.contains("rahasia"));
+        assert!(!doc.blocks[1].text.contains("pengguna"));
+        assert!(doc.blocks[2].text.is_empty());
+        assert!(doc.blocks[1].url.is_empty());
+        assert!(doc.blocks[1].embed_host.is_empty());
+        assert_eq!(
+            reader_graphic_placeholder_label("canvas", false),
+            "Canvas — tidak digambar di mode baca"
+        );
+        assert_eq!(
+            reader_graphic_placeholder_label("canvas", true),
+            "Canvas — not drawn in reader mode"
+        );
+        assert_eq!(
+            reader_graphic_placeholder_label("svg", false),
+            "SVG — tidak digambar di mode baca"
+        );
+        assert_eq!(
+            reader_graphic_placeholder_label("svg", true),
+            "SVG — not drawn in reader mode"
+        );
+        assert_eq!(
+            reader_graphic_extra_label(7, false),
+            "7 grafis lain tidak ditampilkan di mode baca"
+        );
+        assert_eq!(
+            reader_graphic_extra_label(7, true),
+            "7 more graphics are not shown in reader mode"
+        );
+        // dua grafis berurutan berteks sama tetap dua
+        // penanda, tidak didedupe teks berurutan
+        let (_, _, doc) = parse_reader_payload(&reader_payload(&[
+            ("p", "Pembuka artikel yang cukup panjang buat dibaca."),
+            ("svg", "Diagram yang sama"),
+            ("svg", "Diagram yang sama"),
+        ]))
+        .unwrap();
+        assert_eq!(
+            doc.blocks.iter().filter(|b| b.kind == "svg").count(),
+            2
+        );
+        // teks pendamping yang mengulang paragraf artikel
+        // persis dibuang host, bloknya tetap ada
+        let (_, _, doc) = parse_reader_payload(&reader_payload(&[
+            ("p", "Kapal berangkat dari pelabuhan pagi ini."),
+            ("canvas", "Kapal berangkat dari pelabuhan pagi ini."),
+            ("p", "Penutup artikel yang juga cukup panjang."),
+        ]))
+        .unwrap();
+        let grafik =
+            doc.blocks.iter().find(|b| b.kind == "canvas").unwrap();
+        assert!(grafik.text.is_empty());
+        // di atas batas panjang dipotong di batas kata
+        // dengan elipsis di host
+        let panjang = "kata pendamping ".repeat(40);
+        let (_, _, doc) = parse_reader_payload(&reader_payload(&[
+            ("p", "Pembuka artikel yang cukup panjang buat dibaca."),
+            ("svg", panjang.trim()),
+        ]))
+        .unwrap();
+        let grafik = doc.blocks.iter().find(|b| b.kind == "svg").unwrap();
+        assert!(grafik.text.chars().count() <= READER_MAX_GRAPHIC_TEXT_CHARS);
+        assert!(grafik.text.ends_with('…'));
+        assert!(doc.truncated);
+        // jumlah blok grafis dibatasi host (canvas dan svg
+        // satu jatah) dan kelebihannya diringkas satu
+        // graphicextra berjumlah kelebihan, teks titipan
+        // ringkasannya dibuang
+        let mut blocks: Vec<serde_json::Value> = vec![serde_json::json!(
+            {"k": "p", "t": "Pembuka artikel yang cukup panjang buat dibaca."}
+        )];
+        blocks.push(serde_json::json!({
+            "k": "graphicextra", "t": "titipan halaman", "n": 3
+        }));
+        for i in 0..(READER_MAX_GRAPHIC_BLOCKS + 5) {
+            blocks.push(serde_json::json!({
+                "k": if i % 2 == 0 { "canvas" } else { "svg" },
+                "t": format!("Grafis nomor {i}")
+            }));
+        }
+        let body = serde_json::json!({
+            "cmd": "reader", "id": 7, "token": 42,
+            "title": "Judul", "blocks": blocks
+        })
+        .to_string();
+        let (_, _, doc) = parse_reader_payload(&body).unwrap();
+        assert_eq!(
+            doc.blocks
+                .iter()
+                .filter(|b| b.kind == "canvas" || b.kind == "svg")
+                .count(),
+            READER_MAX_GRAPHIC_BLOCKS
+        );
+        let extra: Vec<&ReaderBlock> = doc
+            .blocks
+            .iter()
+            .filter(|b| b.kind == "graphicextra")
+            .collect();
+        assert_eq!(extra.len(), 1);
+        assert_eq!(extra[0].image_count, 8);
+        assert!(extra[0].text.is_empty());
+        assert!(doc.truncated);
+        // ringkasan berjumlah nol dibuang, jumlah raksasa
+        // dibatasi host
+        let body = "{\"cmd\":\"reader\",\"id\":7,\"token\":42,\"title\":\"Judul\",\"blocks\":[\
+            {\"k\":\"p\",\"t\":\"Pembuka artikel yang cukup panjang buat dibaca.\"},\
+            {\"k\":\"graphicextra\",\"n\":0},\
+            {\"k\":\"graphicextra\",\"n\":999999}]}";
+        let (_, _, doc) = parse_reader_payload(body).unwrap();
+        let extra: Vec<&ReaderBlock> = doc
+            .blocks
+            .iter()
+            .filter(|b| b.kind == "graphicextra")
+            .collect();
+        assert_eq!(extra.len(), 1);
+        assert_eq!(extra[0].image_count, READER_MAX_GRAPHIC_EXTRA);
+        // blok penanda grafis tidak menghitung ambang
+        // ketersediaan
+        let doc_grafis_saja = ReaderDoc {
+            blocks: vec![
+                ReaderBlock {
+                    kind: "canvas".into(),
+                    text: "x".repeat(500),
+                    ..Default::default()
+                },
+                ReaderBlock {
+                    kind: "svg".into(),
+                    text: "y".repeat(500),
+                    ..Default::default()
+                },
+                ReaderBlock {
+                    kind: "graphicextra".into(),
+                    image_count: 3,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        assert!(!reader_available(&doc_grafis_saja));
+        // grafis di jalur lipatan tidak tampil sebelum
+        // dibuka, tampil di posisinya sesudah dibuka
+        let body = "{\"cmd\":\"reader\",\"id\":7,\"token\":42,\"title\":\"Judul\",\"blocks\":[\
+            {\"k\":\"summary\",\"t\":\"Rincian tambahan\",\"fid\":1},\
+            {\"k\":\"svg\",\"t\":\"Diagram di lipatan\",\"f\":[1]}]}";
+        let (_, _, doc) = parse_reader_payload(body).unwrap();
+        assert_eq!(doc.blocks[1].kind, "svg");
+        assert_eq!(doc.blocks[1].fold_path, [1]);
+        assert!(!reader_block_visible(&doc.blocks[1], &[]));
+        assert!(reader_block_visible(&doc.blocks[1], &[1]));
+        // blok penanda grafis di antara dt/dd tidak
+        // memutus kelompok definisinya
+        let (_, _, doc) = parse_reader_payload(&reader_payload(&[
+            ("dt", "Pelabuhan"),
+            ("canvas", "Grafik dermaga"),
+            ("dd", "Tempat kapal bersandar dan bongkar muat."),
+        ]))
+        .unwrap();
+        let kinds: Vec<&str> =
+            doc.blocks.iter().map(|b| b.kind.as_str()).collect();
+        assert_eq!(kinds, ["dt", "canvas", "dd"]);
+    }
+
+    #[test]
+    fn mode_baca_grafis_script_berdiri_sendiri_dan_yang_dibuang() {
+        // Script ekstraksi: canvas/svg ikut dipindai,
+        // yang berdiri sendiri jadi blok penanda berlabel
+        // UI, grafis figure menyatu dengan caption sekali,
+        // ikon kecil/dekoratif/nav/sidebar/promosi/tengah
+        // kalimat/tautan/tombol/details tertutup dibuang,
+        // isi fallback canvas dan isi svg tidak pernah
+        // dibaca sebagai isi atau jadi baris klik, dan
+        // jumlah blok grafis dibatasi dengan ringkasan
+        // kelebihan.
+        let script = reader_extract_script(7, 42);
+        for wajib in [
+            "iframe,embed,object,canvas,svg",
+            "graphicOk",
+            "graphicStandalone",
+            "graphicCompanion",
+            "graphicVisible",
+            "emitGraphic",
+            "ownGraphics",
+            "doneGraphic",
+            "graphicCount>=20",
+            "k:'graphicextra',t:'',n:0",
+            "k:graphicKind(el),t:t",
+            "r.width<=48&&r.height<=48",
+            "par.closest('svg,canvas,math,video,audio,iframe,embed,object,template')",
+            "a.closest('svg,canvas')",
+            "aa.closest('svg,canvas')",
+            "c:(fmedia.length||fembeds.length||fgraphics.length)?'':fcap.slice(0,2000)",
+            "emitGraphic(fgraphics[fg2],fg2===0&&capTarget==='graphic'?fcap:'')",
+            "figure,img,blockquote,address,hr,video,audio,iframe,embed,object,canvas,svg",
+            "tag!=='canvas'&&tag!=='svg'",
+        ] {
+            assert!(script.contains(wajib), "{wajib}");
+        }
+        // isi grafis tidak pernah digambar/dimuat: script
+        // tidak menyentuh konteks canvas, serialisasi svg,
+        // atau sumber gambar di dalam svg
+        for terlarang in [
+            "getContext",
+            "toDataURL",
+            "XMLSerializer",
+            "outerHTML",
         ] {
             assert!(!script.contains(terlarang), "{terlarang}");
         }

@@ -1120,6 +1120,11 @@ fn reader_kind_depth(kind: &str) -> (&str, usize) {
 /// pendampingnya, garis kiri aksen yang sama, tanpa
 /// tombol putar/klik memuat dan tidak pernah jadi
 /// area klik atau tautan),
+/// kepala+isi penanda grafis graphichead/graphic 18px
+/// (label jujur tidak digambarnya buatan UI di baris
+/// sendiri di atas teks pendampingnya, garis kiri
+/// aksen yang sama, tanpa gambar/tombol dan tidak
+/// pernah jadi area klik),
 /// pemisah hr 0px (garisnya selebar
 /// kolom teks, hanya menjorok sedalam lipatannya),
 /// entri daftar isi toc0-toc3
@@ -1131,7 +1136,7 @@ fn reader_row_indent(kind: &str, scale: f64) -> i32 {
         "dd" => s(scale, 24),
         "li" | "blockquote" | "a" | "fnref" | "fn" | "summary"
         | "address" | "addresshead" | "tablecaption" | "tablerow"
-        | "tablehead" | "aside" | "asidehead" | "math" | "mathhead" | "media" | "mediahead" | "embed" | "embedhead" => s(scale, 18),
+        | "tablehead" | "aside" | "asidehead" | "math" | "mathhead" | "media" | "mediahead" | "embed" | "embedhead" | "graphic" | "graphichead" => s(scale, 18),
         "toc1" => s(scale, 14),
         "toc2" => s(scale, 28),
         "toc3" => s(scale, 42),
@@ -1146,7 +1151,9 @@ fn reader_row_indent(kind: &str, scale: f64) -> i32 {
 /// kecilnya, isi rumus math rapat 6px menempel label
 /// kecilnya, teks pendamping media rapat 6px menempel
 /// label tidak dimuatnya, host/teks pendamping sematan
-/// rapat 6px menempel label tidak dimuatnya, baris tabel
+/// rapat 6px menempel label tidak dimuatnya, teks
+/// pendamping grafis rapat 6px menempel label tidak
+/// digambarnya, baris tabel
 /// tablerow/tablehead rapat 6px
 /// menempel caption dan baris sebelumnya jadi satu tabel
 /// utuh, baris
@@ -1160,6 +1167,7 @@ fn reader_row_gap(kind: &str, scale: f64) -> i32 {
         || kind == "math"
         || kind == "media"
         || kind == "embed"
+        || kind == "graphic"
         || kind == "tablerow"
         || kind == "tablehead"
     {
@@ -1258,6 +1266,16 @@ fn reader_active_toc_row(
 /// pernah jadi area klik, jadi kliknya tidak memuat
 /// sumber luar; ringkasan embedextra tampil sebagai
 /// baris embedhead berlabel jumlah buatan UI),
+/// graphichead label kecil (14px) penanda grafis
+/// buatan UI aksen jujur tidak digambar di mode baca
+/// di barisnya sendiri di atas graphic teks
+/// pendampingnya yang redup menjorok sebaris kolom
+/// teks membungkus bergaris kiri yang sama, jarak
+/// tegaknya rapat ke labelnya (tanpa gambar, tombol,
+/// atau area klik, jadi kliknya tidak menggambar/
+/// memuat apa pun; ringkasan graphicextra tampil
+/// sebagai baris graphichead berlabel jumlah buatan
+/// UI),
 /// tablecaption caption tabel isi halaman di atas
 /// tabelnya lebih kecil (14px) dan redup rata kiri
 /// menjorok bergaris kiri yang sama, bukan label sistem,
@@ -1320,7 +1338,7 @@ unsafe fn paint_reader(hdc: HDC, w: i32, h: i32, sh: &Shared, p: &Palette) {
                 || base_kind == "tablehead"
             {
                 sh.font_reader_bold
-            } else if base_kind == "tablecaption" || base_kind == "asidehead" || base_kind == "mathhead" || base_kind == "mediahead" || base_kind == "embedhead" {
+            } else if base_kind == "tablecaption" || base_kind == "asidehead" || base_kind == "mathhead" || base_kind == "mediahead" || base_kind == "embedhead" || base_kind == "graphichead" {
                 sh.font
             } else {
                 sh.font_reader
@@ -1381,7 +1399,7 @@ unsafe fn paint_reader(hdc: HDC, w: i32, h: i32, sh: &Shared, p: &Palette) {
                     || base_kind == "tablehead"
                 {
                     sh.font_reader_bold
-                } else if base_kind == "tablecaption" || base_kind == "asidehead" || base_kind == "mathhead" || base_kind == "mediahead" || base_kind == "embedhead" {
+                } else if base_kind == "tablecaption" || base_kind == "asidehead" || base_kind == "mathhead" || base_kind == "mediahead" || base_kind == "embedhead" || base_kind == "graphichead" {
                     sh.font
                 } else if base_kind == "a" || base_kind == "fnref" || toc_entry {
                     sh.font_reader_link
@@ -1412,6 +1430,8 @@ unsafe fn paint_reader(hdc: HDC, w: i32, h: i32, sh: &Shared, p: &Palette) {
                 || base_kind == "mediahead"
                 || base_kind == "embed"
                 || base_kind == "embedhead"
+                || base_kind == "graphic"
+                || base_kind == "graphichead"
                 || base_kind == "tablecaption"
                 || base_kind == "tablerow"
                 || base_kind == "tablehead"
@@ -1439,8 +1459,8 @@ unsafe fn paint_reader(hdc: HDC, w: i32, h: i32, sh: &Shared, p: &Palette) {
             let color = match base_kind {
                 "h2" | "h3" | "h4" | "h5" | "h6" | "a" | "tochead" | "toc0"
                 | "toc1" | "toc2" | "toc3" | "fnref" | "notehead"
-                | "summary" | "addresshead" | "asidehead" | "mathhead" | "mediahead" | "embedhead" => p.accent,
-                "blockquote" | "qcite" | "pre" | "note" | "tablecaption" | "aside" | "media" | "embed" => p.muted,
+                | "summary" | "addresshead" | "asidehead" | "mathhead" | "mediahead" | "embedhead" | "graphichead" => p.accent,
+                "blockquote" | "qcite" | "pre" | "note" | "tablecaption" | "aside" | "media" | "embed" | "graphic" => p.muted,
                 _ => p.fg,
             };
             let r = RECT { left: x0 + indent, top: y, right: x0 + col_w, bottom };
