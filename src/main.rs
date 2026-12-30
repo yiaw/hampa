@@ -9294,6 +9294,41 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                                 b.text.clone(),
                                 kind_at("address", depth),
                             ));
+                        } else if b.kind == "table" {
+                            // Tabel data sederhana satu blok
+                            // utuh: caption isi halaman di
+                            // atas tabelnya (lebih kecil dan
+                            // redup rata kiri di native,
+                            // bukan label sistem), lalu tiap
+                            // baris sel-selnya urutan kolom
+                            // aslinya dengan sel kosong tetap
+                            // di posisinya. Baris header
+                            // tebal, th di baris campuran
+                            // berkurung sudut buatan UI.
+                            // Tautan http/https di sel baris a
+                            // tersendiri sesudahnya; mailto/
+                            // tel tetap teks sel biasa.
+                            if !b.table_caption.is_empty() {
+                                rows.push((
+                                    b.table_caption.clone(),
+                                    kind_at("tablecaption", depth),
+                                ));
+                            }
+                            for row in &b.table_rows {
+                                let (label, header) =
+                                    reader_table_row_label(row, en);
+                                rows.push((
+                                    label,
+                                    kind_at(
+                                        if header {
+                                            "tablehead"
+                                        } else {
+                                            "tablerow"
+                                        },
+                                        depth,
+                                    ),
+                                ));
+                            }
                         } else if b.kind == "qcite" {
                             // Baris sumber kutipan berlabel
                             // buatan UI, jenis qcite membuat

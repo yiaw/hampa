@@ -8210,6 +8210,44 @@ pub const READER_MAX_FOLD_DEPTH: usize = 6;
 pub const READER_MAX_ADDRESS_CHARS: usize = 1_000;
 pub const READER_MAX_ADDRESS_LINES: usize = 12;
 pub const READER_MAX_ADDRESS_LINE_CHARS: usize = 300;
+/// Tabel data sederhana artikel mode baca: satu tabel
+/// terluar jadi satu blok table utuh (caption di atasnya
+/// sebagai teks isi halaman yang lebih kecil dan redup di
+/// panel, bukan label sistem; baris-barisnya sel per sel
+/// dengan sel kosong tetap di posisi kolomnya dan baris
+/// tidak rata dirapikan dengan sel kosong, tanpa
+/// mengarang isi). Sel header th dibedakan visual dari td
+/// dan scope aslinya hanya dipertahankan bila nilainya
+/// sah (col/row/colgroup/rowgroup). Batas per tabel mana
+/// yang tercapai dulu: maks READER_MAX_TABLE_ROWS baris,
+/// READER_MAX_TABLE_COLS kolom, dan
+/// READER_MAX_TABLE_CELLS sel; teks caption dan tiap sel
+/// dibatasi terpisah di host. Tabel layout/kompleks/
+/// bersarang aneh (role presentasi, sel membentang, isi
+/// blok di sel, tabel di dalam sel) turun jadi paragraf
+/// per baris di script supaya isinya tidak hilang dan
+/// tidak dipanen dobel. Gambar di sel jadi penanda teks
+/// ringkas dari alt-nya tanpa unduhan baru, tautan di sel
+/// mengikuti pola tautan mode baca yang sama: hanya
+/// http/https berhost yang jadi baris bisa diklik dengan
+/// host asli dan userinfo dibuang, mailto:/tel: tetap
+/// teks sel biasa dan tidak membuka aplikasi luar. Tabel
+/// di dalam lipatan details tertutup membawa jalur
+/// lipatannya seperti blok lain, jadi tidak bocor sebelum
+/// lipatannya dibuka. Hidup di memori saja bersama
+/// dokumennya, termasuk tab privat dan Sekali Pakai; nol
+/// proses/renderer/unduhan baru dan tanpa shortcut baru.
+pub const READER_MAX_TABLE_ROWS: usize = 100;
+pub const READER_MAX_TABLE_COLS: usize = 12;
+pub const READER_MAX_TABLE_CELLS: usize = 1_000;
+pub const READER_MAX_TABLE_CAPTION_CHARS: usize = 320;
+pub const READER_MAX_TABLE_CELL_CHARS: usize = 1_000;
+/// Penanda gambar di satu sel tabel: jumlah alt dan
+/// panjang tiap alt dibatasi terpisah supaya sel penuh
+/// gambar tidak membengkakkan panel; gambarnya sendiri
+/// tidak pernah dimuat.
+pub const READER_MAX_TABLE_CELL_IMAGES: usize = 4;
+pub const READER_MAX_TABLE_CELL_IMAGE_ALT_CHARS: usize = 120;
 
 /// Alasan mode baca tidak tersedia, dari script ekstraksi
 /// (allowlist, divalidasi host) atau keadaan tab. Labelnya
@@ -8227,6 +8265,30 @@ pub enum ReaderUnavailable {
     /// Isi hanya ada di iframe yang tidak dibaca script;
     /// URL iframe tidak pernah di-fetch sebagai jalan pintas.
     Iframe,
+}
+
+/// Satu sel tabel data sederhana mode baca, sudah
+/// disanitasi dan dibatasi host. `header` hanya buat th,
+/// `scope` hanya nilai scope sah th (col/row/colgroup/
+/// rowgroup, huruf kecil), `images` alt gambar di sel itu
+/// buat penanda teks ringkas (gambar tidak pernah
+/// dimuat). Sel kosong teksnya kosong dan posisinya
+/// dipertahankan; penanda kosongnya buatan UI di panel.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReaderTableCell {
+    pub text: String,
+    pub header: bool,
+    pub scope: String,
+    pub images: Vec<String>,
+}
+
+/// Satu baris tabel data sederhana mode baca; jumlah
+/// selnya sudah dirapikan host ke jumlah kolom tabelnya
+/// (baris pendek ditambah sel kosong di ujung, tanpa
+/// mengarang isi).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReaderTableRow {
+    pub cells: Vec<ReaderTableCell>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -8255,6 +8317,19 @@ pub struct ReaderBlock {
     /// http/https di dalamnya baris a sesudahnya dengan
     /// host asli dan userinfo dibuang, mailto:/tel:
     /// tetap teks biasa tidak bisa diklik),
+    /// table (tabel data sederhana terluar sebagai satu
+    /// blok utuh: caption isi halaman di `table_caption`
+    /// tampil di atas tabelnya lebih kecil dan redup,
+    /// baris/selnya di `table_rows` dengan th dibedakan
+    /// visual dari td dan scope sahnya dipertahankan,
+    /// sel kosong tetap di posisi kolomnya, baris tidak
+    /// rata dirapikan host; teks `text` bentuk ratanya
+    /// buat hitungan batas/ketersediaan. Tabel layout/
+    /// kompleks/bersarang aneh sudah turun jadi paragraf
+    /// per baris di script, tautan http/https di sel jadi
+    /// baris a sesudahnya dengan host asli dan userinfo
+    /// dibuang, mailto:/tel: tetap teks sel biasa, gambar
+    /// di sel penanda teks ringkas tanpa unduhan),
     /// img (penanda gambar dihilangkan; teks = keterangan
     /// figcaption yang menyatu ke penanda, atau alt bila
     /// keterangan kosong, sudah disanitasi dan dibatasi,
@@ -8312,6 +8387,19 @@ pub struct ReaderBlock {
     /// tetap tampil dan kliknya mengikuti tautan, bukan
     /// membuka lipatan.
     pub fold_path: Vec<usize>,
+    /// Caption tabel hanya buat blok table: teks caption
+    /// isi halaman yang sudah disanitasi dan dibatasi
+    /// host, tampil di atas tabelnya lebih kecil dan
+    /// redup rata kiri; bukan label sistem, jadi isinya
+    /// tetap terbaca sebagai isi halaman. Jenis lain
+    /// selalu kosong.
+    pub table_caption: String,
+    /// Baris/sel tabel hanya buat blok table, sudah
+    /// dibatasi baris/kolom/sel mana yang tercapai dulu
+    /// dan dirapikan host; jenis lain selalu kosong.
+    /// Hidup di memori saja bersama dokumen mode baca,
+    /// tidak pernah ke disk/sesi/riwayat/log.
+    pub table_rows: Vec<ReaderTableRow>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -8794,7 +8882,8 @@ pub fn reader_note_label(number: usize, text: &str, en: bool) -> String {
 /// dokumen dipertahankan apa adanya (Pangu), baris
 /// lampiran sesudah istilah/definisi (tautan a, penanda
 /// gambar img, penanda catatan fnref, kutipan blockquote
-/// beserta baris sumber qcite-nya, blok kontak address)
+/// beserta baris sumber qcite-nya, blok kontak address,
+/// blok table)
 /// tidak memutus
 /// kelompoknya. dt baru sesudah dd memulai kelompok
 /// berikutnya. dt tanpa dd sesudahnya dan dd tanpa dt
@@ -8810,7 +8899,7 @@ pub fn reader_note_label(number: usize, text: &str, en: bool) -> String {
 /// dokumennya, termasuk tab privat dan Sekali Pakai.
 pub fn normalize_reader_definition_lists(blocks: &mut [ReaderBlock]) {
     fn lampiran(kind: &str) -> bool {
-        matches!(kind, "a" | "img" | "fnref" | "blockquote" | "qcite" | "address")
+        matches!(kind, "a" | "img" | "fnref" | "blockquote" | "qcite" | "address" | "table")
     }
     let mut i = 0;
     while i < blocks.len() {
@@ -8962,6 +9051,263 @@ pub fn normalize_reader_address_text(raw: &str) -> (String, bool) {
         text = format!("{}…", kept.trim_end());
     }
     (text, cut)
+}
+
+/// Potong teks caption/sel tabel ke batas hurufnya di
+/// batas kata dengan elipsis. Nilai kedua true bila
+/// terpotong.
+fn truncate_reader_table_text(text: &str, max_chars: usize) -> (String, bool) {
+    if text.chars().count() <= max_chars {
+        return (text.to_string(), false);
+    }
+    if max_chars == 0 {
+        return (String::new(), true);
+    }
+    let mut cut: String = text.chars().take(max_chars - 1).collect();
+    if let Some(pos) = cut.rfind(' ') {
+        if pos > max_chars / 2 {
+            cut.truncate(pos);
+        }
+    }
+    (format!("{}…", cut.trim_end()), true)
+}
+
+/// Bentuk rata satu blok table buat hitungan batas dan
+/// ketersediaan: caption lalu tiap baris sel-selnya
+/// dipisah " | ", sel kosong tetap menyumbang pemisahnya
+/// jadi posisi kolomnya tidak hilang dari bentuk rata.
+pub fn reader_table_text(caption: &str, rows: &[ReaderTableRow]) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if !caption.is_empty() {
+        parts.push(caption.to_string());
+    }
+    for row in rows {
+        parts.push(
+            row.cells
+                .iter()
+                .map(|c| c.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" | "),
+        );
+    }
+    parts.join("\n")
+}
+
+/// Normalisasi tabel data sederhana di host (payload
+/// script tidak dipercaya): caption (`c`) dan teks tiap
+/// sel disanitasi seperti teks mode baca lain
+/// (kontrol/bidi/zero-width dibuang) dan dibatasi,
+/// header hanya dari penanda `h` sel, scope hanya nilai
+/// sah th (col/row/colgroup/rowgroup), alt gambar sel
+/// (`alts`) dibatasi jumlah dan panjangnya buat penanda
+/// teks ringkas. Batas per tabel mana yang tercapai
+/// dulu: maks READER_MAX_TABLE_ROWS baris,
+/// READER_MAX_TABLE_COLS kolom per baris, dan
+/// READER_MAX_TABLE_CELLS sel total; selebihnya dibuang
+/// dengan penanda terpotong. Baris tidak rata dirapikan
+/// ke jumlah kolom terlebar dengan sel kosong di ujung
+/// tanpa mengarang isi, sel kosong di tengah tetap di
+/// posisi kolomnya. Total huruf caption+sel+alt juga
+/// tidak melewati `budget` (batas blok dan sisa total
+/// dokumen): sel terakhir yang tidak muat dipotong
+/// elipsis, baris sesudahnya dibuang. Mengembalikan
+/// (caption, baris, bentuk rata, terpotong); baris kosong
+/// berarti bukan tabel yang layak (tanpa baris, atau
+/// semua sel kosong tanpa gambar) dan pemanggil
+/// menurunkan caption-nya jadi paragraf biasa.
+pub fn normalize_reader_table(
+    raw: &serde_json::Value,
+    budget: usize,
+) -> (String, Vec<ReaderTableRow>, String, bool) {
+    let mut cut = false;
+    let mut sisa = budget;
+    let caption_raw = raw.get("c").and_then(|c| c.as_str()).unwrap_or("");
+    let (caption_clean, _) = sanitize_reader_text(caption_raw, 2_000, false);
+    let (caption, caption_cut) = truncate_reader_table_text(
+        &caption_clean,
+        READER_MAX_TABLE_CAPTION_CHARS.min(sisa),
+    );
+    cut = cut || caption_cut;
+    sisa = sisa.saturating_sub(caption.chars().count());
+    if !caption.is_empty() {
+        // Cadangan pemisah baris bentuk ratanya.
+        sisa = sisa.saturating_sub(1);
+    }
+    let mut rows: Vec<ReaderTableRow> = Vec::new();
+    let mut cell_total = 0usize;
+    let mut cols = 0usize;
+    let mut ada_isi = false;
+    if let Some(raw_rows) = raw.get("rows").and_then(|r| r.as_array()) {
+        for raw_row in raw_rows {
+            if rows.len() >= READER_MAX_TABLE_ROWS {
+                cut = true;
+                break;
+            }
+            let Some(raw_cells) =
+                raw_row.get("cells").and_then(|c| c.as_array())
+            else {
+                continue;
+            };
+            if raw_cells.is_empty() {
+                continue;
+            }
+            // Cadangan pemisah baris bentuk ratanya.
+            sisa = sisa.saturating_sub(1);
+            let mut cells: Vec<ReaderTableCell> = Vec::new();
+            for raw_cell in raw_cells {
+                if cells.len() >= READER_MAX_TABLE_COLS
+                    || cell_total >= READER_MAX_TABLE_CELLS
+                {
+                    cut = true;
+                    break;
+                }
+                let header = raw_cell
+                    .get("h")
+                    .and_then(|h| h.as_bool())
+                    .unwrap_or(false);
+                let scope = if header {
+                    match raw_cell
+                        .get("s")
+                        .and_then(|s| s.as_str())
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .as_deref()
+                    {
+                        Some(
+                            s @ ("col" | "row" | "colgroup" | "rowgroup"),
+                        ) => s.to_string(),
+                        _ => String::new(),
+                    }
+                } else {
+                    String::new()
+                };
+                // Cadangan pemisah " | " bentuk ratanya,
+                // jadi bentuk rata tidak melewati budget.
+                sisa = sisa.saturating_sub(3);
+                let text_raw =
+                    raw_cell.get("t").and_then(|t| t.as_str()).unwrap_or("");
+                let (clean, _) = sanitize_reader_text(text_raw, 4_000, false);
+                let (text, text_cut) = truncate_reader_table_text(
+                    &clean,
+                    READER_MAX_TABLE_CELL_CHARS.min(sisa),
+                );
+                cut = cut || text_cut;
+                sisa = sisa.saturating_sub(text.chars().count());
+                let mut images: Vec<String> = Vec::new();
+                if let Some(alts) =
+                    raw_cell.get("alts").and_then(|a| a.as_array())
+                {
+                    if alts.len() > READER_MAX_TABLE_CELL_IMAGES {
+                        cut = true;
+                    }
+                    for alt in alts.iter().take(READER_MAX_TABLE_CELL_IMAGES) {
+                        let Some(alt) = alt.as_str() else { continue };
+                        let (clean, _) =
+                            sanitize_reader_text(alt, 1_000, false);
+                        let (alt, alt_cut) = truncate_reader_table_text(
+                            &clean,
+                            READER_MAX_TABLE_CELL_IMAGE_ALT_CHARS.min(sisa),
+                        );
+                        cut = cut || alt_cut;
+                        sisa = sisa.saturating_sub(alt.chars().count());
+                        images.push(alt);
+                    }
+                }
+                if !text.is_empty() || !images.is_empty() {
+                    ada_isi = true;
+                }
+                cells.push(ReaderTableCell {
+                    text,
+                    header,
+                    scope,
+                    images,
+                });
+                cell_total += 1;
+            }
+            if cells.is_empty() {
+                continue;
+            }
+            cols = cols.max(cells.len());
+            rows.push(ReaderTableRow { cells });
+            if cell_total >= READER_MAX_TABLE_CELLS {
+                // Batas sel tercapai lebih dulu daripada
+                // batas baris: baris berikutnya tidak
+                // diambil walau masih ada.
+                if raw_rows.len() > rows.len() {
+                    cut = true;
+                }
+                break;
+            }
+            if sisa == 0 {
+                if raw_rows.len() > rows.len() {
+                    cut = true;
+                }
+                break;
+            }
+        }
+    }
+    if rows.is_empty() || !ada_isi {
+        let flat = caption.clone();
+        return (caption, Vec::new(), flat, cut);
+    }
+    // Baris tidak rata dirapikan ke lebar tabel dengan
+    // sel kosong, tanpa mengarang isi.
+    for row in &mut rows {
+        while row.cells.len() < cols {
+            row.cells.push(ReaderTableCell::default());
+        }
+    }
+    let text = reader_table_text(&caption, &rows);
+    (caption, rows, text, cut)
+}
+
+/// Label satu baris tabel buat panel: sel-selnya dipisah
+/// " | " urutan kolom aslinya, sel kosong jadi penanda
+/// kosong buatan UI di posisi kolomnya, gambar di sel
+/// jadi penanda teks ringkas buatan UI dari alt-nya
+/// (gambar tidak pernah dimuat). Nilai kedua true bila
+/// barisnya baris header (semua sel berisinya th), yang
+/// dilukis tebal oleh native; th di baris campuran
+/// dibedakan dengan kurung sudut buatan UI di sekeliling
+/// teksnya supaya tetap beda dari td walau satu baris
+/// satu huruf lukisan. Scope sah th tidak mengubah teks
+/// labelnya, hanya menentukan header itu kepala kolom
+/// atau baris di struktur bloknya.
+pub fn reader_table_row_label(row: &ReaderTableRow, en: bool) -> (String, bool) {
+    let ber_isi: Vec<&ReaderTableCell> = row
+        .cells
+        .iter()
+        .filter(|c| !c.text.is_empty() || !c.images.is_empty())
+        .collect();
+    let header_row =
+        !ber_isi.is_empty() && ber_isi.iter().all(|c| c.header);
+    let label = row
+        .cells
+        .iter()
+        .map(|cell| {
+            let mut parts: Vec<String> = Vec::new();
+            if !cell.text.is_empty() {
+                if cell.header && !header_row {
+                    parts.push(format!("«{}»", cell.text));
+                } else {
+                    parts.push(cell.text.clone());
+                }
+            }
+            for alt in &cell.images {
+                parts.push(reader_image_label(alt, en));
+            }
+            if parts.is_empty() {
+                if en {
+                    "(empty)".to_string()
+                } else {
+                    "(kosong)".to_string()
+                }
+            } else {
+                parts.join(" ")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" | ");
+    (label, header_row)
 }
 
 /// Lipatan details yang diakui panel, divalidasi ulang di
@@ -9128,7 +9474,22 @@ pub fn reader_block_visible(block: &ReaderBlock, open_folds: &[usize]) -> bool {
 /// sama (http/https berhost saja yang bisa diklik, host
 /// asli tampil, userinfo dibuang; mailto:/tel: tetap
 /// teks kontak biasa, tidak membuka aplikasi luar dan
-/// tujuannya tidak pernah dihubungi).
+/// tujuannya tidak pernah dihubungi). Tabel data
+/// sederhana jadi satu blok table utuh yang dinormalisasi
+/// ulang di host (normalize_reader_table): caption (`c`)
+/// isi halaman dan baris/sel (`rows`) disanitasi dan
+/// dibatasi baris/kolom/sel mana yang tercapai dulu, th
+/// dan scope sahnya dipertahankan, sel kosong tetap di
+/// posisi kolomnya dan baris tidak rata dirapikan tanpa
+/// mengarang isi; tabel tanpa baris ber-isi turun jadi
+/// paragraf caption-nya saja. Tabel layout/kompleks/
+/// bersarang aneh sudah turun jadi paragraf per baris di
+/// script jadi isinya tidak hilang/dobel, gambar di sel
+/// penanda teks ringkas dari alt-nya tanpa unduhan, dan
+/// tautan di dalam tabel mengikuti pola tautan mode baca
+/// yang sama (http/https berhost saja yang bisa diklik,
+/// host asli tampil, userinfo dibuang; mailto:/tel:
+/// tetap teks sel biasa, tidak membuka aplikasi luar).
 /// Alasan tidak
 /// tersedia dan penanda media aktif allowlist boolean/
 /// enum pendek dari script, bukan teks bebas halaman.
@@ -9171,31 +9532,54 @@ pub fn parse_reader_payload(body: &str) -> Option<(u64, u64, ReaderDoc)> {
     let raw_blocks = v.get("blocks").and_then(|b| b.as_array());
     if let Some(raw_blocks) = raw_blocks {
         for raw in raw_blocks {
-            let kind = raw.get("k").and_then(|k| k.as_str()).unwrap_or("");
+            let mut kind =
+                raw.get("k").and_then(|k| k.as_str()).unwrap_or("");
             if !matches!(
                 kind,
                 "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "p" | "li"
                     | "blockquote" | "qcite" | "pre" | "dt" | "dd" | "img" | "a"
-                    | "fnref" | "fn" | "summary" | "address"
+                    | "fnref" | "fn" | "summary" | "address" | "table"
             ) {
                 continue;
             }
             // Blok img boleh tanpa `t` bila keterangan/
             // daftar alt-nya ada, fnref memang tanpa teks
             // (labelnya buatan UI), summary boleh kosong
-            // (label lipatannya buatan UI); jenis lain
-            // wajib teks.
+            // (label lipatannya buatan UI), table isinya
+            // terstruktur di `c`/`rows` dan bentuk ratanya
+            // dibangun host; jenis lain wajib teks.
             let text_raw = raw.get("t").and_then(|t| t.as_str());
             if text_raw.is_none()
                 && kind != "img"
                 && kind != "fnref"
                 && kind != "summary"
+                && kind != "table"
             {
                 continue;
             }
             let text_raw = text_raw.unwrap_or("");
             let mut image_count = 0usize;
-            let (mut text, cut) = if kind == "img" {
+            let mut table_caption = String::new();
+            let mut table_rows: Vec<ReaderTableRow> = Vec::new();
+            let (mut text, cut) = if kind == "table" {
+                // Tabel data sederhana dinormalisasi ulang
+                // di host dengan budget batas blok dan sisa
+                // total dokumen, jadi bentuk ratanya tidak
+                // pernah melewati keduanya. Tabel tanpa
+                // baris ber-isi turun jadi paragraf
+                // caption-nya saja, bukan tabel karangan.
+                let budget = READER_MAX_BLOCK_CHARS
+                    .min(READER_MAX_TOTAL_CHARS.saturating_sub(total));
+                let (caption, rows, flat, cut) =
+                    normalize_reader_table(raw, budget);
+                if rows.is_empty() {
+                    kind = "p";
+                } else {
+                    table_caption = caption;
+                    table_rows = rows;
+                }
+                (flat, cut)
+            } else if kind == "img" {
                 // Penanda gambar disatukan di host:
                 // keterangan `c` menang, alt `alts` (atau
                 // `t` tunggal) hanya bila keterangan
@@ -9346,6 +9730,9 @@ pub fn parse_reader_payload(body: &str) -> Option<(u64, u64, ReaderDoc)> {
                 && kind != "fnref"
                 && kind != "summary"
             {
+                if cut {
+                    doc.truncated = true;
+                }
                 continue;
             }
             // Judul dari h1 pertama (atau judul dokumen yang
@@ -9367,7 +9754,9 @@ pub fn parse_reader_payload(body: &str) -> Option<(u64, u64, ReaderDoc)> {
             // kutipan lain, tetap baris sumbernya sendiri.
             // Judul lipatan summary juga tidak, blok kontak
             // address juga tidak (dua kontak berurutan yang
-            // isinya sama tetap dua blok kontak), dan blok
+            // isinya sama tetap dua blok kontak), blok
+            // table juga tidak (dua tabel berurutan yang
+            // isinya sama tetap dua tabel), dan blok
             // berteks sama di jalur lipatan berbeda tidak
             // didedupe: isi lipatan tertutup yang teksnya
             // sama dengan blok tampil di luarnya tetap isi
@@ -9380,6 +9769,7 @@ pub fn parse_reader_payload(body: &str) -> Option<(u64, u64, ReaderDoc)> {
                 && kind != "qcite"
                 && kind != "summary"
                 && kind != "address"
+                && kind != "table"
                 && doc.blocks.last().is_some_and(|b| {
                     b.text == text
                         && b.fold_path == fold_path
@@ -9406,6 +9796,8 @@ pub fn parse_reader_payload(body: &str) -> Option<(u64, u64, ReaderDoc)> {
                         fold_id,
                         fold_open,
                         fold_path: fold_path.clone(),
+                        table_caption: table_caption.clone(),
+                        table_rows: table_rows.clone(),
                     });
                 }
                 doc.truncated = true;
@@ -9424,6 +9816,8 @@ pub fn parse_reader_payload(body: &str) -> Option<(u64, u64, ReaderDoc)> {
                 fold_id,
                 fold_open,
                 fold_path,
+                table_caption,
+                table_rows,
             });
         }
     }
@@ -9494,7 +9888,10 @@ pub fn reader_link_label(text: &str, url: &str) -> String {
 /// (p/li/blockquote/dd definisi) dan total blok minimal
 /// READER_MIN_TOTAL_CHARS huruf. Isi lipatan details
 /// menghitung seperti isi biasa karena memang terekstrak
-/// dan bisa dibuka di panel; alt penanda gambar,
+/// dan bisa dibuka di panel; bentuk rata blok table
+/// menghitung total hurufnya tapi tabelnya sendiri bukan
+/// blok paragraf, jadi halaman tabel saja tetap tidak
+/// tersedia. Alt penanda gambar,
 /// teks tautan, atribusi kutipan, judul lipatan
 /// summary, dan blok kontak address tidak menghitung,
 /// jadi halaman galeri/menu pendek jujur
@@ -9924,7 +10321,40 @@ pub fn reader_result_current(
 /// dihubungi), mailto:/tel: tidak pernah jadi baris
 /// bisa diklik dan tidak membuka aplikasi luar, teks
 /// alamat/nomornya tetap di baris kontaknya; penanda
-/// catatan di address ikut sesudahnya. Nol proses/renderer/
+/// catatan di address ikut sesudahnya. Tabel data
+/// sederhana terluar jadi satu blok table utuh di posisi
+/// DOM-nya: caption-nya teks isi halaman di atas tabel,
+/// baris/selnya apa adanya dengan th dan scope sahnya,
+/// sel kosong tetap di posisi kolomnya, dan isi tabel
+/// itu (caption/baris/sel/gambar/tautan/penanda di
+/// dalamnya) tidak jadi blok lepas lagi jadi tidak
+/// dobel. Tabel layout/kompleks/bersarang aneh (role
+/// presentasi, tabel di dalam sel, sel membentang, isi
+/// blok seperti daftar/figure/kutipan/details di sel,
+/// satu baris/kolom, atau mayoritas tautan tanpa
+/// header/caption) turun jadi paragraf caption lalu
+/// paragraf per baris sel-selnya sendiri, jadi isinya
+/// tidak hilang dan tabel bersarangnya rata sekali di
+/// sel induknya. Tabel di dalam li/blockquote/dt/dd/
+/// figcaption/pre/heading/summary/caption/address/tautan
+/// tetap rata sebagai teks wadahnya; tabel di dalam
+/// figure jadi blok tabelnya sendiri sesudah penanda
+/// figure-nya; tabel langsung di dl jadi blok table
+/// sesudahnya tanpa memutus kelompok dt/dd. Batas per
+/// tabel mana yang tercapai dulu di script sebagai
+/// penghemat payload (100 baris/12 kolom/1.000 sel, host
+/// memvalidasi ulang), gambar di sel jadi penanda teks
+/// ringkas dari alt-nya tanpa unduhan, tautan http/https
+/// di caption/sel jadi baris a sesudah tabelnya dengan
+/// host asli (userinfo dibuang host), mailto:/tel: tetap
+/// teks sel biasa tidak bisa diklik, penanda catatan di
+/// sel ikut sesudahnya dan isi catatan di dalam tabel
+/// tetap isi tabelnya sekali, tidak dobel ke daftar
+/// catatan. Tabel di dalam details tertutup membawa
+/// jalur lipatannya seperti blok lain, jadi tidak bocor
+/// dan tidak dobel sebelum lipatannya dibuka; details
+/// tertutup di dalam sel hanya summary-nya yang rata.
+/// Nol proses/renderer/
 /// unduhan baru dan tanpa shortcut baru; hasilnya memori
 /// saja semua tab termasuk privat/Sekali Pakai.
 /// nav/header/footer/aside/form/dialog/iframe, elemen
@@ -10002,7 +10432,7 @@ function summaryEmits(sum){var d=sum.parentElement;
 if(!d||d.tagName.toLowerCase()!=='details')return false;
 if(foldIdOf(d))return true;
 if(d.closest(skip)||inJunk(d,root))return false;
-if(d.closest('figure,figcaption,pre,tr,td,th,caption,h1,h2,h3,h4,h5,h6,summary,li,blockquote,dt,dd'))return false;
+if(d.closest('figure,figcaption,pre,table,tr,td,th,caption,h1,h2,h3,h4,h5,h6,summary,li,blockquote,dt,dd'))return false;
 return true;}
 var allDetails=root.querySelectorAll('details');
 for(var di=0;di<allDetails.length;di++){if(++scanned>25000)break;
@@ -10011,11 +10441,11 @@ if(foldEls.length>=300)continue;
 var firstSum=det.firstElementChild;
 if(!firstSum||firstSum.tagName.toLowerCase()!=='summary')continue;
 if(det.closest(skip)||inJunk(det,root))continue;
-if(det.closest('figure,figcaption,pre,tr,td,th,caption,h1,h2,h3,h4,h5,h6,summary,a,button,select,textarea,input'))continue;
+if(det.closest('figure,figcaption,pre,table,tr,td,th,caption,h1,h2,h3,h4,h5,h6,summary,a,button,select,textarea,input'))continue;
 if(!visibleReader(det)||!visibleReader(firstSum))continue;
 if(foldPathOf(det).length>=6)continue;
 foldEls.push(det);foldIds.push(foldEls.length);}
-var els=root.querySelectorAll('h1,h2,h3,h4,h5,h6,p,li,blockquote,pre,figure,img,figcaption,caption,tr,dl,details,summary,address');
+var els=root.querySelectorAll('h1,h2,h3,h4,h5,h6,p,li,blockquote,pre,figure,img,figcaption,caption,tr,table,dl,details,summary,address');
 var linkCount=0;var currentFoldPath=[];
 function foldKey(path){return path.join(',');}
 function pushLinks(el,dlScope,direct){
@@ -10099,11 +10529,12 @@ while(dn&&dn!==el){var dnt=dn.tagName.toLowerCase();
 if(/^(p|li|ul|ol|div|section|article|blockquote|dl|dt|dd|figure|figcaption|h[1-6]|pre|tr|td|th|caption|table|details|summary|address)$/.test(dnt)){directOk=false;break;}
 dn=dn.parentElement;}
 if(!directOk)continue;}
-var holder=a.closest('p,li,blockquote,h1,h2,h3,h4,h5,h6,figcaption,caption,dt,dd,summary,address');
+var holder=a.closest('p,li,blockquote,h1,h2,h3,h4,h5,h6,figcaption,caption,dt,dd,summary,address,td,th');
 if(holder&&holder!==el&&!(holder.tagName.toLowerCase()==='summary'&&
 !summaryEmits(holder)&&el.contains(holder))&&
 !(holder.tagName.toLowerCase()==='address'&&el.contains(holder)&&
-/^(summary|figcaption|caption|h[1-6])$/.test(el.tagName.toLowerCase())))continue;
+/^(summary|figcaption|caption|h[1-6])$/.test(el.tagName.toLowerCase()))&&
+!(el.tagName.toLowerCase()==='table'&&el.contains(holder)))continue;
 blocks.push({k:'fnref',t:'',id:refFrags[i].slice(0,800)});}}
 var emittedNotes=[];
 function emitNote(el,frag){if(emittedNotes.indexOf(el)>=0)return true;emittedNotes.push(el);
@@ -10142,7 +10573,7 @@ for(var i=0;i<rm.length;i++)rm[i].remove();
 var cdets=cl.querySelectorAll('details');
 for(var d2=0;d2<dets.length&&d2<cdets.length;d2++){
 if(foldIdOf(dets[d2]))cdets[d2].remove();}
-var cblks=cl.querySelectorAll('p,li,ul,ol,div,section,article,details,summary,blockquote,dt,dd,dl,tr,td,th,caption,figcaption,h1,h2,h3,h4,h5,h6,pre');
+var cblks=cl.querySelectorAll('p,li,ul,ol,div,section,article,details,summary,blockquote,dt,dd,dl,table,tr,td,th,caption,figcaption,h1,h2,h3,h4,h5,h6,pre');
 for(var b2=0;b2<cblks.length;b2++)cblks[b2].insertAdjacentText('beforeend',' ');
 return (cl.textContent||'').replace(/\s+/g,' ').trim();}
 function summaryText(el){
@@ -10150,7 +10581,7 @@ if(!el.querySelector('details'))return textOf(el,false);
 var cl=el.cloneNode(true);
 var rm=cl.querySelectorAll('script,style,iframe,noscript,svg');
 for(var i=0;i<rm.length;i++)rm[i].remove();
-var cblks=cl.querySelectorAll('p,li,ul,ol,div,section,article,details,summary,blockquote,dt,dd,dl,tr,td,th,caption,figcaption,h1,h2,h3,h4,h5,h6,pre');
+var cblks=cl.querySelectorAll('p,li,ul,ol,div,section,article,details,summary,blockquote,dt,dd,dl,table,tr,td,th,caption,figcaption,h1,h2,h3,h4,h5,h6,pre');
 for(var b2=0;b2<cblks.length;b2++)cblks[b2].insertAdjacentText('beforeend',' ');
 return (cl.textContent||'').replace(/\s+/g,' ').trim();}
 function directText(el){var parts=[];
@@ -10208,6 +10639,128 @@ var t=simple?lines:lines.replace(/\n/g,' ');
 if(t.length>4000){t=t.slice(0,4000);trunc=true;}
 if(!emitTextBlock(simple?'address':'p',t))return false;
 prev='';pushLinks(el);pushFnRefs(el);prev='';return true;}
+var doneTables=[];
+function tableImgMarker(alt){return alt?'[gambar: '+alt+']':'[gambar]';}
+function tableCellData(cell){var parts=[];var alts=[];var count=0;var stop=false;
+function walk(n){for(var i=0;i<n.childNodes.length&&!stop;i++){var c=n.childNodes[i];
+if(c.nodeType===3){parts.push(c.data);continue;}
+if(c.nodeType!==1)continue;
+if(++count>10000){stop=true;trunc=true;break;}
+var t=c.tagName.toLowerCase();
+if(t==='script'||t==='style'||t==='iframe'||t==='noscript'||t==='svg'||t==='button'||t==='select'||t==='textarea'||t==='input')continue;
+if(c.hidden||c.getAttribute('aria-hidden')==='true')continue;
+try{var cs=window.getComputedStyle(c);
+if(cs.display==='none'||cs.visibility==='hidden')continue;}catch(e){}
+if(inJunk(c,cell))continue;
+if(t==='br'){parts.push(' ');continue;}
+if(t==='img'){if(imgOk(c)&&alts.length<8)
+alts.push((c.getAttribute('alt')||'').replace(/\s+/g,' ').trim().slice(0,160));continue;}
+if(t==='details'&&!c.open){var sum=c.firstElementChild;
+if(sum&&sum.tagName.toLowerCase()==='summary')walk(sum);continue;}
+walk(c);
+if(/^(p|div|li|dt|dd|tr|td|th|caption|figcaption|h[1-6]|blockquote|figure|dl|details|summary|address|section|article|table|ul|ol|pre|footer|header)$/.test(t))parts.push(' ');}}
+walk(cell);
+var text=parts.join(' ').replace(/\s+/g,' ').trim();
+if(text.length>20000){text=text.slice(0,20000);trunc=true;}
+return {t:text,alts:alts};}
+function emitTable(tbl){
+doneTables.push(tbl);
+currentFoldPath=foldPathOf(tbl);
+var captionEl=tbl.caption&&tbl.caption.parentElement===tbl?tbl.caption:null;
+var captionText='';
+if(captionEl&&!inJunk(captionEl,tbl)&&visibleReader(captionEl)){
+var capData=tableCellData(captionEl);captionText=capData.t;
+for(var ca=0;ca<capData.alts.length;ca++)
+captionText=(captionText?captionText+' ':'')+tableImgMarker(capData.alts[ca]);}
+if(captionText.length>1000){captionText=captionText.slice(0,1000);trunc=true;}
+var rowEls=[];var allRows=tbl.rows?tbl.rows:tbl.querySelectorAll('tr');
+for(var ri=0;ri<allRows.length;ri++){var rowEl=allRows[ri];
+if(rowEl.closest('table')!==tbl)continue;
+if(inJunk(rowEl,tbl)||!visibleReader(rowEl))continue;
+rowEls.push(rowEl);}
+var complexSel='ul,ol,dl,figure,figcaption,blockquote,address,details,summary,h1,h2,h3,h4,h5,h6,pre,form,iframe,video,audio,button,select,textarea,input,table,hr,section,article,header,footer,nav,aside,fieldset,object,embed,canvas';
+var role=(tbl.getAttribute('role')||'').toLowerCase();
+var simple=role!=='presentation'&&role!=='none'&&!tbl.querySelector('table');
+if(captionEl&&captionEl.querySelector(complexSel))simple=false;
+var maxCols=0;var hasHeader=false;
+var scanRows=Math.min(rowEls.length,100);
+for(var si=0;si<scanRows;si++){var scanCells=rowEls[si].cells;
+if(scanCells.length>maxCols)maxCols=scanCells.length;
+for(var sj=0;sj<scanCells.length&&sj<12;sj++){var scanCell=scanCells[sj];
+if(scanCell.tagName.toLowerCase()==='th')hasHeader=true;
+if(scanCell.colSpan>1||scanCell.rowSpan>1)simple=false;
+if(scanCell.querySelector(complexSel))simple=false;}}
+if(rowEls.length<2||maxCols<2)simple=false;
+if(!hasHeader&&!captionText&&rowEls.length<3)simple=false;
+var rowsData=[];var cellTotal=0;var budget=20000-captionText.length;
+var linkTextLen=0;var totalTextLen=0;var anyContent=!!captionText;
+var takeRows=simple?Math.min(rowEls.length,100):Math.min(rowEls.length,1500);
+if(rowEls.length>takeRows)trunc=true;
+for(var i=0;i<takeRows;i++){var cells=rowEls[i].cells;
+var takeCols=simple?Math.min(cells.length,12):Math.min(cells.length,50);
+if(cells.length>takeCols)trunc=true;
+var rowData={cells:[]};
+for(var j=0;j<takeCols;j++){
+if(simple&&cellTotal>=1000){trunc=true;break;}
+var cell=cells[j];var data;
+if(inJunk(cell,tbl)||!visibleReader(cell))data={t:'',alts:[]};
+else data=tableCellData(cell);
+var header=cell.tagName.toLowerCase()==='th';var scope='';
+if(header){var sc=(cell.getAttribute('scope')||'').trim().toLowerCase();
+if(sc==='col'||sc==='row'||sc==='colgroup'||sc==='rowgroup')scope=sc;}
+if(simple){var room=Math.max(0,budget-3);
+if(data.t.length>room){data.t=data.t.slice(0,room);trunc=true;}
+budget-=data.t.length+3;
+for(var ai=0;ai<data.alts.length;ai++){
+var altRoom=Math.max(0,budget);
+if(data.alts[ai].length>altRoom){data.alts[ai]=data.alts[ai].slice(0,altRoom);trunc=true;}
+budget-=data.alts[ai].length;}}
+rowData.cells.push({t:data.t,h:header,s:scope,alts:data.alts});
+cellTotal++;totalTextLen+=data.t.length;
+if(data.t||data.alts.length)anyContent=true;
+if(simple&&!hasHeader&&!captionText){
+var cellLinks=cell.querySelectorAll('a[href]');
+for(var li=0;li<cellLinks.length;li++)
+linkTextLen+=textOf(cellLinks[li],false).length;}}
+rowsData.push(rowData);
+if(simple&&cellTotal>=1000){if(i+1<rowEls.length)trunc=true;break;}
+if(simple&&budget<=0){if(i+1<rowEls.length)trunc=true;break;}}
+if(!anyContent){prev='';return true;}
+if(simple&&!hasHeader&&!captionText&&totalTextLen>0&&
+linkTextLen>totalTextLen*0.6)simple=false;
+for(var ni=0;ni<noteEls.length;ni++){
+if(tbl.contains(noteEls[ni])&&emittedNotes.indexOf(noteEls[ni])<0)
+emittedNotes.push(noteEls[ni]);}
+if(simple){
+var flatParts=[];if(captionText)flatParts.push(captionText);
+for(var fi=0;fi<rowsData.length;fi++){
+var flatCells=[];
+for(var fj=0;fj<rowsData[fi].cells.length;fj++)
+flatCells.push(rowsData[fi].cells[fj].t);
+flatParts.push(flatCells.join(' | '));}
+var flat=flatParts.join('\n');
+if(blocks.length>=1500){trunc=true;return false;}
+if(total+flat.length<=200000){
+blocks.push({k:'table',t:flat,c:captionText,rows:rowsData});
+total+=flat.length;prev='';
+if(captionEl)pushLinks(captionEl);
+for(var pi=0;pi<rowsData.length;pi++)pushLinks(rowEls[pi]);
+pushFnRefs(tbl);prev='';return true;}}
+if(captionText&&!emitTextBlock('p',captionText))return false;
+for(var bi=0;bi<rowsData.length;bi++){
+var rowParts=[];var rowAny=false;
+for(var bj=0;bj<rowsData[bi].cells.length;bj++){
+var bc=rowsData[bi].cells[bj];var cellText=bc.t;
+for(var ba=0;ba<bc.alts.length;ba++)
+cellText=(cellText?cellText+' ':'')+tableImgMarker(bc.alts[ba]);
+if(cellText)rowAny=true;
+rowParts.push(cellText||'—');}
+if(!rowAny)continue;
+if(!emitTextBlock('p',rowParts.join(' | ')))return false;}
+prev='';
+if(captionEl)pushLinks(captionEl);
+for(var qi=0;qi<rowsData.length;qi++)pushLinks(rowEls[qi]);
+pushFnRefs(tbl);prev='';return true;}
 function dlEmittable(dl){
 if(dl.closest(skip)||inJunk(dl,root))return false;
 if(dl.closest('figure,pre,tr,summary'))return false;
@@ -10229,7 +10782,7 @@ if(c.hidden||c.getAttribute('aria-hidden')==='true')continue;
 try{var cs=window.getComputedStyle(c);if(cs.display==='none'||cs.visibility==='hidden')continue;}catch(e){}
 if(t==='br'){parts.push(' ');continue;}
 walk(c);
-if(t==='p'||t==='li'||t==='div'||t==='tr'||t==='td'||t==='th'||t==='cite'||/^h[1-6]$/.test(t))parts.push(' ');}}
+if(t==='p'||t==='li'||t==='div'||t==='tr'||t==='td'||t==='th'||t==='caption'||t==='table'||t==='cite'||/^h[1-6]$/.test(t))parts.push(' ');}}
 walk(el);return parts.join(' ').replace(/\s+/g,' ').trim();}
 function quoteChildVisible(k){var n=k;
 while(n&&n!==document.body){if(n.hidden||(n.getAttribute&&n.getAttribute('aria-hidden')==='true'))return false;n=n.parentElement;}
@@ -10377,6 +10930,12 @@ for(var j2=0;j2<els.length;j2++){if(++scanned>25000){trunc=true;break;}
 if(blocks.length>=1500){trunc=true;break;}
 var el=els[j2];var tag=el.tagName.toLowerCase();
 currentFoldPath=foldPathOf(el);
+var inDoneTable=false;var ancNode=el.parentElement;
+while(ancNode&&ancNode!==root){
+if(ancNode.tagName&&ancNode.tagName.toLowerCase()==='table'&&
+doneTables.indexOf(ancNode)>=0){inDoneTable=true;break;}
+ancNode=ancNode.parentElement;}
+if(inDoneTable)continue;
 if(tag==='address'){
 if(el.parentElement&&el.parentElement.closest('address'))continue;
 if(!visibleReader(el))continue;
@@ -10403,6 +10962,11 @@ if(el.closest(skip)||inJunk(el,root))continue;
 var ownerNote=-1;for(var oni=0;oni<noteEls.length;oni++){
 if(noteEls[oni]===el||noteEls[oni].contains(el)){ownerNote=oni;break;}}
 if(ownerNote>=0){if(!emitNote(noteEls[ownerNote],noteFrags[ownerNote]))break;continue;}
+if(tag==='table'){
+if(el.closest('li,blockquote,dt,dd,figcaption,pre,h1,h2,h3,h4,h5,h6,summary,caption,address,a,button,select,textarea,input'))continue;
+if(!visibleReader(el))continue;
+if(!emitTable(el))break;
+continue;}
 var ancDl=el.parentElement?el.parentElement.closest('dl'):null;
 if(ancDl&&root.contains(ancDl)){
 var betweenFold=false;var bn=el.parentElement;
@@ -17461,7 +18025,7 @@ mod tests {
         assert!(script.contains("var ID=7,TOKEN=42"));
         assert!(script.contains("window.ipc.postMessage"));
         assert!(script.contains("article,main,[role=\"main\"]"));
-        assert!(script.contains("h1,h2,h3,h4,h5,h6,p,li,blockquote,pre,figure,img,figcaption,caption,tr,dl"));
+        assert!(script.contains("h1,h2,h3,h4,h5,h6,p,li,blockquote,pre,figure,img,figcaption,caption,tr,table,dl"));
         // figure jadi satu penanda di posisi DOM-nya:
         // keterangan menyatu (c), alt per gambar (alts),
         // jumlah gambar (n); img/figcaption di dalam
@@ -18663,6 +19227,259 @@ mod tests {
             "forceAddrP",
             "closest('li,blockquote,figure')",
             "simple?'address':'p'",
+        ] {
+            assert!(script.contains(wajib), "{wajib}");
+        }
+        for terlarang in ["mailto", "tel:"] {
+            assert!(!script.contains(terlarang), "{terlarang}");
+        }
+    }
+
+    #[test]
+    fn mode_baca_tabel_sederhana_caption_header_dan_sel_kosong() {
+        // Tabel data sederhana satu blok utuh: caption isi
+        // halaman disanitasi host (bidi dibuang) dan tetap
+        // teks caption, th dibedakan dari td, scope sah
+        // dipertahankan dan scope tidak sah/td dibuang, sel
+        // kosong tetap di posisi kolomnya, baris tidak rata
+        // dirapikan sel kosong tanpa mengarang isi, gambar
+        // di sel penanda teks ringkas dari alt-nya.
+        let tabel = serde_json::json!({
+            "k": "table",
+            "c": "Harga\u{202e} pasar\u{0007}",
+            "rows": [
+                {"cells": [
+                    {"t": "Nama", "h": true, "s": "col"},
+                    {"t": "Harga", "h": true, "s": "COL"},
+                    {"t": "Catatan", "h": true, "s": "jahat"}
+                ]},
+                {"cells": [
+                    {"t": "Beras"},
+                    {"t": "12000", "s": "col"},
+                    {"t": ""}
+                ]},
+                {"cells": [
+                    {"t": "Gula", "h": true, "s": "row"},
+                    {"t": "15000"}
+                ]},
+                {"cells": [
+                    {"t": "", "alts": ["Timbangan\u{202e} pasar"]},
+                    {"t": "x"},
+                    {"t": "y"}
+                ]}
+            ]
+        });
+        let body = serde_json::json!({
+            "cmd": "reader", "id": 7, "token": 42, "title": "Judul",
+            "blocks": [
+                {"k": "p", "t": "Pembuka artikel."},
+                tabel.clone(),
+                {"k": "a", "t": "sumber harga",
+                 "u": "https://user:secret@contoh.id/harga"},
+                {"k": "a", "t": "redaksi@contoh.id",
+                 "u": "mailto:redaksi@contoh.id"},
+                tabel
+            ]
+        })
+        .to_string();
+        let (_, _, doc) = parse_reader_payload(&body).unwrap();
+        let kinds: Vec<&str> =
+            doc.blocks.iter().map(|b| b.kind.as_str()).collect();
+        // mailto tidak jadi tautan bisa diklik, dua tabel
+        // berurutan ber-isi sama tidak didedupe
+        assert_eq!(kinds, ["p", "table", "a", "table"]);
+        assert_eq!(doc.blocks[2].url, "https://contoh.id/harga");
+        let blok = &doc.blocks[1];
+        assert_eq!(blok.table_caption, "Harga pasar");
+        assert_eq!(blok.table_rows.len(), 4);
+        assert!(blok.table_rows[0].cells.iter().all(|c| c.header));
+        assert_eq!(blok.table_rows[0].cells[0].scope, "col");
+        assert_eq!(blok.table_rows[0].cells[1].scope, "col");
+        assert_eq!(blok.table_rows[0].cells[2].scope, "");
+        assert!(!blok.table_rows[1].cells[1].header);
+        assert_eq!(blok.table_rows[1].cells[1].scope, "");
+        // baris pendek dirapikan ke 3 kolom sel kosong
+        assert_eq!(blok.table_rows[2].cells.len(), 3);
+        assert_eq!(blok.table_rows[2].cells[2].text, "");
+        assert_eq!(blok.table_rows[2].cells[0].scope, "row");
+        let (label, header) =
+            reader_table_row_label(&blok.table_rows[0], false);
+        assert_eq!(label, "Nama | Harga | Catatan");
+        assert!(header);
+        let (label, header) =
+            reader_table_row_label(&blok.table_rows[1], false);
+        assert_eq!(label, "Beras | 12000 | (kosong)");
+        assert!(!header);
+        // th di baris campuran dibedakan kurung sudut UI
+        let (label, _) = reader_table_row_label(&blok.table_rows[2], true);
+        assert_eq!(label, "«Gula» | 15000 | (empty)");
+        let (label, _) = reader_table_row_label(&blok.table_rows[3], false);
+        assert_eq!(label, "[gambar dihilangkan: Timbangan pasar] | x | y");
+        let (label, _) = reader_table_row_label(&blok.table_rows[3], true);
+        assert!(label.starts_with("[image omitted: Timbangan pasar]"));
+        // tabel tanpa baris ber-isi turun jadi paragraf
+        // caption-nya, tabel kosong sama sekali dibuang
+        let body = serde_json::json!({
+            "cmd": "reader", "id": 7, "token": 42, "title": "Judul",
+            "blocks": [
+                {"k": "table", "c": "Caption saja", "rows": []},
+                {"k": "table", "c": "", "rows": [
+                    {"cells": [{"t": ""}, {"t": ""}]},
+                    {"cells": [{"t": ""}, {"t": ""}]}
+                ]},
+                {"k": "table", "c": "Caption kosong isi", "rows": [
+                    {"cells": [{"t": ""}, {"t": ""}]}
+                ]}
+            ]
+        })
+        .to_string();
+        let (_, _, doc) = parse_reader_payload(&body).unwrap();
+        let kinds: Vec<&str> =
+            doc.blocks.iter().map(|b| b.kind.as_str()).collect();
+        assert_eq!(kinds, ["p", "p"]);
+        assert_eq!(doc.blocks[0].text, "Caption saja");
+        assert_eq!(doc.blocks[1].text, "Caption kosong isi");
+        // tabel di lipatan tertutup tidak bocor, tampil
+        // sesudah dibuka; tabel di antara dt/dd tidak
+        // memutus kelompok definisi
+        let body = serde_json::json!({
+            "cmd": "reader", "id": 7, "token": 42, "title": "Judul",
+            "blocks": [
+                {"k": "summary", "t": "Data harga", "fid": 1},
+                {"k": "table", "c": "Harga", "f": [1], "rows": [
+                    {"cells": [{"t": "Nama", "h": true}, {"t": "Harga", "h": true}]},
+                    {"cells": [{"t": "Beras"}, {"t": "12000"}]}
+                ]},
+                {"k": "a", "t": "sumber", "u": "https://contoh.id/", "f": [1]},
+                {"k": "dt", "t": "Beras"},
+                {"k": "table", "c": "", "rows": [
+                    {"cells": [{"t": "A"}, {"t": "B"}]},
+                    {"cells": [{"t": "1"}, {"t": "2"}]}
+                ]},
+                {"k": "dd", "t": "Bahan pokok."}
+            ]
+        })
+        .to_string();
+        let (_, _, doc) = parse_reader_payload(&body).unwrap();
+        assert_eq!(doc.blocks[1].kind, "table");
+        assert!(!reader_block_visible(&doc.blocks[1], &[]));
+        assert!(!reader_block_visible(&doc.blocks[2], &[]));
+        assert!(reader_block_visible(&doc.blocks[1], &[1]));
+        let kinds: Vec<&str> =
+            doc.blocks.iter().map(|b| b.kind.as_str()).collect();
+        assert_eq!(kinds, ["summary", "table", "a", "dt", "table", "dd"]);
+    }
+
+    #[test]
+    fn mode_baca_tabel_batas_baris_kolom_sel_dan_ketersediaan() {
+        // Batas per tabel mana yang tercapai dulu di host:
+        // 100 baris, 12 kolom, 1.000 sel; caption dan sel
+        // dibatasi panjangnya dengan elipsis.
+        let buat = |rows: usize, cols: usize| {
+            let raw_rows: Vec<serde_json::Value> = (0..rows)
+                .map(|r| {
+                    serde_json::json!({"cells": (0..cols)
+                        .map(|c| serde_json::json!({"t": format!("{r}-{c}")}))
+                        .collect::<Vec<_>>()})
+                })
+                .collect();
+            serde_json::json!({
+                "cmd": "reader", "id": 7, "token": 42, "title": "Judul",
+                "blocks": [{"k": "table", "c": "Data", "rows": raw_rows}]
+            })
+            .to_string()
+        };
+        let (_, _, doc) = parse_reader_payload(&buat(150, 2)).unwrap();
+        assert_eq!(doc.blocks[0].table_rows.len(), READER_MAX_TABLE_ROWS);
+        assert!(doc.truncated);
+        let (_, _, doc) = parse_reader_payload(&buat(3, 20)).unwrap();
+        assert_eq!(
+            doc.blocks[0].table_rows[0].cells.len(),
+            READER_MAX_TABLE_COLS
+        );
+        assert!(doc.truncated);
+        let (_, _, doc) = parse_reader_payload(&buat(100, 12)).unwrap();
+        // 83 baris penuh (996 sel) + baris ke-84 berisi 4
+        // sel asli lalu dirapikan kosong ke 12 kolom
+        assert_eq!(doc.blocks[0].table_rows.len(), 84);
+        assert_eq!(doc.blocks[0].table_rows[83].cells[3].text, "83-3");
+        assert_eq!(doc.blocks[0].table_rows[83].cells[4].text, "");
+        assert!(doc.truncated);
+        let body = serde_json::json!({
+            "cmd": "reader", "id": 7, "token": 42, "title": "Judul",
+            "blocks": [{"k": "table", "c": "c".repeat(500), "rows": [
+                {"cells": [{"t": "x".repeat(2000)}, {"t": "y"}]},
+                {"cells": [{"t": "a"}, {"t": "b"}]}
+            ]}]
+        })
+        .to_string();
+        let (_, _, doc) = parse_reader_payload(&body).unwrap();
+        assert_eq!(
+            doc.blocks[0].table_caption.chars().count(),
+            READER_MAX_TABLE_CAPTION_CHARS
+        );
+        assert!(doc.blocks[0].table_caption.ends_with('…'));
+        assert_eq!(
+            doc.blocks[0].table_rows[0].cells[0].text.chars().count(),
+            READER_MAX_TABLE_CELL_CHARS
+        );
+        assert!(doc.truncated);
+        // bentuk rata tabel menghitung total ketersediaan
+        // tapi tabelnya bukan blok paragraf
+        let body = serde_json::json!({
+            "cmd": "reader", "id": 7, "token": 42, "title": "Judul",
+            "blocks": [
+                {"k": "p", "t": "a".repeat(100)},
+                {"k": "p", "t": "b".repeat(100)},
+                {"k": "table", "c": "", "rows": [
+                    {"cells": [{"t": "x".repeat(150)}, {"t": "y".repeat(150)}]},
+                    {"cells": [{"t": "1"}, {"t": "2"}]}
+                ]}
+            ]
+        })
+        .to_string();
+        let (_, _, doc) = parse_reader_payload(&body).unwrap();
+        assert!(reader_available(&doc));
+        let body = serde_json::json!({
+            "cmd": "reader", "id": 7, "token": 42, "title": "Judul",
+            "blocks": [
+                {"k": "p", "t": "a".repeat(500)},
+                {"k": "table", "c": "", "rows": [
+                    {"cells": [{"t": "x".repeat(300)}, {"t": "y".repeat(300)}]},
+                    {"cells": [{"t": "1"}, {"t": "2"}]}
+                ]}
+            ]
+        })
+        .to_string();
+        let (_, _, doc) = parse_reader_payload(&body).unwrap();
+        assert!(!reader_available(&doc));
+    }
+
+    #[test]
+    fn mode_baca_tabel_script_sederhana_dan_turun_paragraf() {
+        // Script ekstraksi: tabel ikut dipindai sekali
+        // sebagai blok utuh, isi tabel yang sudah dipanen
+        // tidak jadi blok lepas lagi, tabel layout/
+        // kompleks/bersarang turun paragraf per baris,
+        // gambar di sel penanda alt, tautan caption/sel
+        // baris a sesudahnya, dan tidak ada penanganan
+        // mailto/tel sebagai tautan bisa diklik.
+        let script = reader_extract_script(7, 42);
+        for wajib in [
+            "caption,tr,table,dl",
+            "emitTable",
+            "doneTables",
+            "tableCellData",
+            "tableImgMarker",
+            "role!=='presentation'",
+            "tbl.querySelector('table')",
+            "scanCell.colSpan>1||scanCell.rowSpan>1",
+            "complexSel",
+            "k:'table'",
+            "pushLinks(rowEls[pi])",
+            "pushFnRefs(tbl)",
+            "closest('li,blockquote,dt,dd,figcaption,pre",
+            "linkTextLen>totalTextLen*0.6",
         ] {
             assert!(script.contains(wajib), "{wajib}");
         }

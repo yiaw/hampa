@@ -1098,6 +1098,10 @@ fn reader_kind_depth(kind: &str) -> (&str, usize) {
 /// UI), kepala+isi blok kontak address/addresshead 18px
 /// (labelnya buatan UI di baris sendiri di luar isi,
 /// baris-baris kontaknya dipertahankan di bawahnya),
+/// caption+baris tabel tablecaption/tablerow/tablehead
+/// 18px (caption isi halaman di atas tabelnya, baris
+/// header tebal, garis kiri aksen yang sama mengikat
+/// satu tabel utuh),
 /// entri daftar isi toc0-toc3
 /// 14px per langkah relatif terdangkal (maks 42px, Frigg),
 /// sisanya rata kiri kolom.
@@ -1106,7 +1110,8 @@ fn reader_row_indent(kind: &str, scale: f64) -> i32 {
         "qcite" => s(scale, 36),
         "dd" => s(scale, 24),
         "li" | "blockquote" | "a" | "fnref" | "fn" | "summary"
-        | "address" | "addresshead" => s(scale, 18),
+        | "address" | "addresshead" | "tablecaption" | "tablerow"
+        | "tablehead" => s(scale, 18),
         "toc1" => s(scale, 14),
         "toc2" => s(scale, 28),
         "toc3" => s(scale, 42),
@@ -1117,9 +1122,15 @@ fn reader_row_indent(kind: &str, scale: f64) -> i32 {
 /// Jarak tegak sebelum baris mode baca: baris sumber
 /// qcite rapat 6px menempel kutipannya, isi blok kontak
 /// address rapat 6px menempel label kepalanya, baris
+/// tabel tablerow/tablehead rapat 6px menempel caption
+/// dan baris sebelumnya jadi satu tabel utuh, baris
 /// lain 18px.
 fn reader_row_gap(kind: &str, scale: f64) -> i32 {
-    if kind == "qcite" || kind == "address" {
+    if kind == "qcite"
+        || kind == "address"
+        || kind == "tablerow"
+        || kind == "tablehead"
+    {
         s(scale, 6)
     } else {
         s(scale, 18)
@@ -1179,6 +1190,15 @@ fn reader_active_toc_row(
 /// yang sama (label buatan UI, isi halaman tidak bisa
 /// menirunya; tautan di dalamnya baris a tersendiri,
 /// mailto/tel tetap teks biasa tidak bisa diklik),
+/// tablecaption caption tabel isi halaman di atas
+/// tabelnya lebih kecil (14px) dan redup rata kiri
+/// menjorok bergaris kiri yang sama, bukan label sistem,
+/// tablerow baris sel-sel tabel urutan kolom aslinya
+/// dengan penanda kosong buatan UI di posisi sel kosong,
+/// tablehead baris header-nya tebal jadi th beda dari td
+/// (th di baris campuran berkurung sudut buatan UI di
+/// labelnya; tautan di sel baris a tersendiri, mailto/
+/// tel tetap teks sel biasa tidak bisa diklik),
 /// summary judul lipatan details tebal aksen
 /// bergaris kiri yang kliknya membuka/menutup isinya di
 /// panel ini (chevron di labelnya buatan UI, isi lipatan
@@ -1223,8 +1243,14 @@ unsafe fn paint_reader(hdc: HDC, w: i32, h: i32, sh: &Shared, p: &Palette) {
             hdc,
             if big {
                 sh.font_reader_title
-            } else if base_kind == "dt" || base_kind == "summary" || base_kind == "addresshead" {
+            } else if base_kind == "dt"
+                || base_kind == "summary"
+                || base_kind == "addresshead"
+                || base_kind == "tablehead"
+            {
                 sh.font_reader_bold
+            } else if base_kind == "tablecaption" {
+                sh.font
             } else {
                 sh.font_reader
             } as _,
@@ -1272,8 +1298,14 @@ unsafe fn paint_reader(hdc: HDC, w: i32, h: i32, sh: &Shared, p: &Palette) {
                 hdc,
                 if big {
                     sh.font_reader_title
-                } else if base_kind == "dt" || base_kind == "summary" || base_kind == "addresshead" {
+                } else if base_kind == "dt"
+                    || base_kind == "summary"
+                    || base_kind == "addresshead"
+                    || base_kind == "tablehead"
+                {
                     sh.font_reader_bold
+                } else if base_kind == "tablecaption" {
+                    sh.font
                 } else if base_kind == "a" || base_kind == "fnref" || toc_entry {
                     sh.font_reader_link
                 } else {
@@ -1295,6 +1327,9 @@ unsafe fn paint_reader(hdc: HDC, w: i32, h: i32, sh: &Shared, p: &Palette) {
                 || base_kind == "summary"
                 || base_kind == "address"
                 || base_kind == "addresshead"
+                || base_kind == "tablecaption"
+                || base_kind == "tablerow"
+                || base_kind == "tablehead"
             {
                 let bar = RECT {
                     left: x0 + depth_indent,
@@ -1320,7 +1355,7 @@ unsafe fn paint_reader(hdc: HDC, w: i32, h: i32, sh: &Shared, p: &Palette) {
                 "h2" | "h3" | "h4" | "h5" | "h6" | "a" | "tochead" | "toc0"
                 | "toc1" | "toc2" | "toc3" | "fnref" | "notehead"
                 | "summary" | "addresshead" => p.accent,
-                "blockquote" | "qcite" | "pre" | "note" => p.muted,
+                "blockquote" | "qcite" | "pre" | "note" | "tablecaption" => p.muted,
                 _ => p.fg,
             };
             let r = RECT { left: x0 + indent, top: y, right: x0 + col_w, bottom };
