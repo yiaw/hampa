@@ -9179,7 +9179,16 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                             continue;
                         }
                         block_rows[i] = Some(rows.len());
-                        if b.kind == "img" {
+                        if b.kind == "qcite" {
+                            // Baris sumber kutipan berlabel
+                            // buatan UI, jenis qcite membuat
+                            // native melukisnya menjorok
+                            // menempel kutipannya.
+                            rows.push((
+                                reader_quote_cite_label(&b.text, en),
+                                "qcite".into(),
+                            ));
+                        } else if b.kind == "img" {
                             rows.push((reader_image_label_count(&b.text, b.image_count, en), "note".into()));
                         } else if b.kind == "a" {
                             link_rows.push((rows.len(), b.url.clone()));

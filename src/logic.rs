@@ -8167,6 +8167,12 @@ pub const READER_MAX_NOTE_REFS: usize = 400;
 /// payload sesudah percent-decode; lebih panjang dari ini
 /// bukan penanda yang diakui.
 pub const READER_MAX_NOTE_ID_CHARS: usize = 200;
+/// Batas teks atribusi kutipan (footer/cite anak langsung
+/// blockquote) yang dipertahankan sebagai baris sumber
+/// menempel kutipannya: cukup buat nama + karya/sumber,
+/// tidak sampai menenggelamkan kutipannya. Di atas itu
+/// dipotong di batas kata dengan elipsis di host.
+pub const READER_MAX_QUOTE_CITE_CHARS: usize = 320;
 
 /// Alasan mode baca tidak tersedia, dari script ekstraksi
 /// (allowlist, divalidasi host) atau keadaan tab. Labelnya
@@ -8188,7 +8194,12 @@ pub enum ReaderUnavailable {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReaderBlock {
-    /// Jenis blok allowlist: h1-h6, p, li, blockquote, pre,
+    /// Jenis blok allowlist: h1-h6, p, li, blockquote,
+    /// qcite (atribusi footer/cite anak langsung
+    /// blockquote, baris sumber berlabel buatan UI yang
+    /// menempel sesudah kutipannya; hanya diakui persis
+    /// sesudah blockquote, lihat
+    /// normalize_reader_quote_citations), pre,
     /// dt (istilah daftar definisi, tebal rata kiri) dan
     /// dd (definisinya, menjorok; pasangan dt/dd hanya
     /// diakui berkelompok dt diikuti dd, lihat
@@ -8595,6 +8606,79 @@ pub fn reader_note_ref_label(number: usize, en: bool) -> String {
     }
 }
 
+/// Label baris sumber kutipan: label buatan UI di depan
+/// teks atribusi tersanitasi, jadi isi halaman tidak bisa
+/// menyamar jadi label sistem. Panel melukisnya menjorok
+/// lebih dalam dari kutipannya dengan jarak rapat dan
+/// garis kiri yang sama, menempel ke kutipan yang
+/// diatribusikannya.
+pub fn reader_quote_cite_label(text: &str, en: bool) -> String {
+    if en {
+        format!("— Source: {text}")
+    } else {
+        format!("— Sumber: {text}")
+    }
+}
+
+/// Potong teks atribusi kutipan ke
+/// READER_MAX_QUOTE_CITE_CHARS di batas kata dengan
+/// elipsis. Nilai kedua true bila terpotong.
+fn truncate_reader_quote_cite(text: &str) -> (String, bool) {
+    if text.chars().count() <= READER_MAX_QUOTE_CITE_CHARS {
+        return (text.to_string(), false);
+    }
+    let mut cut: String = text
+        .chars()
+        .take(READER_MAX_QUOTE_CITE_CHARS - 1)
+        .collect();
+    if let Some(pos) = cut.rfind(' ') {
+        if pos > READER_MAX_QUOTE_CITE_CHARS / 2 {
+            cut.truncate(pos);
+        }
+    }
+    (format!("{}…", cut.trim_end()), true)
+}
+
+/// Atribusi kutipan yang diakui panel: blok qcite hanya
+/// sah persis sesudah blockquote-nya (payload script
+/// tidak dipercaya), jadi atribusi tanpa isi kutipan
+/// tidak pernah jadi kutipan karangan. qcite berurutan
+/// sesudah satu kutipan disatukan jadi satu baris sumber
+/// (footer + cite anak langsung yang datang terpisah),
+/// tidak dobel; qcite yatim (tanpa blockquote tepat
+/// sebelumnya, termasuk sesudah blok lain) diturunkan
+/// jadi paragraf biasa, teksnya tetap tampil polos
+/// tersanitasi tapi tidak pernah tampil sebagai sumber
+/// kutipan. Mengembalikan true bila penggabungan
+/// memotong teks melewati batas atribusi.
+pub fn normalize_reader_quote_citations(
+    blocks: &mut Vec<ReaderBlock>,
+) -> bool {
+    let mut truncated = false;
+    let mut i = 0;
+    while i < blocks.len() {
+        if blocks[i].kind != "qcite" {
+            i += 1;
+            continue;
+        }
+        if i > 0 && blocks[i - 1].kind == "qcite" {
+            // Baris sumber kedua sesudah kutipan yang sama:
+            // satukan ke baris pertama, jangan dobel.
+            let extra = blocks.remove(i).text;
+            let merged = format!("{} — {}", blocks[i - 1].text, extra);
+            let (text, cut) = truncate_reader_quote_cite(&merged);
+            blocks[i - 1].text = text;
+            truncated = truncated || cut;
+            continue;
+        }
+        if i == 0 || blocks[i - 1].kind != "blockquote" {
+            blocks[i].kind = "p".to_string();
+        }
+        i += 1;
+    }
+    truncated
+}
+
 /// Label baris isi catatan: awalan nomor + tanda kembali
 /// buatan UI di depan teks catatan tersanitasi, jadi isi
 /// catatan tidak bisa menyamar jadi label sistem. Kliknya
@@ -8611,7 +8695,8 @@ pub fn reader_note_label(number: usize, text: &str, en: bool) -> String {
 /// lebih dt berurutan diikuti satu atau lebih dd, urutan
 /// dokumen dipertahankan apa adanya (Pangu), baris
 /// lampiran sesudah istilah/definisi (tautan a, penanda
-/// gambar img, penanda catatan fnref) tidak memutus
+/// gambar img, penanda catatan fnref, kutipan blockquote
+/// beserta baris sumber qcite-nya) tidak memutus
 /// kelompoknya. dt baru sesudah dd memulai kelompok
 /// berikutnya. dt tanpa dd sesudahnya dan dd tanpa dt
 /// sebelumnya bukan pasangan istilah-definisi: jenisnya
@@ -8626,7 +8711,7 @@ pub fn reader_note_label(number: usize, text: &str, en: bool) -> String {
 /// dokumennya, termasuk tab privat dan Sekali Pakai.
 pub fn normalize_reader_definition_lists(blocks: &mut [ReaderBlock]) {
     fn lampiran(kind: &str) -> bool {
-        matches!(kind, "a" | "img" | "fnref")
+        matches!(kind, "a" | "img" | "fnref" | "blockquote" | "qcite")
     }
     let mut i = 0;
     while i < blocks.len() {
@@ -8708,7 +8793,15 @@ pub fn normalize_reader_definition_lists(blocks: &mut [ReaderBlock]) {
 /// definisi dd hanya diakui berkelompok dt diikuti dd
 /// (normalize_reader_definition_lists); yang tidak
 /// berpasangan diturunkan jadi paragraf biasa, teksnya
-/// disanitasi seperti blok teks lain. Alasan tidak
+/// disanitasi seperti blok teks lain. Atribusi kutipan
+/// qcite disanitasi dan dibatasi
+/// READER_MAX_QUOTE_CITE_CHARS di host dan hanya diakui
+/// persis sesudah blockquote-nya
+/// (normalize_reader_quote_citations); yang yatim jadi
+/// paragraf biasa, yang berurutan disatukan satu baris
+/// sumber, dan atribut cite URL blockquote tidak pernah
+/// diterima payload apalagi diunduh/ditampilkan mentah.
+/// Alasan tidak
 /// tersedia dan penanda media aktif allowlist boolean/
 /// enum pendek dari script, bukan teks bebas halaman.
 /// Mengembalikan (id tab, token permintaan, dokumen).
@@ -8754,7 +8847,7 @@ pub fn parse_reader_payload(body: &str) -> Option<(u64, u64, ReaderDoc)> {
             if !matches!(
                 kind,
                 "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "p" | "li"
-                    | "blockquote" | "pre" | "dt" | "dd" | "img" | "a"
+                    | "blockquote" | "qcite" | "pre" | "dt" | "dd" | "img" | "a"
                     | "fnref" | "fn"
             ) {
                 continue;
@@ -8794,6 +8887,21 @@ pub fn parse_reader_payload(body: &str) -> Option<(u64, u64, ReaderDoc)> {
                     .max(alt_list.len())
                     .clamp(1, READER_MAX_IMAGES_PER_FIGURE);
                 merge_reader_image_text(caption_raw, &alt_list, image_count)
+            } else if kind == "qcite" {
+                // Atribusi kutipan: sanitasi seperti teks
+                // lain lalu batasi panjangnya di host,
+                // label baris sumbernya buatan UI.
+                let (clean, _) =
+                    sanitize_reader_text(text_raw, 2_000, false);
+                // Tanda pisah pembuka atribusi halaman
+                // ("— Ani") dibuang supaya tidak dobel
+                // dengan label buatan UI.
+                let clean = clean
+                    .trim_start_matches(|c| {
+                        matches!(c, '—' | '–' | '-' | ' ')
+                    })
+                    .to_string();
+                truncate_reader_quote_cite(&clean)
             } else if kind == "fnref" {
                 // Teks label penanda dari halaman dibuang:
                 // yang tampil label buatan UI, pasangan dari
@@ -8877,12 +8985,16 @@ pub fn parse_reader_payload(body: &str) -> Option<(u64, u64, ReaderDoc)> {
             // Istilah/definisi juga tidak: dt dan dd yang
             // teksnya sama persis, atau beberapa dt/dd
             // berurutan berteks sama, tetap kelompoknya
-            // sendiri urutan dokumen.
+            // sendiri urutan dokumen. Atribusi qcite juga
+            // tidak: atribusi yang teksnya sama persis
+            // dengan kutipannya, atau sama dengan atribusi
+            // kutipan lain, tetap baris sumbernya sendiri.
             if kind != "img"
                 && kind != "fnref"
                 && kind != "fn"
                 && kind != "dt"
                 && kind != "dd"
+                && kind != "qcite"
                 && doc.blocks.last().is_some_and(|b| {
                     b.text == text && (kind != "a" || b.url == url)
                 })
@@ -8921,6 +9033,13 @@ pub fn parse_reader_payload(body: &str) -> Option<(u64, u64, ReaderDoc)> {
                 note_id,
             });
         }
+    }
+    // Atribusi kutipan divalidasi ulang di host sesudah
+    // semua batas: hanya persis sesudah blockquote yang
+    // jadi baris sumber, yang yatim jadi paragraf biasa
+    // dan yang berurutan disatukan.
+    if normalize_reader_quote_citations(&mut doc.blocks) {
+        doc.truncated = true;
     }
     // Kelompok dt/dd divalidasi ulang di host sesudah
     // semua batas: yang tidak berpasangan jadi paragraf
@@ -8976,9 +9095,9 @@ pub fn reader_link_label(text: &str, url: &str) -> String {
 /// Artikel layak ditampilkan di mode baca menurut ambang:
 /// minimal READER_MIN_PARAGRAPH_BLOCKS blok paragraf
 /// (p/li/blockquote/dd definisi) dan total blok minimal
-/// READER_MIN_TOTAL_CHARS huruf. Alt penanda gambar dan
-/// teks tautan tidak menghitung, jadi halaman galeri/menu
-/// pendek jujur
+/// READER_MIN_TOTAL_CHARS huruf. Alt penanda gambar,
+/// teks tautan, dan atribusi kutipan tidak menghitung,
+/// jadi halaman galeri/menu pendek jujur
 /// tidak tersedia.
 pub fn reader_available(doc: &ReaderDoc) -> bool {
     let paragraphs = doc
@@ -8991,7 +9110,9 @@ pub fn reader_available(doc: &ReaderDoc) -> bool {
     let total: usize = doc
         .blocks
         .iter()
-        .filter(|b| !matches!(b.kind.as_str(), "img" | "a" | "fn" | "fnref"))
+        .filter(|b| {
+            !matches!(b.kind.as_str(), "img" | "a" | "fn" | "fnref" | "qcite")
+        })
         .map(|b| b.text.chars().count())
         .sum();
     paragraphs >= READER_MIN_PARAGRAPH_BLOCKS && total >= READER_MIN_TOTAL_CHARS
@@ -9308,7 +9429,27 @@ pub fn reader_result_current(
 /// (skema lain tidak pernah jadi tautan, userinfo
 /// dibuang host), gambar/figure di dt/dd jadi penanda
 /// gambar yang sama tanpa unduhan baru, penanda catatan
-/// di dt/dd ikut sesudahnya. Nol proses/renderer/
+/// di dt/dd ikut sesudahnya. Kutipan blockquote
+/// mempertahankan atribusinya: hanya footer/cite anak
+/// langsung blockquote (cite di dalam footer itu ikut
+/// teks footernya) yang jadi blok qcite persis sesudah
+/// kutipannya, footer halaman biasa dan footer bukan
+/// anak langsung tetap dibuang, cite sebaris di dalam
+/// paragraf kutipan tetap teks kutipan, dan atribut
+/// cite URL blockquote tidak pernah dibaca/diunduh/
+/// ditampilkan mentah. Blockquote tanpa atribusi tampil
+/// apa adanya tanpa baris kosong, atribusi tanpa isi
+/// kutipan tidak jadi kutipan karangan. Blockquote
+/// bersarang, di dalam li, dan di dalam dt/dd diekstrak
+/// sebagai kutipannya sendiri sesudah induknya (teks
+/// induk tidak memuat isi kutipan bersarang itu), jadi
+/// atribusi milik induk langsungnya dan tidak dobel;
+/// blockquote di dalam figure/pre/baris tabel/keterangan
+/// tetap rata sebagai teks wadahnya. Tautan http/https
+/// di dalam atribusi jadi baris a sesudah baris sumber
+/// dengan host asli (userinfo dibuang host), penanda
+/// catatan di atribusi ikut sesudahnya, tanpa unduhan
+/// baru. Nol proses/renderer/
 /// unduhan baru dan tanpa shortcut baru; hasilnya memori
 /// saja semua tab termasuk privat/Sekali Pakai.
 /// nav/header/footer/aside/form/dialog/iframe, elemen
@@ -9370,7 +9511,11 @@ var aDl=a.closest('dl');
 if(dlScope){if(aDl!==dlScope)continue;
 if(a.closest('figure')&&!el.closest('figure'))continue;}
 else if(aDl&&aDl!==el&&el.contains(aDl))continue;
-if(a.closest(skip)||inJunk(a,root)||!visible(a))continue;
+var aBq=a.closest('blockquote');
+if(aBq&&aBq!==el&&el.contains(aBq))continue;
+var aSkip=a.closest(skip);
+if(aSkip&&!(aSkip.tagName.toLowerCase()==='footer'&&aSkip.parentElement===el&&el.tagName.toLowerCase()==='blockquote'))continue;
+if(inJunk(a,root)||!visible(a))continue;
 blocks.push({k:'a',t:textOf(a,false).slice(0,300),u:href.slice(0,2048)});linkCount++;added++;}}
 var blocks=[];var total=0;var paras=0;var prev='';var trunc=false;var title='';
 var seenPictures=[];
@@ -9388,7 +9533,9 @@ for(var ai=0;ai<allAnchors.length;ai++){if(++scanned>25000)break;var aa=allAncho
 var hrefRaw=aa.getAttribute('href')||'';
 if(hrefRaw.charAt(0)!=='#'||hrefRaw.length<2)continue;
 if(/(backref|backlink)/.test(classId(aa)))continue;
-if(aa.closest(skip)||inJunk(aa,root)||!visible(aa))continue;
+var aaSkip=aa.closest(skip);
+if(aaSkip&&!(aaSkip.tagName.toLowerCase()==='footer'&&aaSkip.parentElement&&aaSkip.parentElement.tagName.toLowerCase()==='blockquote'))continue;
+if(inJunk(aa,root)||!visible(aa))continue;
 var frag=hrefRaw.slice(1);var decoded=frag;try{decoded=decodeURIComponent(frag);}catch(e){}
 var target=document.getElementById(decoded)||document.getElementById(frag);
 if(!target||target===aa)continue;
@@ -9432,16 +9579,61 @@ function ownCaptions(fig){var caps=fig.querySelectorAll('figcaption');var out=[]
 for(var i=0;i<caps.length;i++){var cap=caps[i];if(cap.closest('figure')!==fig)continue;
 if(cap.closest(skip)||inJunk(cap,root)||!visible(cap))continue;
 var ct=textOf(cap,false);if(ct)out.push({el:cap,t:ct});}return out;}
-function blockText(el){if(!el.querySelector('figure,figcaption,dl'))return textOf(el,false);
-var cl=el.cloneNode(true);var rm=cl.querySelectorAll('figure,figcaption,dl');
+function blockText(el){var btag=el.tagName.toLowerCase();
+var extra=(btag==='li'||btag==='dt'||btag==='dd')?',blockquote,footer':'';
+if(!el.querySelector('figure,figcaption,dl'+extra))return textOf(el,false);
+var cl=el.cloneNode(true);var rm=cl.querySelectorAll('figure,figcaption,dl'+extra);
 for(var i=0;i<rm.length;i++)rm[i].remove();
 return (cl.textContent||'').replace(/\s+/g,' ').trim();}
+function collectQuoteText(el,isQuote){var parts=[];var count=0;var stop=false;
+function walk(n){for(var i=0;i<n.childNodes.length&&!stop;i++){var c=n.childNodes[i];
+if(c.nodeType===3){parts.push(c.data);continue;}
+if(c.nodeType!==1)continue;
+if(++count>10000){stop=true;trunc=true;break;}
+var t=c.tagName.toLowerCase();
+if(t==='script'||t==='style'||t==='iframe'||t==='noscript'||t==='svg'||t==='button'||t==='select'||t==='textarea'||t==='input'||t==='nav'||t==='header'||t==='aside'||t==='form'||t==='dialog'||t==='footer'||t==='figure'||t==='figcaption'||t==='dl'||t==='blockquote')continue;
+if(isQuote&&t==='cite'&&c.parentElement===el)continue;
+if(c.hidden||c.getAttribute('aria-hidden')==='true')continue;
+try{var cs=window.getComputedStyle(c);if(cs.display==='none'||cs.visibility==='hidden')continue;}catch(e){}
+if(t==='br'){parts.push(' ');continue;}
+walk(c);
+if(t==='p'||t==='li'||t==='div'||t==='tr'||t==='td'||t==='th'||t==='cite'||/^h[1-6]$/.test(t))parts.push(' ');}}
+walk(el);return parts.join(' ').replace(/\s+/g,' ').trim();}
+function quoteChildVisible(k){var n=k;
+while(n&&n!==document.body){if(n.hidden||(n.getAttribute&&n.getAttribute('aria-hidden')==='true'))return false;n=n.parentElement;}
+try{var cs=window.getComputedStyle(k);if(cs.display==='none'||cs.visibility==='hidden')return false;}catch(e){}
+return true;}
+function quoteAttribution(el){var parts=[];var kids=el.children;
+for(var i=0;i<kids.length;i++){var k=kids[i];var t=k.tagName.toLowerCase();
+if(t!=='footer'&&t!=='cite')continue;
+if(inJunk(k,root)||!quoteChildVisible(k))continue;
+var txt=collectQuoteText(k,false);if(txt)parts.push(txt);}
+return parts.join(' — ');}
+function emitQuote(el,dlScope){
+for(var ni=0;ni<noteEls.length;ni++){if(noteEls[ni]===el)return emitNote(el,noteFrags[ni]);}
+var t=collectQuoteText(el,true);
+if(!t||(!dlScope&&t===prev))return true;
+if(blocks.length>=1500){trunc=true;return false;}
+if(t.length>20000){t=t.slice(0,20000);trunc=true;}
+if(total+t.length>200000){t=t.slice(0,200000-total);trunc=true;
+if(t)blocks.push({k:'blockquote',t:t});prev='';return false;}
+blocks.push({k:'blockquote',t:t});total+=t.length;prev=t;paras++;
+var cite=quoteAttribution(el);
+if(cite){
+if(blocks.length>=1500){trunc=true;return false;}
+if(cite.length>1000)cite=cite.slice(0,1000);
+if(total+cite.length>200000){cite=cite.slice(0,200000-total);trunc=true;
+if(cite)blocks.push({k:'qcite',t:cite});return false;}
+blocks.push({k:'qcite',t:cite});total+=cite.length;}
+pushLinks(el,dlScope);pushFnRefs(el);return true;}
 var doneDl=[];
 function emitDlAttachments(el,dl){
-var media=el.querySelectorAll('figure,img');
+var media=el.querySelectorAll('figure,img,blockquote');
 for(var i=0;i<media.length;i++){var m=media[i];var mt=m.tagName.toLowerCase();
 if(m.closest('dl')!==dl)continue;
 if(mt==='img'&&m.closest('figure'))continue;
+if(mt==='blockquote'){if(m.closest('figure'))continue;
+if(!emitQuote(m,dl))return false;continue;}
 if(blocks.length>=1500){trunc=true;return false;}
 if(mt==='figure'){var fimgs=ownImgs(m);var fcaps=ownCaptions(m);var fparts=[];
 for(var fi=0;fi<fcaps.length;fi++)fparts.push(fcaps[fi].t);
@@ -9485,7 +9677,7 @@ for(var n2=0;n2<noteEls.length;n2++){
 if(noteEls[n2]===it||noteEls[n2].contains(it)){noteIdx=n2;break;}}
 if(noteIdx>=0){entries.push({el:it,kind:'fn',t:'',note:noteIdx});continue;}
 var t=blockText(it);
-if(!t&&!it.querySelector('dl,figure,img'))continue;
+if(!t&&!it.querySelector('dl,figure,img,blockquote'))continue;
 entries.push({el:it,kind:t?it.tagName.toLowerCase():'p',t:t,note:-1});}
 if(entries.length===0){
 var ft2=blockText(dl);
@@ -9561,11 +9753,15 @@ falts.push((fimgs[fa].getAttribute('alt')||'').slice(0,300));
 blocks.push({k:'img',t:falts.length?falts[0]:'',c:fcap.slice(0,2000),n:fimgs.length,alts:falts});
 for(var fl2=0;fl2<fcaps.length;fl2++){pushLinks(fcaps[fl2].el);pushFnRefs(fcaps[fl2].el);}continue;}
 if((tag==='img'||tag==='figcaption')&&el.closest('figure'))continue;
-var anc=el.parentElement;var nested=false;var depth=0;
+var anc=el.parentElement;var nested=false;var quoteNested=false;var depth=0;
 while(anc&&anc!==root){var tn=anc.tagName.toLowerCase();
-if(tn==='li'||tn==='blockquote'||tn==='pre'||tn==='tr'||tn==='figcaption'||tn==='caption')nested=true;
+if(tn==='pre'||tn==='tr'||tn==='figcaption'||tn==='caption')nested=true;
+if(tn==='li'||tn==='blockquote')quoteNested=true;
 if(tn==='ul'||tn==='ol')depth++;anc=anc.parentElement;}
-if(nested&&tag!=='img')continue;
+if(tag==='blockquote'){
+if(nested||depth>6||!visible(el))continue;
+if(!emitQuote(el))break;continue;}
+if((nested||quoteNested)&&tag!=='img')continue;
 if(tag==='li'&&depth>6)continue;
 if(!visible(el))continue;
 if(tag==='img'){var r=el.getBoundingClientRect();
@@ -17194,11 +17390,199 @@ mod tests {
             "doneDl",
             "ancDl",
             "closest('dl')",
-            "querySelector('figure,figcaption,dl')",
+            "querySelector('figure,figcaption,dl'+extra)",
             "caption,dt,dd",
             "pushLinks(el,dl)",
         ] {
             assert!(script.contains(wajib), "{wajib}");
+        }
+    }
+
+    #[test]
+    fn mode_baca_atribusi_kutipan_menempel_dan_label_ui() {
+        // Atribusi persis sesudah kutipannya jadi baris
+        // sumber berlabel buatan UI; tautan sumber
+        // sesudahnya host asli, userinfo dibuang.
+        let body = "{\"cmd\":\"reader\",\"id\":7,\"token\":42,\"title\":\"T\",\"blocks\":[\
+            {\"k\":\"p\",\"t\":\"Pembuka artikel.\"},\
+            {\"k\":\"blockquote\",\"t\":\"Kata bijak hari ini.\"},\
+            {\"k\":\"qcite\",\"t\":\"Ani, Buku Contoh\"},\
+            {\"k\":\"a\",\"t\":\"Buku Contoh\",\"u\":\"https://u:p@sumber.example/buku\"},\
+            {\"k\":\"p\",\"t\":\"Penutup artikel.\"}]}";
+        let (_, _, doc) = parse_reader_payload(body).unwrap();
+        let kinds: Vec<&str> =
+            doc.blocks.iter().map(|b| b.kind.as_str()).collect();
+        assert_eq!(kinds, ["p", "blockquote", "qcite", "a", "p"]);
+        assert_eq!(doc.blocks[2].text, "Ani, Buku Contoh");
+        assert_eq!(doc.blocks[3].url, "https://sumber.example/buku");
+        assert_eq!(
+            reader_link_label(&doc.blocks[3].text, &doc.blocks[3].url),
+            "↗ Buku Contoh (sumber.example)"
+        );
+        assert_eq!(
+            reader_quote_cite_label(&doc.blocks[2].text, false),
+            "— Sumber: Ani, Buku Contoh"
+        );
+        assert_eq!(
+            reader_quote_cite_label(&doc.blocks[2].text, true),
+            "— Source: Ani, Buku Contoh"
+        );
+        // tanda pisah pembuka atribusi halaman dibuang
+        // supaya labelnya tidak dobel
+        let (_, _, doc) = parse_reader_payload(&reader_payload(&[
+            ("blockquote", "Kutipan."),
+            ("qcite", "— Ani, Buku Contoh"),
+        ]))
+        .unwrap();
+        assert_eq!(doc.blocks[1].text, "Ani, Buku Contoh");
+        // atribusi berteks sama persis dengan kutipannya
+        // dan atribusi sama di dua kutipan tidak didedupe
+        let (_, _, doc) = parse_reader_payload(&reader_payload(&[
+            ("blockquote", "Sama"),
+            ("qcite", "Sama"),
+            ("blockquote", "Kutipan lain"),
+            ("qcite", "Sama"),
+        ]))
+        .unwrap();
+        let kinds: Vec<&str> =
+            doc.blocks.iter().map(|b| b.kind.as_str()).collect();
+        assert_eq!(kinds, ["blockquote", "qcite", "blockquote", "qcite"]);
+        // sanitasi bidi/kontrol dan batas panjang atribusi
+        // di host, dipotong di batas kata dengan elipsis
+        let body = format!(
+            "{{\"cmd\":\"reader\",\"id\":7,\"token\":42,\"title\":\"T\",\"blocks\":[\
+             {{\"k\":\"blockquote\",\"t\":\"Kutipan.\"}},\
+             {{\"k\":\"qcite\",\"t\":{}}}]}}",
+            serde_json::to_string(&format!(
+                "Ani\u{202e} palsu\u{0007} {}",
+                "kata ".repeat(120)
+            ))
+            .unwrap()
+        );
+        let (_, _, doc) = parse_reader_payload(&body).unwrap();
+        assert!(doc.blocks[1].text.starts_with("Ani palsu kata"));
+        assert!(
+            doc.blocks[1].text.chars().count()
+                <= READER_MAX_QUOTE_CITE_CHARS
+        );
+        assert!(doc.blocks[1].text.ends_with('…'));
+        assert!(doc.truncated);
+        // atribusi tidak menghitung ambang ketersediaan
+        let doc = |blocks: Vec<(&str, usize)>| ReaderDoc {
+            blocks: blocks
+                .into_iter()
+                .enumerate()
+                .map(|(i, (kind, n))| ReaderBlock {
+                    kind: kind.into(),
+                    text: format!("{i}") + &"a".repeat(n.saturating_sub(1)),
+                    image_count: 0,
+                    url: String::new(),
+                    note_id: String::new(),
+                })
+                .collect(),
+            ..ReaderDoc::default()
+        };
+        assert!(!reader_available(&doc(vec![
+            ("p", 200),
+            ("blockquote", 199),
+            ("qcite", 500),
+        ])));
+        assert!(reader_available(&doc(vec![
+            ("p", 200),
+            ("blockquote", 200),
+            ("qcite", 10),
+        ])));
+    }
+
+    #[test]
+    fn mode_baca_atribusi_kutipan_yatim_dan_berurutan() {
+        // Kutipan tanpa atribusi tampil apa adanya tanpa
+        // baris kosong; atribusi yatim tanpa kutipan tepat
+        // sebelumnya turun jadi paragraf biasa, tidak jadi
+        // kutipan karangan.
+        let (_, _, doc) = parse_reader_payload(&reader_payload(&[
+            ("qcite", "Atribusi sendirian"),
+            ("blockquote", "Kutipan tanpa atribusi."),
+            ("p", "Paragraf biasa."),
+            ("qcite", "Atribusi sesudah paragraf"),
+        ]))
+        .unwrap();
+        let kinds: Vec<&str> =
+            doc.blocks.iter().map(|b| b.kind.as_str()).collect();
+        assert_eq!(kinds, ["p", "blockquote", "p", "p"]);
+        assert_eq!(doc.blocks[0].text, "Atribusi sendirian");
+        // footer + cite anak langsung yang datang sebagai
+        // dua qcite berurutan disatukan satu baris sumber,
+        // tidak dobel
+        let (_, _, doc) = parse_reader_payload(&reader_payload(&[
+            ("blockquote", "Kutipan berfooter dan cite."),
+            ("qcite", "Ani"),
+            ("qcite", "Buku Contoh"),
+            ("p", "Sesudahnya."),
+        ]))
+        .unwrap();
+        let kinds: Vec<&str> =
+            doc.blocks.iter().map(|b| b.kind.as_str()).collect();
+        assert_eq!(kinds, ["blockquote", "qcite", "p"]);
+        assert_eq!(doc.blocks[1].text, "Ani — Buku Contoh");
+        // kutipan beserta atribusi di dalam dt/dd adalah
+        // lampiran kelompok definisi, tidak memutusnya
+        let (_, _, doc) = parse_reader_payload(&reader_payload(&[
+            ("dt", "Istilah"),
+            ("blockquote", "Kutipan di istilah."),
+            ("qcite", "Ani"),
+            ("dd", "Definisi satu."),
+            ("blockquote", "Kutipan di definisi."),
+            ("qcite", "Budi"),
+            ("dd", "Definisi dua."),
+        ]))
+        .unwrap();
+        let kinds: Vec<&str> =
+            doc.blocks.iter().map(|b| b.kind.as_str()).collect();
+        assert_eq!(
+            kinds,
+            ["dt", "blockquote", "qcite", "dd", "blockquote", "qcite", "dd"]
+        );
+        // qcite di tengah kelompok dt/dd bukan lampiran:
+        // kelompoknya putus dan semuanya teks biasa
+        let (_, _, doc) = parse_reader_payload(&reader_payload(&[
+            ("dt", "Istilah"),
+            ("qcite", "Bukan atribusi"),
+            ("dd", "Definisi."),
+        ]))
+        .unwrap();
+        let kinds: Vec<&str> =
+            doc.blocks.iter().map(|b| b.kind.as_str()).collect();
+        assert_eq!(kinds, ["p", "p", "p"]);
+    }
+
+    #[test]
+    fn mode_baca_atribusi_kutipan_script_anak_langsung() {
+        // Script ekstraksi: hanya footer/cite anak
+        // langsung blockquote yang jadi qcite persis
+        // sesudah kutipannya, kutipan bersarang/di li/di
+        // dt-dd diekstrak sendiri tanpa dobel, tautan dan
+        // penanda catatan di atribusi ikut, atribut cite
+        // URL tidak pernah dibaca.
+        let script = reader_extract_script(7, 42);
+        for wajib in [
+            "emitQuote",
+            "quoteAttribution",
+            "collectQuoteText",
+            "k:'qcite'",
+            "el.children",
+            "t!=='footer'&&t!=='cite'",
+            "c.parentElement===el",
+            "quoteNested",
+            "figure,img,blockquote",
+            "aBq",
+            "aaSkip",
+            "emitQuote(m,dl)",
+        ] {
+            assert!(script.contains(wajib), "{wajib}");
+        }
+        for terlarang in ["getAttribute('cite')", "getAttribute(\"cite\")"] {
+            assert!(!script.contains(terlarang), "{terlarang}");
         }
     }
 

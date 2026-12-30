@@ -1074,6 +1074,10 @@ unsafe fn wrapped_text_height(hdc: HDC, width: i32, txt: &str) -> i32 {
 
 /// Indentasi baris mode baca menurut jenisnya: li/
 /// blockquote/tautan/penanda dan isi catatan 18px,
+/// baris sumber qcite 36px (lebih dalam dari kutipannya
+/// dan berlabel buatan UI, jadi atribusi jelas menempel
+/// kutipan yang diatribusikannya dan isi halaman tidak
+/// bisa meniru labelnya),
 /// definisi dd 24px (istilah dt rata kiri tebal, jadi
 /// pasangan istilah-definisi jelas dan penandanya buatan
 /// UI), entri daftar isi toc0-toc3
@@ -1081,12 +1085,23 @@ unsafe fn wrapped_text_height(hdc: HDC, width: i32, txt: &str) -> i32 {
 /// sisanya rata kiri kolom.
 fn reader_row_indent(kind: &str, scale: f64) -> i32 {
     match kind {
+        "qcite" => s(scale, 36),
         "dd" => s(scale, 24),
         "li" | "blockquote" | "a" | "fnref" | "fn" => s(scale, 18),
         "toc1" => s(scale, 14),
         "toc2" => s(scale, 28),
         "toc3" => s(scale, 42),
         _ => 0,
+    }
+}
+
+/// Jarak tegak sebelum baris mode baca: baris sumber
+/// qcite rapat 6px menempel kutipannya, baris lain 18px.
+fn reader_row_gap(kind: &str, scale: f64) -> i32 {
+    if kind == "qcite" {
+        s(scale, 6)
+    } else {
+        s(scale, 18)
     }
 }
 
@@ -1125,7 +1140,9 @@ fn reader_active_toc_row(
 /// padding samping minimal 24px, judul 30px, subjudul
 /// aksen, isi 18px rata kiri satu kolom. Baris panel =
 /// (teks, jenis): title/h1 font judul, h2-h6 aksen, li
-/// berpenanda titik, blockquote garis kiri + redup, pre
+/// berpenanda titik, blockquote garis kiri + redup,
+/// qcite baris sumber menjorok lebih dalam + garis kiri
+/// yang sama + redup + jarak rapat menempel kutipannya, pre
 /// dan note redup, a tautan aksen bergaris bawah yang
 /// area kliknya dicatat buat on_click, tochead kepala
 /// daftar isi aksen yang bisa diklik buat melipat, dan
@@ -1160,6 +1177,11 @@ unsafe fn paint_reader(hdc: HDC, w: i32, h: i32, sh: &Shared, p: &Palette) {
     let x0 = (w - col_w) / 2;
     let top = CHROME_H + s(scale, 64);
     let gap = s(scale, 18);
+    let gaps: Vec<i32> = snap
+        .panel_rows
+        .iter()
+        .map(|(_, kind)| reader_row_gap(kind, scale))
+        .collect();
     // Ukur dulu semua blok buat gulir maksimum yang jujur,
     // baru gambar yang masuk layar.
     let mut heights: Vec<i32> = Vec::with_capacity(snap.panel_rows.len());
@@ -1179,7 +1201,7 @@ unsafe fn paint_reader(hdc: HDC, w: i32, h: i32, sh: &Shared, p: &Palette) {
         heights.push(wrapped_text_height(hdc, col_w - indent, main));
     }
     let content_h: i32 = heights.iter().sum::<i32>()
-        + gap * snap.panel_rows.len().saturating_sub(1) as i32;
+        + gaps.iter().skip(1).sum::<i32>();
     let view_h = (h - top - s(scale, 24)).max(0);
     let max_scroll = (content_h - view_h).max(0);
     sh.reader_scroll_max.set(max_scroll);
@@ -1189,9 +1211,9 @@ unsafe fn paint_reader(hdc: HDC, w: i32, h: i32, sh: &Shared, p: &Palette) {
     // lukisan ini.
     let mut row_tops: Vec<i32> = Vec::with_capacity(heights.len());
     let mut awal = 0i32;
-    for height in &heights {
+    for (i, height) in heights.iter().enumerate() {
         row_tops.push(awal);
-        awal += height + gap;
+        awal += height + gaps.get(i + 1).copied().unwrap_or(gap);
     }
     let active_toc_row = reader_active_toc_row(
         &snap.reader_toc_targets,
@@ -1228,7 +1250,7 @@ unsafe fn paint_reader(hdc: HDC, w: i32, h: i32, sh: &Shared, p: &Palette) {
                 let dot = RECT { left: x0, top: y, right: x0 + indent, bottom };
                 text(hdc, &dot, "•", p.accent, DT_SINGLELINE);
             }
-            if kind == "blockquote" {
+            if kind == "blockquote" || kind == "qcite" {
                 let bar = RECT { left: x0, top: y, right: x0 + s(scale, 3), bottom };
                 fill(hdc, &bar, p.accent);
             }
@@ -1247,7 +1269,7 @@ unsafe fn paint_reader(hdc: HDC, w: i32, h: i32, sh: &Shared, p: &Palette) {
             let color = match kind.as_str() {
                 "h2" | "h3" | "h4" | "h5" | "h6" | "a" | "tochead" | "toc0"
                 | "toc1" | "toc2" | "toc3" | "fnref" | "notehead" => p.accent,
-                "blockquote" | "pre" | "note" => p.muted,
+                "blockquote" | "qcite" | "pre" | "note" => p.muted,
                 _ => p.fg,
             };
             let r = RECT { left: x0 + indent, top: y, right: x0 + col_w, bottom };
@@ -1261,7 +1283,7 @@ unsafe fn paint_reader(hdc: HDC, w: i32, h: i32, sh: &Shared, p: &Palette) {
             }
             text(hdc, &r, main, color, DT_WORDBREAK | DT_NOPREFIX);
         }
-        y = bottom + gap;
+        y = bottom + gaps.get(row + 1).copied().unwrap_or(gap);
         if y >= h && scroll > 0 {
             // Blok sesudah layar tidak perlu digambar; ukur
             // di atas sudah menghitung gulir maksimumnya.
