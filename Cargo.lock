@@ -811,7 +811,7 @@ dependencies = [
 
 [[package]]
 name = "hampa"
-version = "0.19.38"
+version = "0.19.39"
 dependencies = [
  "serde",
  "serde_json",

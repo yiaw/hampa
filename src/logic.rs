@@ -8381,6 +8381,50 @@ pub const READER_MAX_MEDIA_TEXT_CHARS: usize = 240;
 /// Batas jumlah media tambahan yang dipercaya dari
 /// payload buat label ringkasan mediaextra.
 pub const READER_MAX_MEDIA_EXTRA: usize = 10_000;
+/// Penanda sematan iframe/embed/object artikel mode
+/// baca: sematan yang berdiri sendiri di alur artikel
+/// jadi satu blok embed dengan label buatan UI persis
+/// "Sematan — tidak dimuat di mode baca" di atas host
+/// tujuan aman bila http/https dan teks pendamping aman
+/// bila ada (figcaption, lalu aria-label, lalu title;
+/// disanitasi, pola kredensial alamat di dalamnya
+/// dibuang, dan dibatasi READER_MAX_EMBED_TEXT_CHARS di
+/// host), tanpa tombol putar/klik memuat, favicon,
+/// thumbnail, atau tautan yang bisa diklik, jadi
+/// kliknya tidak pernah memuat sumber luar (Fengbo).
+/// Host saja yang tampil sebagai teks polos: userinfo,
+/// path, query, dan fragment tidak pernah ikut, dan
+/// host divalidasi ulang di host
+/// (reader_embed_host) jadi payload titipan tidak bisa
+/// menyelundupkan alamat penuh atau teks arah.
+/// srcdoc/data:/javascript: dan skema non-http/https
+/// lain tidak menampilkan host/tautan apa pun dan isi
+/// srcdoc/fallback object tidak pernah dibaca atau
+/// dirender (Bixia). Sematan inline di tengah kalimat
+/// jadi penanda teks sebaris [sematan] berhost bila ada
+/// di blok induknya, termasuk blockquote/daftar/sel
+/// tabel/aside, jadi tidak dobel; sematan di figure
+/// menyatu dengan caption-nya sekali. Sematan
+/// dekoratif/tersembunyi/aria-hidden/presentasi/
+/// pelacak 1x1, di nav/header/footer/sidebar/promosi/
+/// junk, dan di details tertutup dibuang total di
+/// script jadi tidak bocor (Pangu/Bixia); sematan di
+/// dalam sematan lain hanya yang terluar yang dihitung.
+/// Jumlah blok embed dibatasi READER_MAX_EMBED_BLOCKS
+/// di host; kelebihannya diringkas satu blok
+/// embedextra per jalur lipatan berlabel UI jumlah
+/// sematan lain yang tidak ditampilkan. Penanda
+/// sematan tidak masuk daftar isi/catatan dan teks
+/// pendamping yang mengulang paragraf artikel persis
+/// dibuang host. Hidup di memori saja bersama
+/// dokumennya, termasuk tab privat dan Sekali Pakai;
+/// nol proses/renderer/unduhan baru dan tanpa shortcut
+/// baru.
+pub const READER_MAX_EMBED_BLOCKS: usize = 20;
+pub const READER_MAX_EMBED_TEXT_CHARS: usize = 240;
+/// Batas jumlah sematan tambahan yang dipercaya dari
+/// payload buat label ringkasan embedextra.
+pub const READER_MAX_EMBED_EXTRA: usize = 10_000;
 
 /// Alasan mode baca tidak tersedia, dari script ekstraksi
 /// (allowlist, divalidasi host) atau keadaan tab. Labelnya
@@ -8509,6 +8553,24 @@ pub struct ReaderBlock {
     /// kelebihan blok media di atas batas host: teksnya
     /// selalu kosong karena label jumlahnya buatan UI,
     /// jumlah media tambahannya di `image_count`),
+    /// embed (penanda sematan iframe/embed/object
+    /// berdiri sendiri di artikel: teksnya teks
+    /// pendamping aman dari figcaption/aria-label/title
+    /// yang sudah disanitasi dan dibatasi host, boleh
+    /// kosong, host tujuan http/https-nya di
+    /// `embed_host` sebagai teks polos bukan tautan,
+    /// label "Sematan — tidak dimuat di mode baca"-nya
+    /// buatan UI di luar isi jadi isi halaman tidak bisa
+    /// menyamar jadi label sistem dan bloknya tidak
+    /// tampak/berperilaku seperti bisa dimuat; sematan
+    /// inline/dekoratif/nav/sidebar/promosi/details
+    /// tertutup sudah jadi penanda sebaris atau dibuang
+    /// di script, isi srcdoc/fallback dan alamat penuh
+    /// tidak pernah tampil atau dimuat), embedextra
+    /// (ringkasan kelebihan blok embed di atas batas
+    /// host: teksnya selalu kosong karena label
+    /// jumlahnya buatan UI, jumlah sematan tambahannya
+    /// di `image_count`),
     /// img (penanda gambar dihilangkan; teks = keterangan
     /// figcaption yang menyatu ke penanda, atau alt bila
     /// keterangan kosong, sudah disanitasi dan dibatasi,
@@ -8523,8 +8585,8 @@ pub struct ReaderBlock {
     pub kind: String,
     pub text: String,
     /// Jumlah gambar yang diwakili penanda img, atau
-    /// jumlah media tambahan yang diringkas blok
-    /// mediaextra: 1 buat
+    /// jumlah media/sematan tambahan yang diringkas blok
+    /// mediaextra/embedextra: 1 buat
     /// gambar tunggal, lebih buat satu figure berisi
     /// banyak gambar yang jadi satu penanda. Blok math
     /// hanya-gambar berteks kosong juga 1 (gambarnya
@@ -8539,6 +8601,14 @@ pub struct ReaderBlock {
     /// tidak pernah ikut, jadi kata sandi/nama pengguna di
     /// alamat halaman tidak terbawa ke panel atau navigasi.
     pub url: String,
+    /// Host tujuan hanya buat blok embed yang alamatnya
+    /// http/https, sudah divalidasi reader_embed_host:
+    /// host saja tanpa userinfo/path/query/fragment,
+    /// tampil sebagai teks polos dan tidak pernah jadi
+    /// tautan atau dimuat. Jenis lain dan sematan
+    /// srcdoc/data:/javascript:/non-http/https selalu
+    /// kosong.
+    pub embed_host: String,
     /// Fragment target buat blok fnref dan id elemen buat
     /// blok fn, sudah percent-decode dan disanitasi host
     /// (tanpa spasi/kontrol/bidi); jenis lain selalu
@@ -9089,7 +9159,8 @@ pub fn reader_note_label(number: usize, text: &str, en: bool) -> String {
 /// beserta baris sumber qcite-nya, blok kontak address,
 /// blok table, pemisah tematik hr, blok catatan samping
 /// aside, blok rumus math, blok penanda media
-/// video/audio/mediaextra)
+    /// video/audio/mediaextra, blok penanda sematan
+/// embed/embedextra)
 /// tidak memutus
 /// kelompoknya. dt baru sesudah dd memulai kelompok
 /// berikutnya. dt tanpa dd sesudahnya dan dd tanpa dt
@@ -9105,7 +9176,7 @@ pub fn reader_note_label(number: usize, text: &str, en: bool) -> String {
 /// dokumennya, termasuk tab privat dan Sekali Pakai.
 pub fn normalize_reader_definition_lists(blocks: &mut [ReaderBlock]) {
     fn lampiran(kind: &str) -> bool {
-        matches!(kind, "a" | "img" | "fnref" | "blockquote" | "qcite" | "address" | "table" | "hr" | "aside" | "math" | "video" | "audio" | "mediaextra")
+        matches!(kind, "a" | "img" | "fnref" | "blockquote" | "qcite" | "address" | "table" | "hr" | "aside" | "math" | "video" | "audio" | "mediaextra" | "embed" | "embedextra")
     }
     let mut i = 0;
     while i < blocks.len() {
@@ -9534,6 +9605,208 @@ pub fn normalize_reader_media(blocks: &mut Vec<ReaderBlock>) -> bool {
                     continue;
                 }
                 blocks[idx].text.clear();
+                blocks[idx].image_count = n;
+                blocks[idx].url.clear();
+                blocks[idx].note_id.clear();
+                idx += 1;
+            }
+            _ => idx += 1,
+        }
+    }
+    truncated
+}
+
+/// Label kepala blok penanda sematan: kata buatan UI
+/// saja di barisnya sendiri yang kecil di atas host
+/// dan teks pendampingnya, jujur menyebut sematannya
+/// tidak dimuat di mode baca, jadi isi halaman tidak
+/// bisa menyamar jadi label sistem dan bloknya tidak
+/// menjanjikan pemuatan yang tidak terjadi (Fengbo).
+pub fn reader_embed_placeholder_label(en: bool) -> &'static str {
+    if en {
+        "Embed — not loaded in reader mode"
+    } else {
+        "Sematan — tidak dimuat di mode baca"
+    }
+}
+
+/// Label ringkasan kelebihan blok sematan di atas batas
+/// host: kata buatan UI saja dengan jumlah sematan lain
+/// yang tidak ditampilkan, tanpa memuat sumbernya.
+pub fn reader_embed_extra_label(count: usize, en: bool) -> String {
+    if en {
+        format!("{count} more embeds are not shown in reader mode")
+    } else {
+        format!("{count} sematan lain tidak ditampilkan di mode baca")
+    }
+}
+
+/// Host tujuan sematan yang aman ditampilkan sebagai
+/// teks polos (payload script tidak dipercaya): hanya
+/// host ASCII sah (label alfanumerik/tanda hubung
+/// dipisah titik, atau literal IPv6 berkurung) yang
+/// lolos, huruf kecil, titik ekor dibuang. Alamat
+/// penuh, userinfo, path/query/fragment, persen,
+/// garis bawah, spasi/kontrol, dan karakter arah teks
+/// semuanya gugur jadi kosong, jadi host titipan tidak
+/// bisa membocorkan kredensial/token atau menyamar
+/// jadi host lain. Host IDN tampil bentuk punycode-nya
+/// dari script, bukan unicode yang bisa menipu.
+pub fn reader_embed_host(raw: &str) -> String {
+    let host = raw.trim().trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty() || host.len() > 253 {
+        return String::new();
+    }
+    if let Some(inner) = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+    {
+        let sah = !inner.is_empty()
+            && inner.contains(':')
+            && inner
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() || matches!(c, ':' | '.'));
+        return if sah { host } else { String::new() };
+    }
+    let sah = host.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-')
+    });
+    if sah {
+        host
+    } else {
+        String::new()
+    }
+}
+
+/// Potong teks pendamping sematan ke
+/// READER_MAX_EMBED_TEXT_CHARS di batas kata dengan
+/// elipsis. Nilai kedua true bila terpotong.
+fn truncate_reader_embed_text(text: &str) -> (String, bool) {
+    truncate_reader_table_text(text, READER_MAX_EMBED_TEXT_CHARS)
+}
+
+/// Blok penanda sematan yang diakui panel sesudah semua
+/// batas (payload script tidak dipercaya): teks
+/// pendamping yang mengulang paragraf artikel persis
+/// sesudah normalisasi teks dibuang supaya tidak dobel,
+/// jumlah blok embed dibatasi READER_MAX_EMBED_BLOCKS,
+/// dan kelebihannya diringkas jadi satu blok
+/// embedextra per jalur lipatan di posisi kelebihan
+/// pertamanya dengan jumlah kelebihan di jalur itu,
+/// jadi hitungan sematan di lipatan tertutup tidak
+/// bocor ke ringkasan di luar lipatannya. Blok
+/// embedextra titipan script divalidasi ulang: teks dan
+/// hostnya dibuang, jumlahnya dibatasi
+/// READER_MAX_EMBED_EXTRA, yang berjumlah nol dibuang,
+/// dan yang sejalur lipatan disatukan. Mengembalikan
+/// true bila batas jumlah tercapai.
+pub fn normalize_reader_embeds(blocks: &mut Vec<ReaderBlock>) -> bool {
+    let paragraf: Vec<String> = blocks
+        .iter()
+        .filter(|b| {
+            matches!(b.kind.as_str(), "p" | "li" | "blockquote" | "dd")
+        })
+        .map(|b| normalize_reader_aside_compare(&b.text))
+        .collect();
+    let mut truncated = false;
+    let mut count = 0usize;
+    let mut kelebihan: Vec<(Vec<usize>, usize)> = Vec::new();
+    for b in blocks.iter() {
+        if b.kind != "embed" {
+            continue;
+        }
+        count += 1;
+        if count > READER_MAX_EMBED_BLOCKS {
+            match kelebihan
+                .iter_mut()
+                .find(|(path, _)| *path == b.fold_path)
+            {
+                Some((_, n)) => *n += 1,
+                None => kelebihan.push((b.fold_path.clone(), 1)),
+            }
+        }
+    }
+    if !kelebihan.is_empty() {
+        truncated = true;
+    }
+    let mut count = 0usize;
+    let mut ringkas_dibuat: Vec<Vec<usize>> = Vec::new();
+    let mut idx = 0;
+    while idx < blocks.len() {
+        match blocks[idx].kind.as_str() {
+            "embed" => {
+                let banding =
+                    normalize_reader_aside_compare(&blocks[idx].text);
+                if !banding.is_empty() && paragraf.contains(&banding) {
+                    blocks[idx].text.clear();
+                }
+                count += 1;
+                if count > READER_MAX_EMBED_BLOCKS {
+                    let path = blocks[idx].fold_path.clone();
+                    if ringkas_dibuat.contains(&path) {
+                        blocks.remove(idx);
+                        continue;
+                    }
+                    ringkas_dibuat.push(path.clone());
+                    let n = kelebihan
+                        .iter()
+                        .find(|(p, _)| *p == path)
+                        .map(|(_, n)| *n)
+                        .unwrap_or(1);
+                    if let Some(prev) = blocks[..idx]
+                        .iter_mut()
+                        .find(|b| {
+                            b.kind == "embedextra"
+                                && b.fold_path == path
+                        })
+                    {
+                        prev.image_count = prev
+                            .image_count
+                            .saturating_add(n)
+                            .min(READER_MAX_EMBED_EXTRA);
+                        blocks.remove(idx);
+                        continue;
+                    }
+                    blocks[idx].kind = "embedextra".to_string();
+                    blocks[idx].text.clear();
+                    blocks[idx].embed_host.clear();
+                    blocks[idx].image_count =
+                        n.min(READER_MAX_EMBED_EXTRA);
+                    blocks[idx].url.clear();
+                    blocks[idx].note_id.clear();
+                }
+                idx += 1;
+            }
+            "embedextra" => {
+                let path = blocks[idx].fold_path.clone();
+                let n = blocks[idx]
+                    .image_count
+                    .min(READER_MAX_EMBED_EXTRA);
+                if n == 0 {
+                    blocks.remove(idx);
+                    continue;
+                }
+                if let Some(prev) = blocks[..idx]
+                    .iter_mut()
+                    .find(|b| {
+                        b.kind == "embedextra" && b.fold_path == path
+                    })
+                {
+                    prev.image_count = prev
+                        .image_count
+                        .saturating_add(n)
+                        .min(READER_MAX_EMBED_EXTRA);
+                    blocks.remove(idx);
+                    continue;
+                }
+                blocks[idx].text.clear();
+                blocks[idx].embed_host.clear();
                 blocks[idx].image_count = n;
                 blocks[idx].url.clear();
                 blocks[idx].note_id.clear();
@@ -10167,7 +10440,23 @@ pub fn normalize_reader_separators(blocks: &mut Vec<ReaderBlock>) -> bool {
 /// blok mediaextra (`n` jumlah media lain, teks
 /// titipannya dibuang host); src/poster/track/fallback
 /// tidak pernah diterima payload apalagi dimuat atau
-/// jadi baris klik.
+/// jadi baris klik. Penanda sematan iframe/embed/
+/// object berdiri sendiri jadi blok embed yang teks
+/// pendampingnya (figcaption/aria-label/title dari
+/// script) disanitasi, pola kredensial alamat di
+/// dalamnya dibuang, dan dibatasi
+/// READER_MAX_EMBED_TEXT_CHARS di host, host tujuannya
+/// (`h`, host saja dari script) divalidasi ulang
+/// reader_embed_host jadi alamat penuh/userinfo/path/
+/// query/fragment titipan gugur, label tidak dimuatnya
+/// buatan UI di luar isi, dan jumlahnya dibatasi
+/// READER_MAX_EMBED_BLOCKS di normalize_reader_embeds
+/// dengan kelebihan diringkas blok embedextra (`n`
+/// jumlah sematan lain, teks/host titipannya dibuang
+/// host); isi srcdoc/fallback dan alamat penuh tidak
+/// pernah diterima payload apalagi dimuat atau jadi
+/// baris klik, dan mailto:/tel: tidak pernah jadi
+/// host/tautan sematan.
 /// Alasan tidak
 /// tersedia dan penanda media aktif allowlist boolean/
 /// enum pendek dari script, bukan teks bebas halaman.
@@ -10216,7 +10505,7 @@ pub fn parse_reader_payload(body: &str) -> Option<(u64, u64, ReaderDoc)> {
                 kind,
                 "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "p" | "li"
                     | "blockquote" | "qcite" | "pre" | "dt" | "dd" | "img" | "a"
-                    | "fnref" | "fn" | "summary" | "address" | "table" | "hr" | "aside" | "math" | "video" | "audio" | "mediaextra"
+                    | "fnref" | "fn" | "summary" | "address" | "table" | "hr" | "aside" | "math" | "video" | "audio" | "mediaextra" | "embed" | "embedextra"
             ) {
                 continue;
             }
@@ -10231,8 +10520,11 @@ pub fn parse_reader_payload(body: &str) -> Option<(u64, u64, ReaderDoc)> {
             // terbacanya buatan UI), video/audio boleh
             // tanpa teks pendamping (label tidak dimuatnya
             // buatan UI), mediaextra memang tanpa teks
-            // (label jumlahnya buatan UI); jenis lain
-            // wajib teks.
+            // (label jumlahnya buatan UI), embed boleh
+            // tanpa teks pendamping (label tidak dimuatnya
+            // buatan UI, hostnya di `h`), embedextra
+            // memang tanpa teks (label jumlahnya buatan
+            // UI); jenis lain wajib teks.
             let text_raw = raw.get("t").and_then(|t| t.as_str());
             if text_raw.is_none()
                 && kind != "img"
@@ -10244,11 +10536,14 @@ pub fn parse_reader_payload(body: &str) -> Option<(u64, u64, ReaderDoc)> {
                 && kind != "video"
                 && kind != "audio"
                 && kind != "mediaextra"
+                && kind != "embed"
+                && kind != "embedextra"
             {
                 continue;
             }
             let text_raw = text_raw.unwrap_or("");
             let mut image_count = 0usize;
+            let mut embed_host = String::new();
             let mut table_caption = String::new();
             let mut table_rows: Vec<ReaderTableRow> = Vec::new();
             let (mut text, cut) = if kind == "table" {
@@ -10358,6 +10653,37 @@ pub fn parse_reader_payload(body: &str) -> Option<(u64, u64, ReaderDoc)> {
                     .map(|n| n as usize)
                     .unwrap_or(0)
                     .min(READER_MAX_MEDIA_EXTRA);
+                (String::new(), false)
+            } else if kind == "embed" {
+                // Penanda sematan: teks pendamping
+                // disanitasi seperti teks lain, pola
+                // kredensial alamat di dalamnya dibuang
+                // seluruh userinfo-nya, lalu dibatasi di
+                // host; label tidak dimuatnya buatan UI di
+                // luar isi. Host titipan (`h`) divalidasi
+                // ulang: hanya host ASCII sah yang lolos,
+                // alamat penuh/userinfo/path/query/
+                // fragment gugur jadi kosong. Jumlah
+                // titipan `n` diabaikan: satu elemen
+                // sematan satu penanda, dan isi
+                // srcdoc/fallback tidak pernah diterima.
+                embed_host = reader_embed_host(
+                    raw.get("h").and_then(|h| h.as_str()).unwrap_or(""),
+                );
+                let (clean, _) =
+                    sanitize_reader_text(text_raw, 2_000, false);
+                let (clean, _) = clean_credential_text(&clean, false);
+                truncate_reader_embed_text(&clean)
+            } else if kind == "embedextra" {
+                // Ringkasan kelebihan sematan: teks/host
+                // titipan dibuang, jumlahnya (`n`)
+                // dibatasi host dan labelnya buatan UI.
+                image_count = raw
+                    .get("n")
+                    .and_then(|n| n.as_u64())
+                    .map(|n| n as usize)
+                    .unwrap_or(0)
+                    .min(READER_MAX_EMBED_EXTRA);
                 (String::new(), false)
             } else if kind == "summary" {
                 // Judul lipatan: sanitasi seperti teks lain
@@ -10470,6 +10796,8 @@ pub fn parse_reader_payload(body: &str) -> Option<(u64, u64, ReaderDoc)> {
                 && kind != "video"
                 && kind != "audio"
                 && kind != "mediaextra"
+                && kind != "embed"
+                && kind != "embedextra"
                 && !(kind == "math" && image_count > 0)
             {
                 if cut {
@@ -10509,7 +10837,10 @@ pub fn parse_reader_payload(body: &str) -> Option<(u64, u64, ReaderDoc)> {
             // isinya sama tetap dua rumus), penanda media
             // video/audio/mediaextra juga tidak (dua media
             // berurutan berteks pendamping sama tetap dua
-            // penanda), dan blok
+            // penanda), penanda sematan embed/embedextra
+            // juga tidak (dua sematan berurutan berhost/
+            // berteks pendamping sama tetap dua penanda),
+            // dan blok
             // berteks sama di jalur lipatan berbeda tidak
             // didedupe: isi lipatan tertutup yang teksnya
             // sama dengan blok tampil di luarnya tetap isi
@@ -10529,6 +10860,8 @@ pub fn parse_reader_payload(body: &str) -> Option<(u64, u64, ReaderDoc)> {
                 && kind != "video"
                 && kind != "audio"
                 && kind != "mediaextra"
+                && kind != "embed"
+                && kind != "embedextra"
                 && doc.blocks.last().is_some_and(|b| {
                     b.text == text
                         && b.fold_path == fold_path
@@ -10551,6 +10884,7 @@ pub fn parse_reader_payload(body: &str) -> Option<(u64, u64, ReaderDoc)> {
                         text: potong,
                         image_count,
                         url: url.clone(),
+                        embed_host: embed_host.clone(),
                         note_id: note_id.clone(),
                         fold_id,
                         fold_open,
@@ -10571,6 +10905,7 @@ pub fn parse_reader_payload(body: &str) -> Option<(u64, u64, ReaderDoc)> {
                 text,
                 image_count,
                 url,
+                embed_host,
                 note_id,
                 fold_id,
                 fold_open,
@@ -10623,8 +10958,16 @@ pub fn parse_reader_payload(body: &str) -> Option<(u64, u64, ReaderDoc)> {
     if normalize_reader_media(&mut doc.blocks) {
         doc.truncated = true;
     }
+    // Penanda sematan divalidasi ulang di host sesudah
+    // semua batas: teks pendamping yang mengulang
+    // paragraf artikel dibuang, jumlah blok sematan
+    // dibatasi dan kelebihannya diringkas embedextra
+    // per jalur lipatan.
+    if normalize_reader_embeds(&mut doc.blocks) {
+        doc.truncated = true;
+    }
     // Lipatan yang isinya tinggal pemisah/catatan samping/
-    // rumus/penanda media yang baru saja dibuang bukan
+    // rumus/penanda media/sematan yang baru saja dibuang bukan
     // lipatan lagi:
     // summary-nya turun jadi paragraf biasa, bukan judul
     // yang membuka kosong.
@@ -10687,8 +11030,9 @@ pub fn reader_link_label(text: &str, url: &str) -> String {
 /// tersedia. Alt penanda gambar,
 /// teks tautan, atribusi kutipan, judul lipatan
 /// summary, blok kontak address, pemisah hr, catatan
-/// samping aside, blok rumus math, dan penanda media
-/// video/audio/mediaextra tidak menghitung,
+/// samping aside, blok rumus math, penanda media
+/// video/audio/mediaextra, dan penanda sematan
+/// embed/embedextra tidak menghitung,
 /// jadi halaman galeri/menu pendek jujur
 /// tidak tersedia.
 pub fn reader_available(doc: &ReaderDoc) -> bool {
@@ -10705,7 +11049,7 @@ pub fn reader_available(doc: &ReaderDoc) -> bool {
         .filter(|b| {
             !matches!(
                 b.kind.as_str(),
-                "img" | "a" | "fn" | "fnref" | "qcite" | "summary" | "address" | "hr" | "aside" | "math" | "video" | "audio" | "mediaextra"
+                "img" | "a" | "fn" | "fnref" | "qcite" | "summary" | "address" | "hr" | "aside" | "math" | "video" | "audio" | "mediaextra" | "embed" | "embedextra"
             )
         })
         .map(|b| b.text.chars().count())
@@ -11254,6 +11598,39 @@ pub fn reader_result_current(
 /// diringkas satu blok mediaextra di posisi kelebihan
 /// pertama (host memvalidasi ulang, termasuk membuang
 /// teks pendamping yang mengulang paragraf artikel).
+/// Penanda sematan: iframe/embed/object yang berdiri
+/// sendiri di alur artikel (termasuk di figure, li,
+/// blockquote, dd, dan details terbuka) jadi satu blok
+/// embed di posisi dokumennya dengan label persis
+/// "Sematan — tidak dimuat di mode baca" buatan UI di
+/// panel di luar isinya, host tujuan http/https saja
+/// sebagai teks polos (userinfo/path/query/fragment
+/// dibuang script dan host divalidasi ulang host),
+/// dan teks pendampingnya figcaption figure-nya bila
+/// ada selain itu aria-label lalu title, tanpa tombol
+/// putar/klik memuat atau tautan; satu elemen sematan
+/// satu penanda dan caption figure menyatu sekali
+/// tidak dobel. Sematan inline di tengah kalimat jadi
+/// penanda teks sebaris [sematan] berhost bila ada di
+/// blok induknya, termasuk blockquote/daftar/sel
+/// tabel/aside/summary/pre/catatan; sematan di
+/// blockquote/li/dl/tabel/aside tidak dipanen dobel.
+/// Sematan dekoratif (aria-hidden, role presentasi/
+/// none, pelacak 1x1), tersembunyi, di nav/header/
+/// footer/sidebar/promosi/junk, dan di details
+/// tertutup dibuang total jadi tidak bocor; sematan
+/// di dalam sematan lain hanya yang terluar dihitung.
+/// Isi srcdoc dan fallback object tidak pernah dibaca
+/// atau dirender, srcdoc/data:/javascript:/mailto:/
+/// tel: dan skema non-http/https lain tidak
+/// menampilkan host/tautan apa pun, dan tautan
+/// fallback/di dalam sematan serta tautan yang
+/// membungkus sematan tidak pernah jadi baris klik.
+/// Jumlah blok embed dibatasi 20 di script sebagai
+/// penghemat payload, kelebihannya dihitung dan
+/// diringkas satu blok embedextra di posisi kelebihan
+/// pertama (host memvalidasi ulang, termasuk membuang
+/// teks pendamping yang mengulang paragraf artikel).
 /// Nol proses/renderer/
 /// unduhan baru dan tanpa shortcut baru; hasilnya memori
 /// saja semua tab termasuk privat/Sekali Pakai.
@@ -11276,7 +11653,7 @@ pub fn reader_extract_script(id: u64, token: u64) -> String {
 function send(title,blocks,reason,media,trunc){try{window.ipc.postMessage(JSON.stringify({src:'tab',id:ID,cmd:'reader',token:TOKEN,title:title,blocks:blocks,reason:reason,media:!!media,trunc:!!trunc}));}catch(e){}}
 try{
 var scanned=0;
-var skip='nav,header,footer,aside,form,dialog,script,style,iframe,noscript,svg,button,select,textarea,input,[role="navigation"],[role="banner"],[role="contentinfo"],[role="complementary"],[role="dialog"]';
+var skip='nav,header,footer,aside,form,dialog,script,style,iframe,embed,object,noscript,svg,button,select,textarea,input,[role="navigation"],[role="banner"],[role="contentinfo"],[role="complementary"],[role="dialog"]';
 var junk=/(^|[-_\s])(ad|ads|advert\w*|promo\w*|share|sharing|social|related|recommend\w*|newsletter|cookie|popup|modal|sidebar|comments?|paywall|subscribe|signup|breadcrumb|pagination|toolbar)([-_\s]|$)/i;
 function textOf(el,keepLines){var t='';if(keepLines){t=el.textContent||'';}else{try{t=el.innerText||'';}catch(e){}if(!t)t=el.textContent||'';t=t.replace(/\s+/g,' ');}return t.trim();}
 function visible(el){var n=el;while(n&&n!==document.body){if(n.hidden||n.getAttribute&&n.getAttribute('aria-hidden')==='true')return false;n=n.parentElement;}
@@ -11346,7 +11723,7 @@ if(det.closest('figure,figcaption,pre,table,tr,td,th,caption,h1,h2,h3,h4,h5,h6,s
 if(!visibleReader(det)||!visibleReader(firstSum))continue;
 if(foldPathOf(det).length>=6)continue;
 foldEls.push(det);foldIds.push(foldEls.length);}
-var els=root.querySelectorAll('h1,h2,h3,h4,h5,h6,p,li,blockquote,pre,figure,img,figcaption,caption,tr,table,dl,details,summary,address,hr,aside,math,video,audio');
+var els=root.querySelectorAll('h1,h2,h3,h4,h5,h6,p,li,blockquote,pre,figure,img,figcaption,caption,tr,table,dl,details,summary,address,hr,aside,math,video,audio,iframe,embed,object');
 var linkCount=0;var currentFoldPath=[];
 function foldKey(path){return path.join(',');}
 function pushLinks(el,dlScope,direct){
@@ -11359,6 +11736,7 @@ var href='';try{href=a.href||'';}catch(e){}
 if(!/^https?:\/\//i.test(href))continue;
 if(a.closest('math'))continue;
 if(a.closest('video,audio')||a.querySelector('video,audio'))continue;
+if(a.closest('iframe,embed,object')||a.querySelector('iframe,embed,object'))continue;
 var aDl=a.closest('dl');
 if(dlScope){if(aDl!==dlScope)continue;
 if(a.closest('figure')&&!el.closest('figure'))continue;}
@@ -11408,6 +11786,7 @@ var hrefRaw=aa.getAttribute('href')||'';
 if(hrefRaw.charAt(0)!=='#'||hrefRaw.length<2)continue;
 if(aa.closest('math'))continue;
 if(aa.closest('video,audio')||aa.querySelector('video,audio'))continue;
+if(aa.closest('iframe,embed,object')||aa.querySelector('iframe,embed,object'))continue;
 if(/(backref|backlink)/.test(classId(aa)))continue;
 var aaSkip=aa.closest(skip);
 var aaAside=aa.closest('aside');
@@ -11455,6 +11834,7 @@ currentFoldPath=foldPathOf(el);
 if(blocks.length>=1500){trunc=true;return false;}
 var cl=el.cloneNode(true);replaceMathInClone(cl);
 replaceMediaInClone(cl,el,true);
+replaceEmbedInClone(cl,el,true);
 var as=cl.querySelectorAll('a[href]');
 for(var i=0;i<as.length;i++){var h=as[i].getAttribute('href')||'';
 if(h.charAt(0)==='#')as[i].remove();}
@@ -11475,16 +11855,17 @@ out.push(im);}return out;}
 function ownCaptions(fig){var caps=fig.querySelectorAll('figcaption');var out=[];
 for(var i=0;i<caps.length;i++){var cap=caps[i];if(cap.closest('figure')!==fig)continue;
 if(cap.closest(skip)||inJunk(cap,root)||!visibleReader(cap))continue;
-var ct=cap.querySelector('details,math,video,audio')?blockText(cap):textOf(cap,false);
+var ct=cap.querySelector('details,math,video,audio,iframe,embed,object')?blockText(cap):textOf(cap,false);
 if(ct)out.push({el:cap,t:ct});}return out;}
 function blockText(el){var btag=el.tagName.toLowerCase();
 var extra=(btag==='li'||btag==='dt'||btag==='dd')?',blockquote,footer,address':
 (btag==='dl'?',address':'');
 var dets=el.querySelectorAll('details');
-if(!el.querySelector('figure,figcaption,dl,math,video,audio'+extra)&&dets.length===0)return textOf(el,false);
+if(!el.querySelector('figure,figcaption,dl,math,video,audio,iframe,embed,object'+extra)&&dets.length===0)return textOf(el,false);
 var cl=el.cloneNode(true);replaceMathInClone(cl);
 replaceMediaInClone(cl,el,false);
-var rm=cl.querySelectorAll('figure,figcaption,dl'+extra+',script,style,iframe,noscript,svg,video,audio');
+replaceEmbedInClone(cl,el,false);
+var rm=cl.querySelectorAll('figure,figcaption,dl'+extra+',script,style,iframe,embed,object,noscript,svg,video,audio');
 for(var i=0;i<rm.length;i++)rm[i].remove();
 var cdets=cl.querySelectorAll('details');
 for(var d2=0;d2<dets.length&&d2<cdets.length;d2++){
@@ -11493,10 +11874,11 @@ var cblks=cl.querySelectorAll('p,li,ul,ol,div,section,article,details,summary,bl
 for(var b2=0;b2<cblks.length;b2++)cblks[b2].insertAdjacentText('beforeend',' ');
 return (cl.textContent||'').replace(/\s+/g,' ').trim();}
 function summaryText(el){
-if(!el.querySelector('details,math,video,audio'))return textOf(el,false);
+if(!el.querySelector('details,math,video,audio,iframe,embed,object'))return textOf(el,false);
 var cl=el.cloneNode(true);replaceMathInClone(cl);
 replaceMediaInClone(cl,el,true);
-var rm=cl.querySelectorAll('script,style,iframe,noscript,svg,video,audio');
+replaceEmbedInClone(cl,el,true);
+var rm=cl.querySelectorAll('script,style,iframe,embed,object,noscript,svg,video,audio');
 for(var i=0;i<rm.length;i++)rm[i].remove();
 var cblks=cl.querySelectorAll('p,li,ul,ol,div,section,article,details,summary,blockquote,dt,dd,dl,table,tr,td,th,caption,figcaption,h1,h2,h3,h4,h5,h6,pre');
 for(var b2=0;b2<cblks.length;b2++)cblks[b2].insertAdjacentText('beforeend',' ');
@@ -11541,7 +11923,9 @@ if(c.nodeType===3){parts.push(c.data);continue;}
 if(c.nodeType!==1)continue;
 if(++count>10000){stop=true;trunc=true;break;}
 var t=c.tagName.toLowerCase();
-if(t==='script'||t==='style'||t==='iframe'||t==='noscript'||t==='svg'||t==='input'||t==='select'||t==='textarea'||t==='video'||t==='audio')continue;
+if(t==='iframe'||t==='embed'||t==='object'){
+if(embedOk(c))parts.push(' '+embedInlineText(c)+' ');continue;}
+if(t==='script'||t==='style'||t==='noscript'||t==='svg'||t==='input'||t==='select'||t==='textarea'||t==='video'||t==='audio')continue;
 if(c.hidden||c.getAttribute('aria-hidden')==='true')continue;
 var disp='';try{var cs=window.getComputedStyle(c);
 if(cs.display==='none'||cs.visibility==='hidden')continue;disp=cs.display||'';}catch(e){}
@@ -11577,7 +11961,9 @@ if(c.nodeType!==1)continue;
 if(++count>10000){stop=true;trunc=true;break;}
 var t=c.tagName.toLowerCase();
 if(t==='math'){parts.push(' '+mathInlineText(c)+' ');continue;}
-if(t==='script'||t==='style'||t==='iframe'||t==='noscript'||t==='svg'||t==='button'||t==='select'||t==='textarea'||t==='input'||t==='nav'||t==='header'||t==='form'||t==='dialog'||t==='aside'||t==='figure'||t==='figcaption'||t==='dl'||t==='table'||t==='ul'||t==='ol'||t==='details'||t==='summary'||t==='address'||t==='hr'||t==='img'||t==='video'||t==='audio'||t==='canvas'||t==='object'||t==='embed'||t==='fieldset'||t==='pre'||t==='li'||t==='dt'||t==='dd'||t==='section'||t==='article'||/^h[1-6]$/.test(t))continue;
+if(t==='iframe'||t==='embed'||t==='object'){
+if(embedOk(c))parts.push(' '+embedInlineText(c)+' ');continue;}
+if(t==='script'||t==='style'||t==='noscript'||t==='svg'||t==='button'||t==='select'||t==='textarea'||t==='input'||t==='nav'||t==='header'||t==='form'||t==='dialog'||t==='aside'||t==='figure'||t==='figcaption'||t==='dl'||t==='table'||t==='ul'||t==='ol'||t==='details'||t==='summary'||t==='address'||t==='hr'||t==='img'||t==='video'||t==='audio'||t==='canvas'||t==='fieldset'||t==='pre'||t==='li'||t==='dt'||t==='dd'||t==='section'||t==='article'||/^h[1-6]$/.test(t))continue;
 if(c.hidden||c.getAttribute('aria-hidden')==='true')continue;
 try{var cs=window.getComputedStyle(c);if(cs.display==='none'||cs.visibility==='hidden')continue;}catch(e){}
 if(inJunk(c,el))continue;
@@ -11591,18 +11977,19 @@ if(role==='complementary'||role==='navigation'||role==='banner'||role==='content
 if(inJunk(el,root)||!visibleReader(el))return false;
 if(closedDetailsAncestor(el))return false;
 var par=el.parentElement;
-if(par&&par.closest('nav,header,footer,form,dialog,blockquote,li,ul,ol,dl,dt,dd,table,tr,td,th,figure,figcaption,pre,h1,h2,h3,h4,h5,h6,summary,caption,address,a,button,select,textarea,input,aside,[role="complementary"],[role="navigation"],[role="banner"],[role="contentinfo"],[role="dialog"]'))return false;
+if(par&&par.closest('nav,header,footer,form,dialog,blockquote,li,ul,ol,dl,dt,dd,table,tr,td,th,figure,figcaption,pre,h1,h2,h3,h4,h5,h6,summary,caption,address,a,button,select,textarea,input,aside,iframe,embed,object,[role="complementary"],[role="navigation"],[role="banner"],[role="contentinfo"],[role="dialog"]'))return false;
 if(root===document.body&&!el.closest('article,main,[role="main"]'))return false;
 var all=el.querySelectorAll('*');
 if(all.length>200)return false;
 for(var i=0;i<all.length;i++){var t=all[i].tagName.toLowerCase();
 if(all[i].closest('math'))continue;
-if(!/^(p|div|blockquote|cite|footer|span|a|br|strong|em|b|i|u|s|small|sub|sup|abbr|time|code|kbd|samp|mark|wbr|data|dfn|q)$/.test(t))return false;
+if(!/^(p|div|blockquote|cite|footer|span|a|br|strong|em|b|i|u|s|small|sub|sup|abbr|time|code|kbd|samp|mark|wbr|data|dfn|q|iframe|embed|object)$/.test(t))return false;
 var drole=(all[i].getAttribute('role')||'').trim().toLowerCase();
 if(drole==='complementary'||drole==='navigation'||drole==='banner'||drole==='contentinfo'||drole==='dialog'||drole==='search')return false;
 if(inJunk(all[i],el))return false;}
 var text=asideText(el);
-if(text.length<20||text.length>1000)return false;
+var textNoEmbed=text.replace(/\[sematan(?:: [^\]]*)?\]/g,'').trim();
+if(textNoEmbed.length<20||text.length>1000)return false;
 var links=el.querySelectorAll('a[href]');var linkText=0;var linkN=0;
 for(var j=0;j<links.length;j++){if(links[j].closest('math'))continue;
 linkN++;linkText+=textOf(links[j],false).length;}
@@ -11841,6 +12228,99 @@ var txt='';
 if(mediaOk(m)&&(inlineAll||!mediaStandalone(m)))
 txt=' '+mediaInlineText(m)+' ';
 cm.parentNode.replaceChild(document.createTextNode(txt),cm);}}
+var embedCount=0;var embedExtraBlock=null;var doneEmbed=[];
+function embedHost(el){var tag=el.tagName.toLowerCase();
+if(tag==='iframe'&&el.hasAttribute('srcdoc'))return '';
+var raw=el.getAttribute(tag==='object'?'data':'src');
+if(!raw)return '';
+try{var u=new URL(raw,document.baseURI);
+if(u.protocol!=='http:'&&u.protocol!=='https:')return '';
+return (u.hostname||'').slice(0,253);}catch(e){return '';}}
+function embedCompanion(el){
+var t=(el.getAttribute('aria-label')||'').replace(/\s+/g,' ').trim();
+if(!t)t=(el.getAttribute('title')||'').replace(/\s+/g,' ').trim();
+return t.slice(0,1000);}
+function embedInlineText(el){var h=embedHost(el);
+return h?'[sematan: '+h+']':'[sematan]';}
+function embedVisible(el){var n=el;
+while(n&&n!==document.body){
+if(n.hidden||(n.getAttribute&&n.getAttribute('aria-hidden')==='true'))return false;
+try{var cs=window.getComputedStyle(n);
+if(cs.display==='none'||cs.visibility==='hidden')return false;}catch(e){}
+n=n.parentElement;}return true;}
+function embedOk(el){
+var par=el.parentElement;
+if(par&&par.closest('iframe,embed,object'))return false;
+if(inJunk(el,root))return false;
+if(closedDetailsAncestor(el))return false;
+var role=(el.getAttribute('role')||'').trim().toLowerCase();
+if(role==='presentation'||role==='none')return false;
+if(par&&par.closest('nav,header,footer,form,dialog,[role="navigation"],[role="banner"],[role="contentinfo"],[role="complementary"],[role="dialog"],[role="search"]'))return false;
+if(!embedVisible(el))return false;
+var r=el.getBoundingClientRect();
+if(r.width>0&&r.height>0&&r.width<=2&&r.height<=2)return false;
+var aw=parseFloat(el.getAttribute('width'));
+var ah=parseFloat(el.getAttribute('height'));
+if(aw>0&&ah>0&&aw<=2&&ah<=2)return false;
+try{var ecs=window.getComputedStyle(el);
+var cw=parseFloat(ecs.width);var ch=parseFloat(ecs.height);
+if(cw>0&&ch>0&&cw<=2&&ch<=2)return false;}catch(e){}
+return true;}
+function onlyEmbedChildren(par,node){
+for(var i=0;i<par.childNodes.length;i++){
+var c=par.childNodes[i];
+if(c===node)continue;
+if(c.nodeType===3){if(c.data.trim())return false;continue;}
+if(c.nodeType!==1)continue;
+var t=c.tagName.toLowerCase();
+if(t==='br'||t==='iframe'||t==='embed'||t==='object')continue;
+if(/^(p|div|section|article|main|ul|ol|li|blockquote|table|figure|figcaption|details|summary|dl|dt|dd|h[1-6]|pre|hr|aside|address|header|footer|nav|form|dialog)$/.test(t))continue;
+if((c.textContent||'').trim())return false;
+if(c.querySelector('img,figure,table,video,audio'))return false;}
+return true;}
+function embedStandalone(el){
+var node=el;
+while(node.parentElement){
+var par=node.parentElement;
+if(!onlyEmbedChildren(par,node))return false;
+var pt=par.tagName.toLowerCase();
+if(/^(span|font|b|i|em|strong|small|sub|sup|a)$/.test(pt)){
+node=par;continue;}
+return /^(p|div|section|article|main|li|blockquote|dd|figure|details|aside|body)$/.test(pt);}
+return false;}
+function emitEmbed(el,cap){
+if(doneEmbed.indexOf(el)>=0)return true;doneEmbed.push(el);
+currentFoldPath=foldPathOf(el);
+if(blocks.length>=1500){trunc=true;return false;}
+if(embedCount>=20){
+if(!embedExtraBlock){
+embedExtraBlock={k:'embedextra',t:'',n:0};
+blocks.push(embedExtraBlock);}
+embedExtraBlock.n++;trunc=true;prev='';return true;}
+var t=(cap||embedCompanion(el)).slice(0,1000);
+var h=embedHost(el);
+if(total+t.length>200000){t=t.slice(0,200000-total);trunc=true;
+blocks.push({k:'embed',t:t,h:h});embedCount++;prev='';return false;}
+blocks.push({k:'embed',t:t,h:h});embedCount++;
+total+=t.length;prev='';return true;}
+function replaceEmbedInClone(cl,orig,inlineAll){
+var oes=[];var all=orig.querySelectorAll('iframe,embed,object');
+for(var i=0;i<all.length;i++)
+if(!all[i].closest('math'))oes.push(all[i]);
+var cms=cl.querySelectorAll('iframe,embed,object');
+for(var j=0;j<cms.length&&j<oes.length;j++){
+var m=oes[j];var cm=cms[j];if(!cm.parentNode)continue;
+var txt='';
+if(embedOk(m)&&(inlineAll||!embedStandalone(m)))
+txt=' '+embedInlineText(m)+' ';
+cm.parentNode.replaceChild(document.createTextNode(txt),cm);}}
+function ownEmbeds(fig){var ms=fig.querySelectorAll('iframe,embed,object');
+var out=[];
+for(var i=0;i<ms.length;i++){var m=ms[i];
+if(m.closest('figure')!==fig)continue;
+if(m.closest('figcaption,blockquote,li,dl,table,details,summary,pre,address,dt,button,select,textarea,input'))continue;
+if(!embedOk(m))continue;
+out.push(m);}return out;}
 function ownMedia(fig){var ms=fig.querySelectorAll('video,audio');
 var out=[];
 for(var i=0;i<ms.length;i++){var m=ms[i];
@@ -11850,11 +12330,12 @@ if(!mediaOk(m))continue;
 out.push(m);}return out;}
 function emitFigure(fig,dlScope){
 var fimgs=ownImgs(fig);var fmedia=ownMedia(fig);
+var fembeds=ownEmbeds(fig);
 var fcaps=ownCaptions(fig);var fparts=[];
 for(var fi=0;fi<fcaps.length;fi++)fparts.push(fcaps[fi].t);
 var fcap=fparts.join(' ');
 currentFoldPath=foldPathOf(fig);
-if(fimgs.length===0&&fmedia.length===0){
+if(fimgs.length===0&&fmedia.length===0&&fembeds.length===0){
 if(fcap&&!(fcap===prev&&foldKey(currentFoldPath)===prevFoldKey)){
 var ft=fcap;
 if(ft.length>20000){ft=ft.slice(0,20000);trunc=true;}
@@ -11872,17 +12353,28 @@ for(var fa=0;fa<fimgs.length&&falts.length<20;fa++)
 falts.push((fimgs[fa].getAttribute('alt')||'').slice(0,300));
 currentFoldPath=foldPathOf(fig);
 blocks.push({k:'img',t:falts.length?falts[0]:'',
-c:fmedia.length?'':fcap.slice(0,2000),n:fimgs.length,alts:falts});
+c:(fmedia.length||fembeds.length)?'':fcap.slice(0,2000),n:fimgs.length,alts:falts});
 return true;}
+var capForMedia=fmedia.length>0&&(fembeds.length===0||
+(fmedia[0].compareDocumentPosition(fembeds[0])&
+Node.DOCUMENT_POSITION_FOLLOWING)!==0);
 function emitMedias(){
 for(var fm=0;fm<fmedia.length;fm++){
-if(!emitMedia(fmedia[fm],fm===0?fcap:''))return false;}
+if(!emitMedia(fmedia[fm],fm===0&&capForMedia?fcap:''))return false;}
 return true;}
-var mediaFirst=fmedia.length>0&&(fimgs.length===0||
-(fmedia[0].compareDocumentPosition(fimgs[0])&
-Node.DOCUMENT_POSITION_FOLLOWING)!==0);
-if(mediaFirst){if(!emitMedias())return false;emitImgs();}
-else{emitImgs();if(!emitMedias())return false;}
+function emitEmbeds(){
+for(var fe=0;fe<fembeds.length;fe++){
+if(!emitEmbed(fembeds[fe],fe===0&&!capForMedia?fcap:''))return false;}
+return true;}
+var figGroups=[];
+if(fimgs.length)figGroups.push({el:fimgs[0],fn:emitImgs});
+if(fmedia.length)figGroups.push({el:fmedia[0],fn:emitMedias});
+if(fembeds.length)figGroups.push({el:fembeds[0],fn:emitEmbeds});
+figGroups.sort(function(x,y){
+return (x.el.compareDocumentPosition(y.el)&
+Node.DOCUMENT_POSITION_FOLLOWING)!==0?-1:1;});
+for(var fg=0;fg<figGroups.length;fg++){
+if(!figGroups[fg].fn())return false;}
 for(var fl2=0;fl2<fcaps.length;fl2++){
 pushLinks(fcaps[fl2].el,dlScope);pushFnRefs(fcaps[fl2].el);}
 prev='';return true;}
@@ -11926,6 +12418,9 @@ continue;
 if(t==='video'||t==='audio'){
 if(mediaOk(c)&&!mediaStandalone(c))cur+=' '+mediaInlineText(c)+' ';
 continue;}
+if(t==='iframe'||t==='embed'||t==='object'){
+if(embedOk(c)&&!embedStandalone(c))cur+=' '+embedInlineText(c)+' ';
+continue;}
 if(c.hidden||c.getAttribute('aria-hidden')==='true')continue;
 try{var cs=window.getComputedStyle(c);
 if(cs.display==='none'||cs.visibility==='hidden')continue;}catch(e){}
@@ -11950,7 +12445,10 @@ var t=c.tagName.toLowerCase();
 if(t==='video'||t==='audio'){
 if(mediaOk(c))parts.push(' '+mediaInlineText(c)+' ');
 continue;}
-if(t==='script'||t==='style'||t==='iframe'||t==='noscript'||t==='svg'||t==='button'||t==='select'||t==='textarea'||t==='input')continue;
+if(t==='iframe'||t==='embed'||t==='object'){
+if(embedOk(c))parts.push(' '+embedInlineText(c)+' ');
+continue;}
+if(t==='script'||t==='style'||t==='noscript'||t==='svg'||t==='button'||t==='select'||t==='textarea'||t==='input')continue;
 if(c.hidden||c.getAttribute('aria-hidden')==='true')continue;
 try{var cs=window.getComputedStyle(c);
 if(cs.display==='none'||cs.visibility==='hidden')continue;}catch(e){}
@@ -12091,7 +12589,11 @@ if(t==='video'||t==='audio'){
 if(mediaOk(c)&&!mediaStandalone(c))
 parts.push(' '+mediaInlineText(c)+' ');
 continue;}
-if(t==='script'||t==='style'||t==='iframe'||t==='noscript'||t==='svg'||t==='button'||t==='select'||t==='textarea'||t==='input'||t==='nav'||t==='header'||t==='aside'||t==='form'||t==='dialog'||t==='footer'||t==='figure'||t==='figcaption'||t==='dl'||t==='blockquote'||t==='address')continue;
+if(t==='iframe'||t==='embed'||t==='object'){
+if(embedOk(c)&&!embedStandalone(c))
+parts.push(' '+embedInlineText(c)+' ');
+continue;}
+if(t==='script'||t==='style'||t==='noscript'||t==='svg'||t==='button'||t==='select'||t==='textarea'||t==='input'||t==='nav'||t==='header'||t==='aside'||t==='form'||t==='dialog'||t==='footer'||t==='figure'||t==='figcaption'||t==='dl'||t==='blockquote'||t==='address')continue;
 if(t==='details'&&foldIdOf(c))continue;
 if(isQuote&&t==='cite'&&c.parentElement===el)continue;
 if(c.hidden||c.getAttribute('aria-hidden')==='true')continue;
@@ -12131,7 +12633,7 @@ blocks.push({k:'qcite',t:cite});total+=cite.length;}
 pushLinks(el,dlScope);pushFnRefs(el);return true;}
 var doneDl=[];
 function emitDlAttachments(el,dl){
-var media=el.querySelectorAll('figure,img,blockquote,address,hr,video,audio');
+var media=el.querySelectorAll('figure,img,blockquote,address,hr,video,audio,iframe,embed,object');
 for(var i=0;i<media.length;i++){var m=media[i];var mt=m.tagName.toLowerCase();
 if(m.closest('dl')!==dl)continue;
 var mDet=m.closest('details');
@@ -12154,6 +12656,10 @@ if(mt==='video'||mt==='audio'){
 if(m.closest('figure,figcaption,pre,table,tr,td,th,caption,h1,h2,h3,h4,h5,h6,summary,address,dt,a,button,select,textarea,input'))continue;
 if(!mediaOk(m)||!mediaStandalone(m))continue;
 if(!emitMedia(m))return false;continue;}
+if(mt==='iframe'||mt==='embed'||mt==='object'){
+if(m.closest('figure,figcaption,pre,table,tr,td,th,caption,h1,h2,h3,h4,h5,h6,summary,address,dt,button,select,textarea,input'))continue;
+if(!embedOk(m)||!embedStandalone(m))continue;
+if(!emitEmbed(m))return false;continue;}
 if(blocks.length>=1500){trunc=true;return false;}
 if(mt==='figure'){if(!emitFigure(m,dl))return false;continue;}
 if(!imgOk(m))continue;
@@ -12197,7 +12703,7 @@ var irole=(it.getAttribute('role')||'').toLowerCase();
 if(irole==='presentation'||irole==='none')continue;
 entries.push({el:it,kind:'hr',t:'',note:-1});continue;}
 var t=blockText(it);
-if(!t&&!it.querySelector('dl,figure,img,blockquote,address,video,audio'))continue;
+if(!t&&!it.querySelector('dl,figure,img,blockquote,address,video,audio,iframe,embed,object'))continue;
 var itTag=it.tagName.toLowerCase();
 entries.push({el:it,kind:(t||itTag==='dt'||itTag==='dd')?itTag:'p',t:t,note:-1});}
 if(entries.length===0){
@@ -12263,6 +12769,7 @@ if(tag==='aside'){
 if(!emitAside(el))break;
 continue;}
 if(tag==='address'){
+if(el.closest('iframe,embed,object'))continue;
 if(el.parentElement&&el.parentElement.closest('address'))continue;
 if(!visibleReader(el))continue;
 var addrNote=-1;for(var ani=0;ani<noteEls.length;ani++){
@@ -12284,7 +12791,8 @@ var forceAddrP=!!el.closest(skip)||inJunk(el,root)||
 if(!emitAddress(el,forceAddrP))break;
 continue;}
 if(tag!=='img'&&el.closest('address'))continue;
-if(el.closest(skip)||inJunk(el,root))continue;
+if((el.closest(skip)&&tag!=='iframe'&&tag!=='embed'&&
+tag!=='object')||inJunk(el,root))continue;
 var ownerNote=-1;for(var oni=0;oni<noteEls.length;oni++){
 if(noteEls[oni]===el||noteEls[oni].contains(el)){ownerNote=oni;break;}}
 if(ownerNote>=0){if(!emitNote(noteEls[ownerNote],noteFrags[ownerNote]))break;continue;}
@@ -12370,6 +12878,18 @@ if(mtn==='ul'||mtn==='ol')mdepth++;manc=manc.parentElement;}
 if(mdepth>6)continue;
 if(!emitMedia(el))break;
 continue;}
+if(tag==='iframe'||tag==='embed'||tag==='object'){
+if(el.closest('figure,figcaption,pre,table,tr,td,th,caption,h1,h2,h3,h4,h5,h6,summary,address,dt,button,select,textarea,input'))continue;
+var embAside=el.closest('aside');
+if(embAside&&(qualifiedAsides.indexOf(embAside)>=0||
+(embAside.textContent||'').trim()))continue;
+if(!embedOk(el)||!embedStandalone(el))continue;
+var edepth=0;var eanc=el.parentElement;
+while(eanc&&eanc!==root){var etn=eanc.tagName.toLowerCase();
+if(etn==='ul'||etn==='ol')edepth++;eanc=eanc.parentElement;}
+if(edepth>6)continue;
+if(!emitEmbed(el))break;
+continue;}
 var anc=el.parentElement;var nested=false;var quoteNested=false;
 var quoteDecided=false;var depth=0;
 while(anc&&anc!==root){var tn=anc.tagName.toLowerCase();
@@ -12396,11 +12916,12 @@ var kind=tag==='tr'?'pre':(tag==='figcaption'||tag==='caption')?'p':tag;
 var t='';
 if(tag==='tr'){var cells=el.querySelectorAll('th,td');var parts=[];
 for(var ci=0;ci<cells.length;ci++){
-var ct=cells[ci].querySelector('details,math,video,audio')?blockText(cells[ci]):textOf(cells[ci],false);
+var ct=cells[ci].querySelector('details,math,video,audio,iframe,embed,object')?blockText(cells[ci]):textOf(cells[ci],false);
 if(ct)parts.push(ct);}
-t=parts.join(' | ');}else if(tag==='pre'&&el.querySelector('math,video,audio')){
+t=parts.join(' | ');}else if(tag==='pre'&&el.querySelector('math,video,audio,iframe,embed,object')){
 var pcl=el.cloneNode(true);replaceMathInClone(pcl);
 replaceMediaInClone(pcl,el,true);
+replaceEmbedInClone(pcl,el,true);
 t=(pcl.textContent||'').trim();}
 else{t=tag==='pre'?textOf(el,true):blockText(el);}
 if(!t||(t===prev&&foldKey(currentFoldPath)===prevFoldKey))continue;
@@ -19387,7 +19908,7 @@ mod tests {
             "closest('figure')",
             "closest('picture')",
             "seenPictures",
-            "c:fmedia.length?'':fcap.slice(0,2000)",
+            "c:(fmedia.length||fembeds.length)?'':fcap.slice(0,2000)",
             "n:fimgs.length",
             "alts:falts",
             "fimgs.length===0&&fmedia.length===0",
@@ -20030,7 +20551,7 @@ mod tests {
             "doneDl",
             "ancDl",
             "closest('dl')",
-            "querySelector('figure,figcaption,dl,math,video,audio'+extra)",
+            "querySelector('figure,figcaption,dl,math,video,audio,iframe,embed,object'+extra)",
             "caption,dt,dd",
             "pushLinks(el,dl)",
         ] {
@@ -21226,7 +21747,7 @@ mod tests {
             "doneAside",
             "role==='complementary'",
             "closedDetailsAncestor(el)",
-            "text.length<20||text.length>1000",
+            "textNoEmbed.length<20||text.length>1000",
             "linkText>text.length*0.5",
             "qualifiedAsides.length>=50",
             "emitTextBlock('aside',t)",
@@ -21620,18 +22141,274 @@ mod tests {
             "hasAttribute('autoplay')",
             "a.closest('video,audio')",
             "aa.closest('video,audio')",
-            "c:fmedia.length?'':fcap.slice(0,2000)",
-            "emitMedia(fmedia[fm],fm===0?fcap:'')",
+            "c:(fmedia.length||fembeds.length)?'':fcap.slice(0,2000)",
+            "emitMedia(fmedia[fm],fm===0&&capForMedia?fcap:'')",
             "figure,img,blockquote,address,hr,video,audio",
         ] {
             assert!(script.contains(wajib), "{wajib}");
         }
+        // src media tidak pernah dibaca; satu-satunya
+        // getAttribute src di script adalah host sematan
+        // (embedHost), dibuktikan tes sematan di bawah.
         for terlarang in [
             "poster",
             "track",
             "srcset",
             "currentSrc",
-            "getAttribute('src')",
+            "mailto",
+            "tel:",
+        ] {
+            assert!(!script.contains(terlarang), "{terlarang}");
+        }
+    }
+
+
+    #[test]
+    fn mode_baca_sematan_penanda_host_label_dan_batas() {
+        // Iframe/embed/object berdiri sendiri jadi blok
+        // penanda: label persis buatan UI, host tujuan
+        // http/https saja sebagai teks polos, teks
+        // pendamping disanitasi host (bidi/kontrol
+        // dibuang, pola kredensial alamat di dalamnya
+        // dibuang seluruh userinfo-nya).
+        let body = format!(
+            "{{\"cmd\":\"reader\",\"id\":7,\"token\":42,\"title\":\"Judul\",\"blocks\":[\
+             {{\"k\":\"p\",\"t\":\"Pembuka artikel yang cukup panjang buat dibaca.\"}},\
+             {{\"k\":\"embed\",\"t\":{},\"h\":\"Contoh.ID.\"}},\
+             {{\"k\":\"embed\"}},\
+             {{\"k\":\"p\",\"t\":\"Penutup artikel yang juga cukup panjang.\"}}]}}",
+            serde_json::to_string(
+                "Peta\u{202e}\u{0007} https://pengguna:rahasia@contoh.id/peta?token=abc di pelabuhan"
+            )
+            .unwrap()
+        );
+        let (_, _, doc) = parse_reader_payload(&body).unwrap();
+        let kinds: Vec<&str> =
+            doc.blocks.iter().map(|b| b.kind.as_str()).collect();
+        assert_eq!(kinds, ["p", "embed", "embed", "p"]);
+        assert_eq!(doc.blocks[1].embed_host, "contoh.id");
+        assert_eq!(
+            doc.blocks[1].text,
+            "Peta https://contoh.id/peta?token=abc di pelabuhan"
+        );
+        assert!(!doc.blocks[1].text.contains("rahasia"));
+        assert!(!doc.blocks[1].text.contains("pengguna"));
+        assert!(doc.blocks[2].text.is_empty());
+        assert!(doc.blocks[2].embed_host.is_empty());
+        assert!(doc.blocks[1].url.is_empty());
+        assert_eq!(
+            reader_embed_placeholder_label(false),
+            "Sematan — tidak dimuat di mode baca"
+        );
+        assert_eq!(
+            reader_embed_placeholder_label(true),
+            "Embed — not loaded in reader mode"
+        );
+        assert_eq!(
+            reader_embed_extra_label(7, false),
+            "7 sematan lain tidak ditampilkan di mode baca"
+        );
+        assert_eq!(
+            reader_embed_extra_label(7, true),
+            "7 more embeds are not shown in reader mode"
+        );
+        // host titipan divalidasi ulang: hanya host ASCII
+        // sah yang lolos, alamat penuh/userinfo/path/
+        // query/fragment/skema lain gugur jadi kosong
+        for (raw, want) in [
+            ("contoh.id", "contoh.id"),
+            ("XN--BCHER-KVA.example", "xn--bcher-kva.example"),
+            ("localhost", "localhost"),
+            ("[::1]", "[::1]"),
+            ("https://contoh.id/peta", ""),
+            ("pengguna:rahasia@contoh.id", ""),
+            ("contoh.id/peta?token=abc#frag", ""),
+            ("javascript:alert(1)", ""),
+            ("data:text/html,halo", ""),
+            ("mailto:halo@contoh.id", ""),
+            ("tel:+628123456789", ""),
+            ("contoh_id.example", ""),
+            ("-contoh.example", ""),
+            ("contoh-.example", ""),
+            ("contoh..example", ""),
+            ("%63ontoh.example", ""),
+            ("contoh\u{202e}.example", ""),
+            ("", ""),
+        ] {
+            assert_eq!(reader_embed_host(raw), want, "{raw}");
+        }
+        // dua sematan berurutan berhost/berteks sama tetap
+        // dua penanda, tidak didedupe teks berurutan
+        let body = "{\"cmd\":\"reader\",\"id\":7,\"token\":42,\"title\":\"Judul\",\"blocks\":[\
+            {\"k\":\"p\",\"t\":\"Pembuka artikel yang cukup panjang buat dibaca.\"},\
+            {\"k\":\"embed\",\"t\":\"Peta yang sama\",\"h\":\"peta.contoh.id\"},\
+            {\"k\":\"embed\",\"t\":\"Peta yang sama\",\"h\":\"peta.contoh.id\"}]}";
+        let (_, _, doc) = parse_reader_payload(body).unwrap();
+        assert_eq!(
+            doc.blocks.iter().filter(|b| b.kind == "embed").count(),
+            2
+        );
+        // teks pendamping yang mengulang paragraf artikel
+        // persis dibuang host, blok dan hostnya tetap ada
+        let body = "{\"cmd\":\"reader\",\"id\":7,\"token\":42,\"title\":\"Judul\",\"blocks\":[\
+            {\"k\":\"p\",\"t\":\"Kapal berangkat dari pelabuhan pagi ini.\"},\
+            {\"k\":\"embed\",\"t\":\"Kapal berangkat dari pelabuhan pagi ini.\",\"h\":\"peta.contoh.id\"},\
+            {\"k\":\"p\",\"t\":\"Penutup artikel yang juga cukup panjang.\"}]}";
+        let (_, _, doc) = parse_reader_payload(body).unwrap();
+        let embed = doc.blocks.iter().find(|b| b.kind == "embed").unwrap();
+        assert!(embed.text.is_empty());
+        assert_eq!(embed.embed_host, "peta.contoh.id");
+        // di atas batas panjang dipotong di batas kata
+        // dengan elipsis di host
+        let panjang = "kata pendamping ".repeat(40);
+        let (_, _, doc) = parse_reader_payload(&reader_payload(&[
+            ("p", "Pembuka artikel yang cukup panjang buat dibaca."),
+            ("embed", panjang.trim()),
+        ]))
+        .unwrap();
+        let embed = doc.blocks.iter().find(|b| b.kind == "embed").unwrap();
+        assert!(embed.text.chars().count() <= READER_MAX_EMBED_TEXT_CHARS);
+        assert!(embed.text.ends_with('…'));
+        assert!(doc.truncated);
+        // jumlah blok sematan dibatasi host dan
+        // kelebihannya diringkas satu embedextra
+        // berjumlah kelebihan, teks/host titipan
+        // ringkasannya dibuang
+        let mut blocks: Vec<serde_json::Value> = vec![serde_json::json!(
+            {"k": "p", "t": "Pembuka artikel yang cukup panjang buat dibaca."}
+        )];
+        blocks.push(serde_json::json!({
+            "k": "embedextra", "t": "titipan halaman",
+            "h": "titipan.example", "n": 3
+        }));
+        for i in 0..(READER_MAX_EMBED_BLOCKS + 5) {
+            blocks.push(serde_json::json!({
+                "k": "embed",
+                "t": format!("Sematan nomor {i}"),
+                "h": "sematan.contoh.id"
+            }));
+        }
+        let body = serde_json::json!({
+            "cmd": "reader", "id": 7, "token": 42,
+            "title": "Judul", "blocks": blocks
+        })
+        .to_string();
+        let (_, _, doc) = parse_reader_payload(&body).unwrap();
+        assert_eq!(
+            doc.blocks.iter().filter(|b| b.kind == "embed").count(),
+            READER_MAX_EMBED_BLOCKS
+        );
+        let extra: Vec<&ReaderBlock> = doc
+            .blocks
+            .iter()
+            .filter(|b| b.kind == "embedextra")
+            .collect();
+        assert_eq!(extra.len(), 1);
+        assert_eq!(extra[0].image_count, 8);
+        assert!(extra[0].text.is_empty());
+        assert!(extra[0].embed_host.is_empty());
+        assert!(doc.truncated);
+        // ringkasan berjumlah nol dibuang, jumlah raksasa
+        // dibatasi host
+        let body = "{\"cmd\":\"reader\",\"id\":7,\"token\":42,\"title\":\"Judul\",\"blocks\":[\
+            {\"k\":\"p\",\"t\":\"Pembuka artikel yang cukup panjang buat dibaca.\"},\
+            {\"k\":\"embedextra\",\"n\":0},\
+            {\"k\":\"embedextra\",\"n\":999999}]}";
+        let (_, _, doc) = parse_reader_payload(body).unwrap();
+        let extra: Vec<&ReaderBlock> = doc
+            .blocks
+            .iter()
+            .filter(|b| b.kind == "embedextra")
+            .collect();
+        assert_eq!(extra.len(), 1);
+        assert_eq!(extra[0].image_count, READER_MAX_EMBED_EXTRA);
+        // blok penanda sematan tidak menghitung ambang
+        // ketersediaan
+        let doc_sematan_saja = ReaderDoc {
+            blocks: vec![
+                ReaderBlock {
+                    kind: "embed".into(),
+                    text: "x".repeat(500),
+                    embed_host: "contoh.id".into(),
+                    ..Default::default()
+                },
+                ReaderBlock {
+                    kind: "embedextra".into(),
+                    image_count: 3,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        assert!(!reader_available(&doc_sematan_saja));
+        // sematan di jalur lipatan tidak tampil sebelum
+        // dibuka, tampil di posisinya sesudah dibuka
+        let body = "{\"cmd\":\"reader\",\"id\":7,\"token\":42,\"title\":\"Judul\",\"blocks\":[\
+            {\"k\":\"summary\",\"t\":\"Rincian tambahan\",\"fid\":1},\
+            {\"k\":\"embed\",\"t\":\"Peta di lipatan\",\"h\":\"peta.contoh.id\",\"f\":[1]}]}";
+        let (_, _, doc) = parse_reader_payload(body).unwrap();
+        assert_eq!(doc.blocks[1].kind, "embed");
+        assert_eq!(doc.blocks[1].fold_path, [1]);
+        assert!(!reader_block_visible(&doc.blocks[1], &[]));
+        assert!(reader_block_visible(&doc.blocks[1], &[1]));
+        // blok penanda sematan di antara dt/dd tidak
+        // memutus kelompok definisinya
+        let (_, _, doc) = parse_reader_payload(&reader_payload(&[
+            ("dt", "Pelabuhan"),
+            ("embed", "Peta dermaga"),
+            ("dd", "Tempat kapal bersandar dan bongkar muat."),
+        ]))
+        .unwrap();
+        let kinds: Vec<&str> =
+            doc.blocks.iter().map(|b| b.kind.as_str()).collect();
+        assert_eq!(kinds, ["dt", "embed", "dd"]);
+    }
+
+    #[test]
+    fn mode_baca_sematan_script_berdiri_sendiri_inline_dan_yang_dibuang() {
+        // Script ekstraksi: iframe/embed/object ikut
+        // dipindai, yang berdiri sendiri jadi blok
+        // penanda berlabel UI berhost http/https saja,
+        // yang inline jadi penanda teks sebaris
+        // induknya, sematan figure menyatu dengan
+        // caption sekali, dekoratif/nav/sidebar/
+        // promosi/details tertutup dibuang, isi srcdoc/
+        // fallback tidak pernah dibaca, skema
+        // non-http/https tidak menampilkan host/tautan,
+        // tautan di dalam/membungkus sematan tidak jadi
+        // baris klik, dan jumlah blok sematan dibatasi
+        // dengan ringkasan kelebihan.
+        let script = reader_extract_script(7, 42);
+        for wajib in [
+            "video,audio,iframe,embed,object",
+            "embedOk",
+            "embedStandalone",
+            "embedCompanion",
+            "embedInlineText",
+            "embedHost",
+            "emitEmbed",
+            "ownEmbeds",
+            "replaceEmbedInClone",
+            "doneEmbed",
+            "embedCount>=20",
+            "k:'embedextra',t:'',n:0",
+            "k:'embed',t:t,h:h",
+            "hasAttribute('srcdoc')",
+            "getAttribute(tag==='object'?'data':'src')",
+            "u.protocol!=='http:'&&u.protocol!=='https:'",
+            "u.hostname",
+            "[sematan: ",
+            "a.closest('iframe,embed,object')",
+            "aa.closest('iframe,embed,object')",
+            "c:(fmedia.length||fembeds.length)?'':fcap.slice(0,2000)",
+            "emitEmbed(fembeds[fe],fe===0&&!capForMedia?fcap:'')",
+            "figure,img,blockquote,address,hr,video,audio,iframe,embed,object",
+            "par.closest('iframe,embed,object')",
+        ] {
+            assert!(script.contains(wajib), "{wajib}");
+        }
+        for terlarang in [
+            "getAttribute('srcdoc')",
             "mailto",
             "tel:",
         ] {

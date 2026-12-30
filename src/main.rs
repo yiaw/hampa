@@ -9376,6 +9376,49 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                                 ),
                                 kind_at("mediahead", depth),
                             ));
+                        } else if b.kind == "embed" {
+                            // Penanda sematan berdiri
+                            // sendiri: label kecil buatan UI
+                            // persis tidak dimuat di barisnya
+                            // sendiri, host tujuan http/https
+                            // di bawahnya sebagai teks polos
+                            // (bukan tautan), lalu teks
+                            // pendampingnya, menjorok sebaris
+                            // kolom dengan garis kiri yang
+                            // sama. Tanpa tombol putar/klik
+                            // memuat, favicon, thumbnail, atau
+                            // area klik, jadi kliknya tidak
+                            // diam-diam memuat sumber luar.
+                            rows.push((
+                                reader_embed_placeholder_label(en)
+                                    .into(),
+                                kind_at("embedhead", depth),
+                            ));
+                            if !b.embed_host.is_empty() {
+                                rows.push((
+                                    b.embed_host.clone(),
+                                    kind_at("embed", depth),
+                                ));
+                            }
+                            if !b.text.is_empty() {
+                                rows.push((
+                                    b.text.clone(),
+                                    kind_at("embed", depth),
+                                ));
+                            }
+                        } else if b.kind == "embedextra" {
+                            // Ringkasan kelebihan blok
+                            // sematan di atas batas host:
+                            // label jumlah buatan UI saja,
+                            // tidak bisa diklik dan tidak
+                            // memuat sumber sematan
+                            // tambahannya.
+                            rows.push((
+                                reader_embed_extra_label(
+                                    b.image_count, en,
+                                ),
+                                kind_at("embedhead", depth),
+                            ));
                         } else if b.kind == "table" {
                             // Tabel data sederhana satu blok
                             // utuh: caption isi halaman di
