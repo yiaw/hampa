@@ -1877,6 +1877,21 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
         reader_note_rows: Vec<(usize, usize, Option<usize>)>,
         reader_block_rows: Vec<Option<usize>>,
         reader_note_return: Option<(usize, usize)>,
+        /// Lipatan details/summary mode baca:
+        /// `reader_fold_rows` memetakan baris judul
+        /// lipatan ke id lipatannya, `reader_fold_overrides`
+        /// pilihan buka/tutup user di panel ini menimpa
+        /// keadaan awal atribut open halaman. Memori saja
+        /// per dokumen, dibersihkan bersama dokumen mode
+        /// baca (panel ditutup/diganti, ganti tab, tab
+        /// navigasi), tidak pernah ke disk/sesi/riwayat/
+        /// log termasuk tab privat/Sekali Pakai. Klik
+        /// judul hanya membuka/menutup isi di panel yang
+        /// sama; tautan di dalam summary baris tautan
+        /// tersendiri sesudahnya dan kliknya mengikuti
+        /// tautan, bukan membuka lipatan.
+        reader_fold_rows: Vec<(usize, usize)>,
+        reader_fold_overrides: Vec<(usize, bool)>,
         /// Picture-in-picture video: tab pemilik PiP menurut
         /// status terakhir dari halaman (`pip_tab`, token
         /// permintaan masuknya di `pip_token` buat mencocokkan
@@ -4167,6 +4182,8 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             self.reader_note_rows.clear();
             self.reader_block_rows.clear();
             self.reader_note_return = None;
+            self.reader_fold_rows.clear();
+            self.reader_fold_overrides.clear();
         }
 
         /// Satu pintu ganti panel: meninggalkan panel cari
@@ -4318,7 +4335,12 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
         }
 
 
-        /// Klik baris mode baca. Baris penanda catatan
+        /// Klik baris mode baca. Baris judul lipatan
+        /// details membuka/menutup isinya di panel yang
+        /// sama (keadaan lipatan memori saja per dokumen);
+        /// tautan di dalam summary baris tersendiri dan
+        /// kliknya mengikuti tautan di bawah, bukan
+        /// membuka lipatan. Baris penanda catatan
         /// menggulir panel yang sama ke isi catatannya di
         /// daftar catatan akhir panel dan mengingat blok
         /// penanda yang diklik; klik isi catatan kembali
@@ -4343,6 +4365,36 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             w: f64,
             h: f64,
         ) {
+            if let Some((_, fold_id)) = self
+                .reader_fold_rows
+                .iter()
+                .find(|(i, _)| *i == row)
+                .copied()
+            {
+                let Some(tab) = self.tabs.get(self.active) else {
+                    return;
+                };
+                if self.reader_tab != Some(tab.id) {
+                    return;
+                }
+                // Balik lipatan dari keadaan tampil
+                // sekarang (pilihan user, atau keadaan awal
+                // atribut open summary-nya). Baris dibangun
+                // ulang sync berikutnya dari dokumen yang
+                // sama; tanpa navigasi/unduhan/proses baru.
+                let open = self
+                    .reader_doc
+                    .as_ref()
+                    .map(|doc| {
+                        reader_open_folds(doc, &self.reader_fold_overrides)
+                            .contains(&fold_id)
+                    })
+                    .unwrap_or(false);
+                self.reader_fold_overrides
+                    .retain(|(id, _)| *id != fold_id);
+                self.reader_fold_overrides.push((fold_id, !open));
+                return;
+            }
             if let Some((_, target_block, origin)) = self
                 .reader_note_rows
                 .iter()
@@ -4421,7 +4473,13 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                         let n = self
                             .reader_doc
                             .as_ref()
-                            .map(|doc| reader_toc_entries(doc).len())
+                            .map(|doc| {
+                                let open = reader_open_folds(
+                                    doc,
+                                    &self.reader_fold_overrides,
+                                );
+                                reader_toc_entries_visible(doc, &open).len()
+                            })
                             .unwrap_or(0);
                         let open = self
                             .reader_toc_open
@@ -9030,6 +9088,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                         self.reader_note_rows.clear();
                         self.reader_block_rows.clear();
                         self.reader_note_return = None;
+                        self.reader_fold_rows.clear();
                         return (
                             title,
                             vec![(
@@ -9045,6 +9104,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                         self.reader_note_rows.clear();
                         self.reader_block_rows.clear();
                         self.reader_note_return = None;
+                        self.reader_fold_rows.clear();
                         return (
                             title,
                             vec![(
@@ -9087,7 +9147,25 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                     // melipat. Klik entri hanya menggulir
                     // panel ini ke baris heading persisnya
                     // lewat indeks blok, bukan teksnya.
-                    let toc = reader_toc_entries(doc);
+                    // Lipatan details yang sedang terbuka:
+                    // keadaan awal atribut open ditimpa
+                    // pilihan user di panel ini, memori saja.
+                    // Blok di dalam lipatan tertutup tidak
+                    // jadi baris dan tidak bocor ke daftar
+                    // isi/daftar catatan/baris klik; judul
+                    // lipatannya tetap tampil buat diklik.
+                    let open_folds = reader_open_folds(
+                        doc,
+                        &self.reader_fold_overrides,
+                    );
+                    let kind_at = |kind: &str, depth: usize| -> String {
+                        if depth > 0 {
+                            format!("{kind}#{depth}")
+                        } else {
+                            kind.to_string()
+                        }
+                    };
+                    let toc = reader_toc_entries_visible(doc, &open_folds);
                     let toc_open = self
                         .reader_toc_open
                         .unwrap_or(toc.len() <= READER_TOC_OPEN_MAX);
@@ -9139,7 +9217,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                     // kembali ke penanda asal persisnya;
                     // tanpa navigasi/fragment/riwayat/proses
                     // baru.
-                    let notes = reader_notes(doc);
+                    let notes = reader_notes_visible(doc, &open_folds);
                     let mut in_notes = vec![false; doc.blocks.len()];
                     for note in &notes {
                         in_notes[note.note_block_index] = true;
@@ -9156,10 +9234,14 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                         Vec::new();
                     let mut block_rows: Vec<Option<usize>> =
                         vec![None; doc.blocks.len()];
+                    let mut fold_rows: Vec<(usize, usize)> = Vec::new();
                     for (i, b) in doc.blocks.iter().enumerate() {
-                        if in_notes[i] {
+                        if in_notes[i]
+                            || !reader_block_visible(b, &open_folds)
+                        {
                             continue;
                         }
+                        let depth = b.fold_path.len();
                         if b.kind == "fnref" {
                             if let Some(note) = notes
                                 .iter()
@@ -9173,28 +9255,43 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                                 ));
                                 rows.push((
                                     reader_note_ref_label(note.number, en),
-                                    "fnref".into(),
+                                    kind_at("fnref", depth),
                                 ));
                             }
                             continue;
                         }
                         block_rows[i] = Some(rows.len());
-                        if b.kind == "qcite" {
+                        if b.kind == "summary" {
+                            // Judul lipatan details berlabel
+                            // chevron buatan UI; kliknya
+                            // membuka/menutup isi di panel
+                            // ini. Tautan di dalam summary
+                            // baris a tersendiri sesudahnya.
+                            fold_rows.push((rows.len(), b.fold_id));
+                            rows.push((
+                                reader_summary_label(
+                                    &b.text,
+                                    open_folds.contains(&b.fold_id),
+                                    en,
+                                ),
+                                kind_at("summary", depth),
+                            ));
+                        } else if b.kind == "qcite" {
                             // Baris sumber kutipan berlabel
                             // buatan UI, jenis qcite membuat
                             // native melukisnya menjorok
                             // menempel kutipannya.
                             rows.push((
                                 reader_quote_cite_label(&b.text, en),
-                                "qcite".into(),
+                                kind_at("qcite", depth),
                             ));
                         } else if b.kind == "img" {
-                            rows.push((reader_image_label_count(&b.text, b.image_count, en), "note".into()));
+                            rows.push((reader_image_label_count(&b.text, b.image_count, en), kind_at("note", depth)));
                         } else if b.kind == "a" {
                             link_rows.push((rows.len(), b.url.clone()));
-                            rows.push((reader_link_label(&b.text, &b.url), "a".into()));
+                            rows.push((reader_link_label(&b.text, &b.url), kind_at("a", depth)));
                         } else {
-                            rows.push((b.text.clone(), b.kind.clone()));
+                            rows.push((b.text.clone(), kind_at(&b.kind, depth)));
                         }
                     }
                     if !notes.is_empty() {
@@ -9213,20 +9310,22 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                             ));
                             rows.push((
                                 reader_note_label(note.number, &b.text, en),
-                                "fn".into(),
+                                kind_at("fn", b.fold_path.len()),
                             ));
                             let mut j = note.note_block_index + 1;
                             while j < doc.blocks.len()
                                 && doc.blocks[j].kind == "a"
                             {
                                 let link = &doc.blocks[j];
-                                block_rows[j] = Some(rows.len());
-                                link_rows
-                                    .push((rows.len(), link.url.clone()));
-                                rows.push((
-                                    reader_link_label(&link.text, &link.url),
-                                    "a".into(),
-                                ));
+                                if reader_block_visible(link, &open_folds) {
+                                    block_rows[j] = Some(rows.len());
+                                    link_rows
+                                        .push((rows.len(), link.url.clone()));
+                                    rows.push((
+                                        reader_link_label(&link.text, &link.url),
+                                        kind_at("a", link.fold_path.len()),
+                                    ));
+                                }
                                 j += 1;
                             }
                         }
@@ -9245,6 +9344,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                         }
                     }
                     self.reader_link_rows = link_rows;
+                    self.reader_fold_rows = fold_rows;
                     self.reader_toc_rows = toc_rows;
                     self.reader_note_rows = note_rows;
                     self.reader_block_rows = block_rows;
@@ -10643,6 +10743,8 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             reader_note_rows: Vec::new(),
             reader_block_rows: Vec::new(),
             reader_note_return: None,
+            reader_fold_rows: Vec::new(),
+            reader_fold_overrides: Vec::new(),
             pip_tab: None,
             pip_token: 0,
             pip_url: String::new(),

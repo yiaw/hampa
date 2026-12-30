@@ -8173,6 +8173,21 @@ pub const READER_MAX_NOTE_ID_CHARS: usize = 200;
 /// tidak sampai menenggelamkan kutipannya. Di atas itu
 /// dipotong di batas kata dengan elipsis di host.
 pub const READER_MAX_QUOTE_CITE_CHARS: usize = 320;
+/// Lipatan details/summary mode baca: summary anak
+/// pertama details jadi baris judul lipatan berpenanda
+/// chevron + garis aksen buatan UI, isinya tertutup
+/// kecuali atribut open di halaman, dan klik judulnya
+/// membuka/menutup di panel native yang sama. Teks
+/// summary dibatasi seperti label lain, jumlah lipatan
+/// dan kedalaman bersarangnya dibatasi terpisah supaya
+/// halaman penuh details tidak membengkakkan panel.
+/// Keadaan lipatan pilihan user hidup di memori saja
+/// bersama dokumennya dan dibuang bersamanya, termasuk
+/// tab privat dan Sekali Pakai; nol proses/renderer/
+/// unduhan baru dan tanpa shortcut baru.
+pub const READER_MAX_SUMMARY_CHARS: usize = 300;
+pub const READER_MAX_FOLDS: usize = 300;
+pub const READER_MAX_FOLD_DEPTH: usize = 6;
 
 /// Alasan mode baca tidak tersedia, dari script ekstraksi
 /// (allowlist, divalidasi host) atau keadaan tab. Labelnya
@@ -8192,7 +8207,7 @@ pub enum ReaderUnavailable {
     Iframe,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ReaderBlock {
     /// Jenis blok allowlist: h1-h6, p, li, blockquote,
     /// qcite (atribusi footer/cite anak langsung
@@ -8204,6 +8219,11 @@ pub struct ReaderBlock {
     /// dd (definisinya, menjorok; pasangan dt/dd hanya
     /// diakui berkelompok dt diikuti dd, lihat
     /// normalize_reader_definition_lists),
+    /// summary (judul lipatan details, hanya summary anak
+    /// pertama details yang sah; summary tambahan/bukan
+    /// anak pertama turun jadi p biasa di script dan
+    /// summary tanpa isi lipatan turun jadi p di host,
+    /// lihat normalize_reader_folds),
     /// img (penanda gambar dihilangkan; teks = keterangan
     /// figcaption yang menyatu ke penanda, atau alt bila
     /// keterangan kosong, sudah disanitasi dan dibatasi,
@@ -8236,6 +8256,31 @@ pub struct ReaderBlock {
     /// nilai ini persis (peka huruf besar/kecil seperti id
     /// HTML), tidak pernah dari teks label penanda.
     pub note_id: String,
+    /// Id lipatan hanya buat blok summary yang sah
+    /// (1..=READER_MAX_FOLDS, unik di dokumen); jenis
+    /// lain selalu 0. Isi lipatan menunjuk id ini lewat
+    /// `fold_path`, bukan lewat teks summary-nya.
+    pub fold_id: usize,
+    /// Keadaan awal lipatan dari atribut open details di
+    /// halaman, hanya buat blok summary. Pilihan user di
+    /// panel menimpanya di memori saja.
+    pub fold_open: bool,
+    /// Lipatan leluhur yang memuat blok ini, luar ke
+    /// dalam, maks READER_MAX_FOLD_DEPTH. Buat summary
+    /// isinya leluhur di luar lipatannya sendiri, jadi
+    /// judul tetap tampil saat lipatannya tertutup tapi
+    /// ikut tersembunyi bila lipatan luarnya tertutup.
+    /// Blok tampil hanya bila semua lipatan di jalur ini
+    /// terbuka; itu berlaku sama buat tautan, gambar,
+    /// heading, penanda/isi catatan, dl, dan blockquote
+    /// di dalam lipatan tertutup, jadi tidak ada yang
+    /// bocor ke daftar isi/daftar catatan/baris klik
+    /// sebelum lipatannya dibuka, dan tidak ada isi yang
+    /// dipanen dobel. Tautan di dalam summary jalurnya
+    /// jalur summary itu sendiri (tanpa lipatannya), jadi
+    /// tetap tampil dan kliknya mengikuti tautan, bukan
+    /// membuka lipatan.
+    pub fold_path: Vec<usize>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -8556,9 +8601,31 @@ pub struct ReaderNote {
 /// pertama yang berpasangan. Pasangan dari `note_id`
 /// persis, label penanda tidak pernah dibaca.
 pub fn reader_notes(doc: &ReaderDoc) -> Vec<ReaderNote> {
+    let all_open: Vec<usize> = doc
+        .blocks
+        .iter()
+        .filter(|b| b.kind == "summary")
+        .map(|b| b.fold_id)
+        .collect();
+    reader_notes_visible(doc, &all_open)
+}
+
+/// Pasangan penanda-catatan yang keduanya sedang tampil:
+/// penanda di dalam lipatan tertutup dan isi catatan di
+/// dalam lipatan tertutup tidak berpasangan dan tidak
+/// bocor ke daftar catatan akhir panel sebelum
+/// lipatannya dibuka; begitu dibuka pasangannya tampil
+/// seperti biasa tanpa dobel.
+pub fn reader_notes_visible(
+    doc: &ReaderDoc,
+    open_folds: &[usize],
+) -> Vec<ReaderNote> {
     let mut notes: Vec<ReaderNote> = Vec::new();
     for (i, b) in doc.blocks.iter().enumerate() {
-        if b.kind != "fnref" || b.note_id.is_empty() {
+        if b.kind != "fnref"
+            || b.note_id.is_empty()
+            || !reader_block_visible(b, open_folds)
+        {
             continue;
         }
         if let Some(note) = notes
@@ -8568,11 +8635,11 @@ pub fn reader_notes(doc: &ReaderDoc) -> Vec<ReaderNote> {
             note.ref_block_indices.push(i);
             continue;
         }
-        let Some(note_block_index) = doc
-            .blocks
-            .iter()
-            .position(|n| n.kind == "fn" && n.note_id == b.note_id)
-        else {
+        let Some(note_block_index) = doc.blocks.iter().position(|n| {
+            n.kind == "fn"
+                && n.note_id == b.note_id
+                && reader_block_visible(n, open_folds)
+        }) else {
             continue;
         };
         notes.push(ReaderNote {
@@ -8769,6 +8836,158 @@ pub fn normalize_reader_definition_lists(blocks: &mut [ReaderBlock]) {
     }
 }
 
+/// Label baris judul lipatan details: chevron buatan UI
+/// di depan teks summary tersanitasi (panel juga melukis
+/// garis aksen + tebal + indentasi kedalaman buatan UI),
+/// jadi isi halaman tidak bisa menyamar jadi penanda
+/// lipatan sistem. Summary kosong berlabel kata buatan UI
+/// saja. Kliknya membuka/menutup isi lipatan di panel
+/// yang sama, tanpa navigasi/unduhan/proses baru.
+pub fn reader_summary_label(text: &str, open: bool, en: bool) -> String {
+    let chevron = if open { "▾" } else { "▸" };
+    if text.is_empty() {
+        if en {
+            format!("{chevron} Details")
+        } else {
+            format!("{chevron} Rincian")
+        }
+    } else {
+        format!("{chevron} {text}")
+    }
+}
+
+/// Potong teks summary ke READER_MAX_SUMMARY_CHARS di
+/// batas kata dengan elipsis. Nilai kedua true bila
+/// terpotong.
+fn truncate_reader_summary(text: &str) -> (String, bool) {
+    if text.chars().count() <= READER_MAX_SUMMARY_CHARS {
+        return (text.to_string(), false);
+    }
+    let mut cut: String = text
+        .chars()
+        .take(READER_MAX_SUMMARY_CHARS - 1)
+        .collect();
+    if let Some(pos) = cut.rfind(' ') {
+        if pos > READER_MAX_SUMMARY_CHARS / 2 {
+            cut.truncate(pos);
+        }
+    }
+    (format!("{}…", cut.trim_end()), true)
+}
+
+/// Lipatan details yang diakui panel, divalidasi ulang di
+/// host (payload script tidak dipercaya): summary hanya
+/// sah dengan id lipatan unik dalam batas dan judulnya
+/// muncul sebelum isinya. Jalur lipatan tiap blok hanya
+/// mempertahankan id summary sah yang sudah muncul
+/// sebelumnya (maks READER_MAX_FOLD_DEPTH, tanpa kembar),
+/// jadi isi tidak pernah tersembunyi di balik judul yang
+/// belum/tidak ada dan tidak terjebak tertutup tanpa
+/// baris judul yang bisa diklik. Summary berid kembar/
+/// di luar batas dan summary yang isinya tidak ada sama
+/// sekali (details kosong, atau isinya terpotong batas)
+/// diturunkan jadi paragraf biasa, teksnya tetap tampil
+/// polos tapi tidak pernah tampil sebagai lipatan
+/// karangan; yang teksnya kosong sekalian dibuang.
+/// Summary tambahan/bukan anak pertama sudah turun jadi
+/// paragraf di script, details tanpa summary isinya
+/// tampil biasa tanpa jalur lipatan. Field lipatan di
+/// blok bukan summary dibersihkan.
+pub fn normalize_reader_folds(blocks: &mut Vec<ReaderBlock>) {
+    let mut seen: Vec<usize> = Vec::new();
+    let mut drop_empty: Vec<usize> = Vec::new();
+    for (i, b) in blocks.iter_mut().enumerate() {
+        let mut path: Vec<usize> = Vec::new();
+        for id in b.fold_path.iter().copied() {
+            if seen.contains(&id) && !path.contains(&id) {
+                path.push(id);
+            }
+            if path.len() >= READER_MAX_FOLD_DEPTH {
+                break;
+            }
+        }
+        b.fold_path = path;
+        if b.kind == "summary" {
+            if b.fold_id == 0
+                || b.fold_id > READER_MAX_FOLDS
+                || seen.contains(&b.fold_id)
+            {
+                b.kind = "p".to_string();
+                b.fold_id = 0;
+                b.fold_open = false;
+                if b.text.is_empty() {
+                    drop_empty.push(i);
+                }
+            } else {
+                seen.push(b.fold_id);
+            }
+        } else {
+            b.fold_id = 0;
+            b.fold_open = false;
+        }
+    }
+    // Summary tanpa isi yang menunjuk lipatannya bukan
+    // lipatan: turun jadi paragraf biasa.
+    let referenced: Vec<usize> = blocks
+        .iter()
+        .flat_map(|b| b.fold_path.iter().copied())
+        .collect();
+    for (i, b) in blocks.iter_mut().enumerate() {
+        if b.kind == "summary" && !referenced.contains(&b.fold_id) {
+            b.kind = "p".to_string();
+            b.fold_id = 0;
+            b.fold_open = false;
+            if b.text.is_empty() {
+                drop_empty.push(i);
+            }
+        }
+    }
+    if !drop_empty.is_empty() {
+        let mut i = 0;
+        blocks.retain(|_| {
+            let keep = !drop_empty.contains(&i);
+            i += 1;
+            keep
+        });
+    }
+}
+
+/// Id lipatan yang sedang terbuka di panel: keadaan awal
+/// atribut open tiap summary sah, ditimpa pilihan user
+/// (`overrides`, memori saja bersama dokumennya).
+pub fn reader_open_folds(
+    doc: &ReaderDoc,
+    overrides: &[(usize, bool)],
+) -> Vec<usize> {
+    doc.blocks
+        .iter()
+        .filter(|b| b.kind == "summary" && b.fold_id != 0)
+        .filter(|b| {
+            overrides
+                .iter()
+                .rev()
+                .find(|(id, _)| *id == b.fold_id)
+                .map(|(_, open)| *open)
+                .unwrap_or(b.fold_open)
+        })
+        .map(|b| b.fold_id)
+        .collect()
+}
+
+/// Blok tampil di panel hanya bila semua lipatan
+/// leluhurnya terbuka. Berlaku sama buat semua jenis
+/// blok, jadi heading/tautan/gambar/penanda dan isi
+/// catatan/dl/blockquote di dalam lipatan tertutup tidak
+/// tampil dan tidak bocor ke daftar isi, daftar catatan,
+/// atau baris klik sebelum lipatannya dibuka; begitu
+/// dibuka semuanya tampil di posisinya tanpa dobel.
+pub fn reader_block_visible(block: &ReaderBlock, open_folds: &[usize]) -> bool {
+    block
+        .fold_path
+        .iter()
+        .all(|id| open_folds.contains(id))
+}
+
 /// Parse + validasi payload IPC mode baca dari halaman.
 /// Ukuran diperiksa sebelum parse. Semua teks disanitasi
 /// dan dibatasi di host (batas script tidak dipercaya):
@@ -8801,6 +9020,16 @@ pub fn normalize_reader_definition_lists(blocks: &mut [ReaderBlock]) {
 /// paragraf biasa, yang berurutan disatukan satu baris
 /// sumber, dan atribut cite URL blockquote tidak pernah
 /// diterima payload apalagi diunduh/ditampilkan mentah.
+/// Judul lipatan summary disanitasi dan dibatasi
+/// READER_MAX_SUMMARY_CHARS di host (boleh kosong,
+/// labelnya buatan UI), id lipatan (`fid`), keadaan awal
+/// (`open`), dan jalur lipatan leluhur tiap blok (`f`)
+/// divalidasi ulang di normalize_reader_folds: summary
+/// kembar/tanpa isi turun jadi paragraf biasa dan jalur
+/// ke lipatan yang belum ada dibuang, jadi isi tidak
+/// pernah terjebak tertutup tanpa judul yang bisa
+/// diklik. Keadaan lipatan hidup di memori saja bersama
+/// dokumennya.
 /// Alasan tidak
 /// tersedia dan penanda media aktif allowlist boolean/
 /// enum pendek dari script, bukan teks bebas halaman.
@@ -8848,15 +9077,21 @@ pub fn parse_reader_payload(body: &str) -> Option<(u64, u64, ReaderDoc)> {
                 kind,
                 "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "p" | "li"
                     | "blockquote" | "qcite" | "pre" | "dt" | "dd" | "img" | "a"
-                    | "fnref" | "fn"
+                    | "fnref" | "fn" | "summary"
             ) {
                 continue;
             }
             // Blok img boleh tanpa `t` bila keterangan/
             // daftar alt-nya ada, fnref memang tanpa teks
-            // (labelnya buatan UI); jenis lain wajib teks.
+            // (labelnya buatan UI), summary boleh kosong
+            // (label lipatannya buatan UI); jenis lain
+            // wajib teks.
             let text_raw = raw.get("t").and_then(|t| t.as_str());
-            if text_raw.is_none() && kind != "img" && kind != "fnref" {
+            if text_raw.is_none()
+                && kind != "img"
+                && kind != "fnref"
+                && kind != "summary"
+            {
                 continue;
             }
             let text_raw = text_raw.unwrap_or("");
@@ -8902,6 +9137,13 @@ pub fn parse_reader_payload(body: &str) -> Option<(u64, u64, ReaderDoc)> {
                     })
                     .to_string();
                 truncate_reader_quote_cite(&clean)
+            } else if kind == "summary" {
+                // Judul lipatan: sanitasi seperti teks lain
+                // lalu batasi panjangnya di host, chevron
+                // dan garis aksennya buatan UI.
+                let (clean, _) =
+                    sanitize_reader_text(text_raw, 2_000, false);
+                truncate_reader_summary(&clean)
             } else if kind == "fnref" {
                 // Teks label penanda dari halaman dibuang:
                 // yang tampil label buatan UI, pasangan dari
@@ -8969,7 +9211,37 @@ pub fn parse_reader_payload(body: &str) -> Option<(u64, u64, ReaderDoc)> {
                 }
                 note_id = valid;
             }
-            if text.is_empty() && kind != "img" && kind != "fnref" {
+            // Lipatan: id judul, keadaan awal, dan jalur
+            // leluhur dari payload dibatasi bentuknya di
+            // sini dan divalidasi urutan/keunikannya di
+            // normalize_reader_folds sesudah semua batas.
+            let fold_id = if kind == "summary" {
+                raw.get("fid")
+                    .and_then(|f| f.as_u64())
+                    .map(|f| f as usize)
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            let fold_open = kind == "summary"
+                && raw.get("open").and_then(|o| o.as_bool()).unwrap_or(false);
+            let fold_path: Vec<usize> = raw
+                .get("f")
+                .and_then(|f| f.as_array())
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|i| i.as_u64())
+                        .map(|i| i as usize)
+                        .take(READER_MAX_FOLD_DEPTH)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if text.is_empty()
+                && kind != "img"
+                && kind != "fnref"
+                && kind != "summary"
+            {
                 continue;
             }
             // Judul dari h1 pertama (atau judul dokumen yang
@@ -8989,14 +9261,22 @@ pub fn parse_reader_payload(body: &str) -> Option<(u64, u64, ReaderDoc)> {
             // tidak: atribusi yang teksnya sama persis
             // dengan kutipannya, atau sama dengan atribusi
             // kutipan lain, tetap baris sumbernya sendiri.
+            // Judul lipatan summary juga tidak, dan blok
+            // berteks sama di jalur lipatan berbeda tidak
+            // didedupe: isi lipatan tertutup yang teksnya
+            // sama dengan blok tampil di luarnya tetap isi
+            // lipatannya sendiri.
             if kind != "img"
                 && kind != "fnref"
                 && kind != "fn"
                 && kind != "dt"
                 && kind != "dd"
                 && kind != "qcite"
+                && kind != "summary"
                 && doc.blocks.last().is_some_and(|b| {
-                    b.text == text && (kind != "a" || b.url == url)
+                    b.text == text
+                        && b.fold_path == fold_path
+                        && (kind != "a" || b.url == url)
                 })
             {
                 continue;
@@ -9016,6 +9296,9 @@ pub fn parse_reader_payload(body: &str) -> Option<(u64, u64, ReaderDoc)> {
                         image_count,
                         url: url.clone(),
                         note_id: note_id.clone(),
+                        fold_id,
+                        fold_open,
+                        fold_path: fold_path.clone(),
                     });
                 }
                 doc.truncated = true;
@@ -9031,6 +9314,9 @@ pub fn parse_reader_payload(body: &str) -> Option<(u64, u64, ReaderDoc)> {
                 image_count,
                 url,
                 note_id,
+                fold_id,
+                fold_open,
+                fold_path,
             });
         }
     }
@@ -9045,6 +9331,10 @@ pub fn parse_reader_payload(body: &str) -> Option<(u64, u64, ReaderDoc)> {
     // semua batas: yang tidak berpasangan jadi paragraf
     // biasa, bukan daftar definisi.
     normalize_reader_definition_lists(&mut doc.blocks);
+    // Lipatan divalidasi ulang di host sesudah semua
+    // batas: summary kembar/tanpa isi jadi paragraf
+    // biasa, jalur ke lipatan yang belum ada dibuang.
+    normalize_reader_folds(&mut doc.blocks);
     Some((id, token, doc))
 }
 
@@ -9095,8 +9385,11 @@ pub fn reader_link_label(text: &str, url: &str) -> String {
 /// Artikel layak ditampilkan di mode baca menurut ambang:
 /// minimal READER_MIN_PARAGRAPH_BLOCKS blok paragraf
 /// (p/li/blockquote/dd definisi) dan total blok minimal
-/// READER_MIN_TOTAL_CHARS huruf. Alt penanda gambar,
-/// teks tautan, dan atribusi kutipan tidak menghitung,
+/// READER_MIN_TOTAL_CHARS huruf. Isi lipatan details
+/// menghitung seperti isi biasa karena memang terekstrak
+/// dan bisa dibuka di panel; alt penanda gambar,
+/// teks tautan, atribusi kutipan, dan judul lipatan
+/// summary tidak menghitung,
 /// jadi halaman galeri/menu pendek jujur
 /// tidak tersedia.
 pub fn reader_available(doc: &ReaderDoc) -> bool {
@@ -9111,7 +9404,10 @@ pub fn reader_available(doc: &ReaderDoc) -> bool {
         .blocks
         .iter()
         .filter(|b| {
-            !matches!(b.kind.as_str(), "img" | "a" | "fn" | "fnref" | "qcite")
+            !matches!(
+                b.kind.as_str(),
+                "img" | "a" | "fn" | "fnref" | "qcite" | "summary"
+            )
         })
         .map(|b| b.text.chars().count())
         .sum();
@@ -9310,8 +9606,29 @@ fn clean_reader_toc_text(raw: &str) -> String {
 /// READER_TOC_MIN_HEADINGS (heading yang sesudah dibersihkan
 /// kosong tidak menghitung).
 pub fn reader_toc_entries(doc: &ReaderDoc) -> Vec<ReaderTocEntry> {
+    let all_open: Vec<usize> = doc
+        .blocks
+        .iter()
+        .filter(|b| b.kind == "summary")
+        .map(|b| b.fold_id)
+        .collect();
+    reader_toc_entries_visible(doc, &all_open)
+}
+
+/// Entri daftar isi dari heading yang sedang tampil:
+/// heading di dalam lipatan tertutup tidak masuk daftar
+/// isi (dan tidak menghitung ambang tampilnya) sebelum
+/// lipatannya dibuka; begitu dibuka ia masuk urutan
+/// dokumennya seperti heading lain tanpa dobel.
+pub fn reader_toc_entries_visible(
+    doc: &ReaderDoc,
+    open_folds: &[usize],
+) -> Vec<ReaderTocEntry> {
     let mut mentah: Vec<(usize, u8, String)> = Vec::new();
     for (i, b) in doc.blocks.iter().enumerate() {
+        if !reader_block_visible(b, open_folds) {
+            continue;
+        }
         let level = match b.kind.as_str() {
             "h2" => 2,
             "h3" => 3,
@@ -9449,7 +9766,34 @@ pub fn reader_result_current(
 /// di dalam atribusi jadi baris a sesudah baris sumber
 /// dengan host asli (userinfo dibuang host), penanda
 /// catatan di atribusi ikut sesudahnya, tanpa unduhan
-/// baru. Nol proses/renderer/
+/// baru. Lipatan details/summary: hanya summary anak
+/// pertama details yang jadi blok summary (id lipatan
+/// `fid`, keadaan awal `open` dari atribut halaman),
+/// tiap blok isi membawa jalur lipatan leluhurnya (`f`)
+/// jadi panel menyembunyikan isi lipatan tertutup apa
+/// pun jenisnya (tautan, gambar, heading, catatan,
+/// figure, dl, blockquote) tanpa bocor ke daftar isi/
+/// daftar catatan dan tanpa dobel, dan menampilkannya
+/// di posisinya begitu dibuka. Summary tambahan/bukan
+/// anak pertama turun jadi teks biasa, details tanpa
+/// summary isinya tampil biasa, lipatan bersarang maks
+/// 6 tingkat (lebih dalam rata sebagai teks biasa di
+/// dalam lipatan luarnya), teks langsung dan tautan/
+/// penanda langsung di details ikut sebagai isi lipatan,
+/// tautan di dalam summary jadi baris tautan sesudah
+/// judulnya dengan jalur summary itu sendiri (kliknya
+/// mengikuti tautan host asli, userinfo dibuang host,
+/// bukan membuka lipatan), dan blok di dalam summary
+/// tidak jadi blok lepas lagi. Details di dalam li/
+/// blockquote diekstrak sesudah induknya dan di dalam
+/// dt/dd sesudah daftar definisinya (teks induk tidak
+/// memuat isi lipatannya); details di dalam figure/pre/
+/// baris tabel/keterangan/heading/summary tetap rata
+/// sebagai teks wadahnya termasuk isi tertutupnya, jadi
+/// tidak ada isi yang hilang atau dipanen dobel. Isi
+/// details tertutup dibaca dari DOM yang sudah termuat
+/// sama seperti isi terbuka, elemen tersembunyi/junk/
+/// skip di dalamnya tetap dilewati. Nol proses/renderer/
 /// unduhan baru dan tanpa shortcut baru; hasilnya memori
 /// saja semua tab termasuk privat/Sekali Pakai.
 /// nav/header/footer/aside/form/dialog/iframe, elemen
@@ -9475,6 +9819,15 @@ var junk=/(^|[-_\s])(ad|ads|advert\w*|promo\w*|share|sharing|social|related|reco
 function textOf(el,keepLines){var t='';if(keepLines){t=el.textContent||'';}else{try{t=el.innerText||'';}catch(e){}if(!t)t=el.textContent||'';t=t.replace(/\s+/g,' ');}return t.trim();}
 function visible(el){var n=el;while(n&&n!==document.body){if(n.hidden||n.getAttribute&&n.getAttribute('aria-hidden')==='true')return false;n=n.parentElement;}
 try{var cs=window.getComputedStyle(el);if(cs.display==='none'||cs.visibility==='hidden')return false;if(el.offsetParent===null&&cs.position!=='fixed')return false;}catch(e){}return true;}
+function inDetails(el){return !!(el.closest&&el.closest('details'));}
+function closedDetailsAncestor(el){var n=el.parentElement;
+while(n){if(n.tagName&&n.tagName.toLowerCase()==='details'&&!n.open)return true;n=n.parentElement;}return false;}
+function visibleReader(el){if(!inDetails(el))return visible(el);
+var n=el;while(n&&n!==document.body){
+if(n.hidden||(n.getAttribute&&n.getAttribute('aria-hidden')==='true'))return false;
+try{var cs=window.getComputedStyle(n);
+if(cs.display==='none'||cs.visibility==='hidden')return false;}catch(e){}
+n=n.parentElement;}return true;}
 function inJunk(el,root){var n=el;while(n&&n!==root){var c='';try{c=(n.className&&n.className.baseVal!==undefined?n.className.baseVal:n.className||'')+' '+(n.id||'');}catch(e){}
 if(junk.test(c))return true;n=n.parentElement;}return false;}
 function score(el){var s=0;var ps=el.querySelectorAll('p,li,blockquote,dd');
@@ -9501,9 +9854,44 @@ else if(bestSem)root=bestSem;
 if(!root){send(document.title||'',[],'none',false,false);return;}
 var media=false;var medias=document.querySelectorAll('video,audio');
 for(var m=0;m<medias.length;m++){if(!medias[m].paused&&!medias[m].ended){media=true;break;}}
-var els=root.querySelectorAll('h1,h2,h3,h4,h5,h6,p,li,blockquote,pre,figure,img,figcaption,caption,tr,dl');
-var linkCount=0;
-function pushLinks(el,dlScope){if(linkCount>=200)return;var as=el.querySelectorAll('a[href]');var added=0;
+var foldEls=[];var foldIds=[];
+function foldIdOf(d){var i=foldEls.indexOf(d);return i<0?0:foldIds[i];}
+function foldPathOf(el){var path=[];var skipDet=null;
+function headerDet(sum){var d=sum.parentElement;
+return d&&d.tagName.toLowerCase()==='details'&&foldIdOf(d)&&
+d.firstElementChild===sum?d:null;}
+if(el.tagName&&el.tagName.toLowerCase()==='summary')skipDet=headerDet(el);
+var n=el.parentElement;
+while(n){var nt=n.tagName?n.tagName.toLowerCase():'';
+if(nt==='summary'&&headerDet(n))skipDet=headerDet(n);
+if(nt==='details'&&n!==skipDet){var fid=foldIdOf(n);if(fid)path.unshift(fid);}
+n=n.parentElement;}
+return path;}
+function summaryEmits(sum){var d=sum.parentElement;
+if(!d||d.tagName.toLowerCase()!=='details')return false;
+if(foldIdOf(d))return true;
+if(d.closest(skip)||inJunk(d,root))return false;
+if(d.closest('figure,figcaption,pre,tr,td,th,caption,h1,h2,h3,h4,h5,h6,summary,li,blockquote,dt,dd'))return false;
+return true;}
+var allDetails=root.querySelectorAll('details');
+for(var di=0;di<allDetails.length;di++){if(++scanned>25000)break;
+var det=allDetails[di];
+if(foldEls.length>=300)continue;
+var firstSum=det.firstElementChild;
+if(!firstSum||firstSum.tagName.toLowerCase()!=='summary')continue;
+if(det.closest(skip)||inJunk(det,root))continue;
+if(det.closest('figure,figcaption,pre,tr,td,th,caption,h1,h2,h3,h4,h5,h6,summary,a,button,select,textarea,input'))continue;
+if(!visibleReader(det)||!visibleReader(firstSum))continue;
+if(foldPathOf(det).length>=6)continue;
+foldEls.push(det);foldIds.push(foldEls.length);}
+var els=root.querySelectorAll('h1,h2,h3,h4,h5,h6,p,li,blockquote,pre,figure,img,figcaption,caption,tr,dl,details,summary');
+var linkCount=0;var currentFoldPath=[];
+function foldKey(path){return path.join(',');}
+function pushLinks(el,dlScope,direct){
+currentFoldPath=foldPathOf(el);
+if(direct&&el.tagName.toLowerCase()==='details'&&foldIdOf(el))
+currentFoldPath=currentFoldPath.concat(foldIdOf(el));
+if(linkCount>=200)return;var as=el.querySelectorAll('a[href]');var added=0;
 for(var i=0;i<as.length&&added<8&&linkCount<200&&blocks.length<1500;i++){var a=as[i];
 var href='';try{href=a.href||'';}catch(e){}
 if(!/^https?:\/\//i.test(href))continue;
@@ -9515,9 +9903,21 @@ var aBq=a.closest('blockquote');
 if(aBq&&aBq!==el&&el.contains(aBq))continue;
 var aSkip=a.closest(skip);
 if(aSkip&&!(aSkip.tagName.toLowerCase()==='footer'&&aSkip.parentElement===el&&el.tagName.toLowerCase()==='blockquote'))continue;
-if(inJunk(a,root)||!visible(a))continue;
+var aDet=a.closest('details');
+if(aDet&&foldIdOf(aDet)&&aDet!==el&&el.contains(aDet))continue;
+var aSum=a.closest('summary');
+if(aSum&&aSum!==el&&el.contains(aSum)&&summaryEmits(aSum))continue;
+if(direct){var dn=a.parentElement;var directOk=true;
+while(dn&&dn!==el){var dnt=dn.tagName.toLowerCase();
+if(/^(p|li|ul|ol|div|section|article|blockquote|dl|dt|dd|figure|figcaption|h[1-6]|pre|tr|td|th|caption|table|details|summary)$/.test(dnt)){directOk=false;break;}
+dn=dn.parentElement;}
+if(!directOk)continue;}
+if(inJunk(a,root)||!visibleReader(a))continue;
 blocks.push({k:'a',t:textOf(a,false).slice(0,300),u:href.slice(0,2048)});linkCount++;added++;}}
-var blocks=[];var total=0;var paras=0;var prev='';var trunc=false;var title='';
+var blocks=[];var total=0;var paras=0;var prev='';var prevFoldKey='';var trunc=false;var title='';
+var rawBlockPush=blocks.push.bind(blocks);
+blocks.push=function(b){if(currentFoldPath.length)b.f=currentFoldPath.slice();
+return rawBlockPush(b);};
 var seenPictures=[];
 var noteEls=[];var noteFrags=[];var refAnchors=[];var refFrags=[];
 function classId(el){var c='';try{c=(el.className&&el.className.baseVal!==undefined?el.className.baseVal:el.className||'')+' '+(el.id||'');}catch(e){}return c.toLowerCase();}
@@ -9535,14 +9935,14 @@ if(hrefRaw.charAt(0)!=='#'||hrefRaw.length<2)continue;
 if(/(backref|backlink)/.test(classId(aa)))continue;
 var aaSkip=aa.closest(skip);
 if(aaSkip&&!(aaSkip.tagName.toLowerCase()==='footer'&&aaSkip.parentElement&&aaSkip.parentElement.tagName.toLowerCase()==='blockquote'))continue;
-if(inJunk(aa,root)||!visible(aa))continue;
+if(inJunk(aa,root)||!visibleReader(aa))continue;
 var frag=hrefRaw.slice(1);var decoded=frag;try{decoded=decodeURIComponent(frag);}catch(e){}
 var target=document.getElementById(decoded)||document.getElementById(frag);
 if(!target||target===aa)continue;
 if(!root.contains(target)&&!noteLike(target))continue;
 var ttag=target.tagName.toLowerCase();
-if(/^h[1-6]$/.test(ttag)||ttag==='section'||ttag==='ol'||ttag==='ul'||ttag==='article'||ttag==='main'||ttag==='table')continue;
-if(target.closest(skip)||inJunk(target,root)||!visible(target))continue;
+if(/^h[1-6]$/.test(ttag)||ttag==='section'||ttag==='ol'||ttag==='ul'||ttag==='article'||ttag==='main'||ttag==='table'||ttag==='details'||ttag==='summary')continue;
+if(target.closest(skip)||inJunk(target,root)||!visibleReader(target))continue;
 if(!refLike(aa)&&!noteLike(target))continue;
 var nel=noteElOf(target);if(!nel||nel===aa||nel.contains(aa))continue;
 if(refAnchors.length>=400)continue;
@@ -9550,14 +9950,27 @@ refAnchors.push(aa);refFrags.push(frag);
 if(noteFrags.indexOf(frag)<0&&noteEls.length<200){noteEls.push(nel);noteFrags.push(frag);}}
 for(var ri=refAnchors.length-1;ri>=0;ri--){for(var ni=0;ni<noteEls.length;ni++){
 if(noteEls[ni].contains(refAnchors[ri])){refAnchors.splice(ri,1);refFrags.splice(ri,1);break;}}}
-function pushFnRefs(el){for(var i=0;i<refAnchors.length;i++){
+function pushFnRefs(el,direct){
+currentFoldPath=foldPathOf(el);
+if(direct&&el.tagName.toLowerCase()==='details'&&foldIdOf(el))
+currentFoldPath=currentFoldPath.concat(foldIdOf(el));
+for(var i=0;i<refAnchors.length;i++){
 if(blocks.length>=1500){trunc=true;return;}
 var a=refAnchors[i];if(!el.contains(a))continue;
-var holder=a.closest('p,li,blockquote,h1,h2,h3,h4,h5,h6,figcaption,caption,dt,dd');
-if(holder&&holder!==el)continue;
+var aDet=a.closest('details');
+if(aDet&&foldIdOf(aDet)&&aDet!==el&&el.contains(aDet))continue;
+if(direct){var dn=a.parentElement;var directOk=true;
+while(dn&&dn!==el){var dnt=dn.tagName.toLowerCase();
+if(/^(p|li|ul|ol|div|section|article|blockquote|dl|dt|dd|figure|figcaption|h[1-6]|pre|tr|td|th|caption|table|details|summary)$/.test(dnt)){directOk=false;break;}
+dn=dn.parentElement;}
+if(!directOk)continue;}
+var holder=a.closest('p,li,blockquote,h1,h2,h3,h4,h5,h6,figcaption,caption,dt,dd,summary');
+if(holder&&holder!==el&&!(holder.tagName.toLowerCase()==='summary'&&
+!summaryEmits(holder)&&el.contains(holder)))continue;
 blocks.push({k:'fnref',t:'',id:refFrags[i].slice(0,800)});}}
 var emittedNotes=[];
 function emitNote(el,frag){if(emittedNotes.indexOf(el)>=0)return true;emittedNotes.push(el);
+currentFoldPath=foldPathOf(el);
 if(blocks.length>=1500){trunc=true;return false;}
 var cl=el.cloneNode(true);var as=cl.querySelectorAll('a[href]');
 for(var i=0;i<as.length;i++){var h=as[i].getAttribute('href')||'';
@@ -9567,8 +9980,9 @@ if(t.length>20000){t=t.slice(0,20000);trunc=true;}
 if(total+t.length>200000){t=t.slice(0,200000-total);trunc=true;
 if(t)blocks.push({k:'fn',t:t,id:frag.slice(0,800)});return false;}
 blocks.push({k:'fn',t:t,id:frag.slice(0,800)});total+=t.length;pushLinks(el);return true;}
-function imgOk(im){if(im.closest(skip)||inJunk(im,root)||!visible(im))return false;
-var r=im.getBoundingClientRect();if(r.width<8&&r.height<8)return false;
+function imgOk(im){if(im.closest(skip)||inJunk(im,root)||!visibleReader(im))return false;
+var r=im.getBoundingClientRect();
+if(r.width<8&&r.height<8&&!closedDetailsAncestor(im))return false;
 if(im.getAttribute('role')==='presentation')return false;return true;}
 function ownImgs(fig){var ims=fig.querySelectorAll('img');var out=[];var pics=[];
 for(var i=0;i<ims.length;i++){var im=ims[i];if(im.closest('figure')!==fig)continue;
@@ -9577,14 +9991,44 @@ if(pic&&pic.closest('figure')===fig){if(pics.indexOf(pic)>=0)continue;pics.push(
 out.push(im);}return out;}
 function ownCaptions(fig){var caps=fig.querySelectorAll('figcaption');var out=[];
 for(var i=0;i<caps.length;i++){var cap=caps[i];if(cap.closest('figure')!==fig)continue;
-if(cap.closest(skip)||inJunk(cap,root)||!visible(cap))continue;
-var ct=textOf(cap,false);if(ct)out.push({el:cap,t:ct});}return out;}
+if(cap.closest(skip)||inJunk(cap,root)||!visibleReader(cap))continue;
+var ct=cap.querySelector('details')?blockText(cap):textOf(cap,false);
+if(ct)out.push({el:cap,t:ct});}return out;}
 function blockText(el){var btag=el.tagName.toLowerCase();
 var extra=(btag==='li'||btag==='dt'||btag==='dd')?',blockquote,footer':'';
-if(!el.querySelector('figure,figcaption,dl'+extra))return textOf(el,false);
-var cl=el.cloneNode(true);var rm=cl.querySelectorAll('figure,figcaption,dl'+extra);
+var dets=el.querySelectorAll('details');
+if(!el.querySelector('figure,figcaption,dl'+extra)&&dets.length===0)return textOf(el,false);
+var cl=el.cloneNode(true);
+var rm=cl.querySelectorAll('figure,figcaption,dl'+extra+',script,style,iframe,noscript,svg');
 for(var i=0;i<rm.length;i++)rm[i].remove();
+var cdets=cl.querySelectorAll('details');
+for(var d2=0;d2<dets.length&&d2<cdets.length;d2++){
+if(foldIdOf(dets[d2]))cdets[d2].remove();}
+var cblks=cl.querySelectorAll('p,li,ul,ol,div,section,article,details,summary,blockquote,dt,dd,dl,tr,td,th,caption,figcaption,h1,h2,h3,h4,h5,h6,pre');
+for(var b2=0;b2<cblks.length;b2++)cblks[b2].insertAdjacentText('beforeend',' ');
 return (cl.textContent||'').replace(/\s+/g,' ').trim();}
+function summaryText(el){
+if(!el.querySelector('details'))return textOf(el,false);
+var cl=el.cloneNode(true);
+var rm=cl.querySelectorAll('script,style,iframe,noscript,svg');
+for(var i=0;i<rm.length;i++)rm[i].remove();
+var cblks=cl.querySelectorAll('p,li,ul,ol,div,section,article,details,summary,blockquote,dt,dd,dl,tr,td,th,caption,figcaption,h1,h2,h3,h4,h5,h6,pre');
+for(var b2=0;b2<cblks.length;b2++)cblks[b2].insertAdjacentText('beforeend',' ');
+return (cl.textContent||'').replace(/\s+/g,' ').trim();}
+function directText(el){var parts=[];
+for(var i=0;i<el.childNodes.length;i++){var c=el.childNodes[i];
+if(c.nodeType===3)parts.push(c.data);}
+return parts.join(' ').replace(/\s+/g,' ').trim();}
+function emitTextBlock(kind,t,extra){if(!t&&kind!=='summary')return true;
+if(blocks.length>=1500){trunc=true;return false;}
+if(t.length>20000){t=t.slice(0,20000);trunc=true;}
+var b={k:kind,t:t};
+if(extra){for(var key in extra)b[key]=extra[key];}
+if(total+t.length>200000){t=t.slice(0,200000-total);trunc=true;b.t=t;
+if(t||kind==='summary')blocks.push(b);prev='';return false;}
+blocks.push(b);total+=t.length;
+if(kind==='p'||kind==='li')paras++;
+prev=t;prevFoldKey=foldKey(currentFoldPath);return true;}
 function collectQuoteText(el,isQuote){var parts=[];var count=0;var stop=false;
 function walk(n){for(var i=0;i<n.childNodes.length&&!stop;i++){var c=n.childNodes[i];
 if(c.nodeType===3){parts.push(c.data);continue;}
@@ -9592,6 +10036,7 @@ if(c.nodeType!==1)continue;
 if(++count>10000){stop=true;trunc=true;break;}
 var t=c.tagName.toLowerCase();
 if(t==='script'||t==='style'||t==='iframe'||t==='noscript'||t==='svg'||t==='button'||t==='select'||t==='textarea'||t==='input'||t==='nav'||t==='header'||t==='aside'||t==='form'||t==='dialog'||t==='footer'||t==='figure'||t==='figcaption'||t==='dl'||t==='blockquote')continue;
+if(t==='details'&&foldIdOf(c))continue;
 if(isQuote&&t==='cite'&&c.parentElement===el)continue;
 if(c.hidden||c.getAttribute('aria-hidden')==='true')continue;
 try{var cs=window.getComputedStyle(c);if(cs.display==='none'||cs.visibility==='hidden')continue;}catch(e){}
@@ -9611,13 +10056,15 @@ var txt=collectQuoteText(k,false);if(txt)parts.push(txt);}
 return parts.join(' — ');}
 function emitQuote(el,dlScope){
 for(var ni=0;ni<noteEls.length;ni++){if(noteEls[ni]===el)return emitNote(el,noteFrags[ni]);}
+currentFoldPath=foldPathOf(el);
 var t=collectQuoteText(el,true);
-if(!t||(!dlScope&&t===prev))return true;
+if(!t||(!dlScope&&t===prev&&foldKey(currentFoldPath)===prevFoldKey))return true;
 if(blocks.length>=1500){trunc=true;return false;}
 if(t.length>20000){t=t.slice(0,20000);trunc=true;}
 if(total+t.length>200000){t=t.slice(0,200000-total);trunc=true;
 if(t)blocks.push({k:'blockquote',t:t});prev='';return false;}
-blocks.push({k:'blockquote',t:t});total+=t.length;prev=t;paras++;
+blocks.push({k:'blockquote',t:t});total+=t.length;prev=t;
+prevFoldKey=foldKey(currentFoldPath);paras++;
 var cite=quoteAttribution(el);
 if(cite){
 if(blocks.length>=1500){trunc=true;return false;}
@@ -9631,6 +10078,9 @@ function emitDlAttachments(el,dl){
 var media=el.querySelectorAll('figure,img,blockquote');
 for(var i=0;i<media.length;i++){var m=media[i];var mt=m.tagName.toLowerCase();
 if(m.closest('dl')!==dl)continue;
+var mDet=m.closest('details');
+if(mDet&&foldIdOf(mDet)&&el.contains(mDet))continue;
+currentFoldPath=foldPathOf(m);
 if(mt==='img'&&m.closest('figure'))continue;
 if(mt==='blockquote'){if(m.closest('figure'))continue;
 if(!emitQuote(m,dl))return false;continue;}
@@ -9658,11 +10108,13 @@ for(var d=0;d<nested.length;d++){var nd=nested[d];
 var anc=nd.parentElement;var own=true;
 while(anc&&anc!==el){if(anc.tagName.toLowerCase()==='dl'){own=false;break;}anc=anc.parentElement;}
 if(!own||doneDl.indexOf(nd)>=0)continue;
-if(nd.closest(skip)||inJunk(nd,root)||!visible(nd))continue;
+var ndDet=nd.closest('details');
+if(ndDet&&foldIdOf(ndDet)&&el.contains(ndDet))continue;
+if(nd.closest(skip)||inJunk(nd,root)||!visibleReader(nd))continue;
 if(!emitDl(nd))return false;}
 return true;}
 function emitDl(dl){
-doneDl.push(dl);
+doneDl.push(dl);currentFoldPath=foldPathOf(dl);
 var items=[];var kids=dl.children;
 for(var i=0;i<kids.length;i++){var k=kids[i];var kt=k.tagName.toLowerCase();
 if(kt==='dt'||kt==='dd'||kt==='p')items.push(k);
@@ -9671,7 +10123,7 @@ for(var s2=0;s2<sub.length;s2++){var st=sub[s2].tagName.toLowerCase();
 if(st==='dt'||st==='dd'||st==='p')items.push(sub[s2]);}}}
 var entries=[];
 for(var a=0;a<items.length;a++){var it=items[a];
-if(it.closest(skip)||inJunk(it,root)||!visible(it))continue;
+if(it.closest(skip)||inJunk(it,root)||!visibleReader(it))continue;
 var noteIdx=-1;
 for(var n2=0;n2<noteEls.length;n2++){
 if(noteEls[n2]===it||noteEls[n2].contains(it)){noteIdx=n2;break;}}
@@ -9700,6 +10152,7 @@ if(en.kind==='dt')hasDt=true;else hasDd=true;
 group.push(en);}
 closeGroup();
 for(var e2=0;e2<entries.length;e2++){var en2=entries[e2];
+currentFoldPath=foldPathOf(dl);
 if(en2.kind==='fn'){
 if(!emitNote(noteEls[en2.note],noteFrags[en2.note])){prev='';return false;}
 continue;}
@@ -9720,52 +10173,94 @@ var cands=ck.tagName.toLowerCase()==='dl'?[ck]:
 ck.tagName.toLowerCase()==='div'?ck.children:[];
 for(var c3=0;c3<cands.length;c3++){var cd=cands[c3];
 if(cd.tagName.toLowerCase()!=='dl'||doneDl.indexOf(cd)>=0)continue;
-if(cd.closest(skip)||inJunk(cd,root)||!visible(cd))continue;
+if(cd.closest(skip)||inJunk(cd,root)||!visibleReader(cd))continue;
 if(!emitDl(cd))return false;}}
 return true;}
 for(var j2=0;j2<els.length;j2++){if(++scanned>25000){trunc=true;break;}
 if(blocks.length>=1500){trunc=true;break;}
 var el=els[j2];var tag=el.tagName.toLowerCase();
+currentFoldPath=foldPathOf(el);
 if(el.closest(skip)||inJunk(el,root))continue;
 var ownerNote=-1;for(var oni=0;oni<noteEls.length;oni++){
 if(noteEls[oni]===el||noteEls[oni].contains(el)){ownerNote=oni;break;}}
 if(ownerNote>=0){if(!emitNote(noteEls[ownerNote],noteFrags[ownerNote]))break;continue;}
 var ancDl=el.parentElement?el.parentElement.closest('dl'):null;
-if(ancDl&&root.contains(ancDl))continue;
+if(ancDl&&root.contains(ancDl)){
+var betweenFold=false;var bn=el.parentElement;
+while(bn&&bn!==ancDl){
+if(bn.tagName.toLowerCase()==='details'&&foldIdOf(bn)){betweenFold=true;break;}
+bn=bn.parentElement;}
+if(!betweenFold)continue;}
+if(tag==='details'){
+if(foldIdOf(el))continue;
+if(el.closest('figure,figcaption,pre,tr,td,th,caption,h1,h2,h3,h4,h5,h6,summary,li,blockquote,dt,dd'))continue;
+if(!visibleReader(el))continue;
+currentFoldPath=foldPathOf(el);
+var directT=directText(el);
+if(directT&&!emitTextBlock('p',directT))break;
+pushLinks(el,null,true);pushFnRefs(el,true);
+prev='';continue;}
+if(tag==='summary'){
+var sumDet=el.parentElement;
+var sumIsDet=sumDet&&sumDet.tagName.toLowerCase()==='details';
+if(sumIsDet&&foldIdOf(sumDet)&&sumDet.firstElementChild===el){
+if(!visibleReader(el))continue;
+currentFoldPath=foldPathOf(sumDet);
+if(!emitTextBlock('summary',summaryText(el).slice(0,1000),
+{fid:foldIdOf(sumDet),open:!!sumDet.open}))break;
+prev='';
+pushLinks(el);pushFnRefs(el);
+currentFoldPath=foldPathOf(sumDet).concat(foldIdOf(sumDet));
+var foldDirectT=directText(sumDet);
+if(foldDirectT&&!emitTextBlock('p',foldDirectT))break;
+pushLinks(sumDet,null,true);pushFnRefs(sumDet,true);
+prev='';continue;}
+if(sumIsDet&&!summaryEmits(el))continue;
+if(!sumIsDet&&el.closest('figure,figcaption,pre,tr,td,th,caption,h1,h2,h3,h4,h5,h6,summary,li,blockquote,dt,dd'))continue;
+if(!visibleReader(el))continue;
+currentFoldPath=foldPathOf(el);
+var sumT=summaryText(el);
+if(sumT&&!emitTextBlock('p',sumT))break;
+pushLinks(el);pushFnRefs(el);
+prev='';continue;}
+if(el.closest('summary')&&tag!=='img'&&tag!=='figure')continue;
 if(tag==='dl'){
 if(el.closest('figure,pre,tr'))continue;
 var danc=el.parentElement;var ddepth=0;
 while(danc&&danc!==root){var dtn=danc.tagName.toLowerCase();
 if(dtn==='ul'||dtn==='ol')ddepth++;danc=danc.parentElement;}
-if(ddepth>6||!visible(el))continue;
+if(ddepth>6||!visibleReader(el))continue;
 if(!emitDl(el))break;continue;}
 if(tag==='figure'){var fimgs=ownImgs(el);var fcaps=ownCaptions(el);var fparts=[];
 for(var fi=0;fi<fcaps.length;fi++)fparts.push(fcaps[fi].t);
 var fcap=fparts.join(' ');
-if(fimgs.length===0){if(fcap&&fcap!==prev){var ft=fcap;
+if(fimgs.length===0){if(fcap&&!(fcap===prev&&foldKey(currentFoldPath)===prevFoldKey)){var ft=fcap;
 if(ft.length>20000){ft=ft.slice(0,20000);trunc=true;}
 if(total+ft.length>200000){ft=ft.slice(0,200000-total);trunc=true;
 if(ft)blocks.push({k:'p',t:ft});break;}
-blocks.push({k:'p',t:ft});total+=ft.length;prev=ft;paras++;
+blocks.push({k:'p',t:ft});total+=ft.length;prev=ft;
+prevFoldKey=foldKey(currentFoldPath);paras++;
 for(var fl=0;fl<fcaps.length;fl++){pushLinks(fcaps[fl].el);pushFnRefs(fcaps[fl].el);}}continue;}
 var falts=[];for(var fa=0;fa<fimgs.length&&falts.length<20;fa++)
 falts.push((fimgs[fa].getAttribute('alt')||'').slice(0,300));
 blocks.push({k:'img',t:falts.length?falts[0]:'',c:fcap.slice(0,2000),n:fimgs.length,alts:falts});
 for(var fl2=0;fl2<fcaps.length;fl2++){pushLinks(fcaps[fl2].el);pushFnRefs(fcaps[fl2].el);}continue;}
 if((tag==='img'||tag==='figcaption')&&el.closest('figure'))continue;
-var anc=el.parentElement;var nested=false;var quoteNested=false;var depth=0;
+var anc=el.parentElement;var nested=false;var quoteNested=false;
+var quoteDecided=false;var depth=0;
 while(anc&&anc!==root){var tn=anc.tagName.toLowerCase();
-if(tn==='pre'||tn==='tr'||tn==='figcaption'||tn==='caption')nested=true;
-if(tn==='li'||tn==='blockquote')quoteNested=true;
+if(tn==='pre'||tn==='tr'||tn==='figcaption'||tn==='caption'||/^h[1-6]$/.test(tn))nested=true;
+if(!quoteDecided&&(tn==='li'||tn==='blockquote')){quoteNested=true;quoteDecided=true;}
+if(!quoteDecided&&tn==='details'&&foldIdOf(anc))quoteDecided=true;
 if(tn==='ul'||tn==='ol')depth++;anc=anc.parentElement;}
 if(tag==='blockquote'){
-if(nested||depth>6||!visible(el))continue;
+if(nested||depth>6||!visibleReader(el))continue;
 if(!emitQuote(el))break;continue;}
 if((nested||quoteNested)&&tag!=='img')continue;
 if(tag==='li'&&depth>6)continue;
-if(!visible(el))continue;
+if(!visibleReader(el))continue;
 if(tag==='img'){var r=el.getBoundingClientRect();
-if(r.width<8&&r.height<8)continue;
+if(r.width<8&&r.height<8&&!closedDetailsAncestor(el))continue;
 if(el.getAttribute('role')==='presentation')continue;
 var pic=el.closest('picture');
 if(pic){if(seenPictures.indexOf(pic)>=0)continue;seenPictures.push(pic);}
@@ -9773,17 +10268,25 @@ blocks.push({k:'img',t:(el.getAttribute('alt')||'').slice(0,300)});continue;}
 var kind=tag==='tr'?'pre':(tag==='figcaption'||tag==='caption')?'p':tag;
 var t='';
 if(tag==='tr'){var cells=el.querySelectorAll('th,td');var parts=[];
-for(var ci=0;ci<cells.length;ci++){var ct=textOf(cells[ci],false);if(ct)parts.push(ct);}
+for(var ci=0;ci<cells.length;ci++){
+var ct=cells[ci].querySelector('details')?blockText(cells[ci]):textOf(cells[ci],false);
+if(ct)parts.push(ct);}
 t=parts.join(' | ');}else{t=tag==='pre'?textOf(el,true):blockText(el);}
-if(!t||t===prev)continue;
+if(!t||(t===prev&&foldKey(currentFoldPath)===prevFoldKey))continue;
 if(tag==='p'||tag==='li'){var la=el.querySelectorAll('a');var lt=0;
-for(var a=0;a<la.length;a++)lt+=textOf(la[a],false).length;
+for(var a=0;a<la.length;a++){
+var laDet=la[a].closest('details');
+if(laDet&&foldIdOf(laDet)&&el.contains(laDet))continue;
+var laSum=la[a].closest('summary');
+if(laSum&&el.contains(laSum)&&summaryEmits(laSum))continue;
+lt+=textOf(la[a],false).length;}
 if(lt>t.length*0.6)continue;}
 if(tag==='h1'&&!title)title=t.slice(0,300);
 if(t.length>20000){t=t.slice(0,20000);trunc=true;}
 if(total+t.length>200000){t=t.slice(0,200000-total);trunc=true;
 if(t){blocks.push({k:kind,t:t});}break;}
 blocks.push({k:kind,t:t});total+=t.length;prev=t;
+prevFoldKey=foldKey(currentFoldPath);
 if(kind==='p'||kind==='li'||kind==='blockquote')paras++;
 if(kind==='p'||kind==='li'||kind==='blockquote'||/^h[1-6]$/.test(kind)){pushLinks(el);pushFnRefs(el);}}
 for(var mni=0;mni<noteEls.length;mni++){
@@ -16664,6 +17167,7 @@ mod tests {
                     image_count: 0,
                     url: String::new(),
                     note_id: String::new(),
+                    ..Default::default()
                 })
                 .collect(),
             ..ReaderDoc::default()
@@ -17007,6 +17511,7 @@ mod tests {
                     image_count: 0,
                     url: String::new(),
                     note_id: String::new(),
+                    ..Default::default()
                 })
                 .collect(),
             ..ReaderDoc::default()
@@ -17072,6 +17577,7 @@ mod tests {
                     image_count: 0,
                     url: String::new(),
                     note_id: String::new(),
+                    ..Default::default()
                 })
                 .collect(),
             ..ReaderDoc::default()
@@ -17191,6 +17697,7 @@ mod tests {
             image_count: 0,
             url: String::new(),
             note_id: id.into(),
+            ..Default::default()
         };
         let doc = ReaderDoc {
             blocks: vec![
@@ -17375,6 +17882,7 @@ mod tests {
                     image_count: 0,
                     url: String::new(),
                     note_id: String::new(),
+                    ..Default::default()
                 })
                 .collect(),
             ..ReaderDoc::default()
@@ -17478,6 +17986,7 @@ mod tests {
                     image_count: 0,
                     url: String::new(),
                     note_id: String::new(),
+                    ..Default::default()
                 })
                 .collect(),
             ..ReaderDoc::default()
@@ -17582,6 +18091,233 @@ mod tests {
             assert!(script.contains(wajib), "{wajib}");
         }
         for terlarang in ["getAttribute('cite')", "getAttribute(\"cite\")"] {
+            assert!(!script.contains(terlarang), "{terlarang}");
+        }
+    }
+
+    #[test]
+    fn mode_baca_lipatan_details_summary_parse_dan_label() {
+        // Summary anak pertama jadi judul lipatan, isi
+        // membawa jalur lipatannya, keadaan awal dari
+        // atribut open; tautan di summary jalurnya jalur
+        // summary sendiri (tanpa lipatan) dan userinfo
+        // alamatnya dibuang host seperti tautan lain.
+        let body = "{\"cmd\":\"reader\",\"id\":7,\"token\":42,\"title\":\"Judul\",\"blocks\":[            {\"k\":\"p\",\"t\":\"Pembuka artikel yang panjang.\"}            ,{\"k\":\"summary\",\"t\":\"Rincian \\u202epertama\\u0007\",\"fid\":1,\"open\":false}            ,{\"k\":\"a\",\"t\":\"tautan summary\",\"u\":\"https://user:secret@contoh.id/tujuan\"}            ,{\"k\":\"p\",\"t\":\"Isi lipatan tertutup.\",\"f\":[1]}            ,{\"k\":\"summary\",\"t\":\"Bersarang\",\"fid\":2,\"open\":false,\"f\":[1]}            ,{\"k\":\"p\",\"t\":\"Isi bersarang.\",\"f\":[1,2]}            ,{\"k\":\"summary\",\"t\":\"Terbuka\",\"fid\":3,\"open\":true}            ,{\"k\":\"p\",\"t\":\"Isi terbuka.\",\"f\":[3]}]}";
+        let (_, _, doc) = parse_reader_payload(body).unwrap();
+        let kinds: Vec<&str> =
+            doc.blocks.iter().map(|b| b.kind.as_str()).collect();
+        assert_eq!(
+            kinds,
+            ["p", "summary", "a", "p", "summary", "p", "summary", "p"]
+        );
+        // bidi/kontrol di summary dibuang host
+        assert_eq!(doc.blocks[1].text, "Rincian pertama");
+        assert_eq!(doc.blocks[1].fold_id, 1);
+        assert!(!doc.blocks[1].fold_open);
+        // tautan summary tampil walau lipatan tertutup,
+        // host asli tampil, userinfo tidak terbawa
+        assert_eq!(doc.blocks[2].url, "https://contoh.id/tujuan");
+        assert!(doc.blocks[2].fold_path.is_empty());
+        assert_eq!(doc.blocks[3].fold_path, [1]);
+        assert_eq!(doc.blocks[4].fold_path, [1]);
+        assert!(!doc.blocks[4].fold_open);
+        assert_eq!(doc.blocks[5].fold_path, [1, 2]);
+        // keadaan awal: hanya lipatan open yang terbuka,
+        // bersarang tetap tertutup di balik induknya
+        let open = reader_open_folds(&doc, &[]);
+        assert_eq!(open, [3]);
+        assert!(reader_block_visible(&doc.blocks[1], &open));
+        assert!(reader_block_visible(&doc.blocks[2], &open));
+        assert!(!reader_block_visible(&doc.blocks[3], &open));
+        assert!(!reader_block_visible(&doc.blocks[4], &open));
+        assert!(reader_block_visible(&doc.blocks[7], &open));
+        // pilihan user membuka induk: judul bersarang
+        // tampil, isinya menunggu lipatannya sendiri
+        let open = reader_open_folds(&doc, &[(1, true)]);
+        assert!(reader_block_visible(&doc.blocks[3], &open));
+        assert!(reader_block_visible(&doc.blocks[4], &open));
+        assert!(!reader_block_visible(&doc.blocks[5], &open));
+        let open = reader_open_folds(&doc, &[(1, true), (2, true)]);
+        assert!(reader_block_visible(&doc.blocks[5], &open));
+        // label chevron buatan UI, summary kosong berlabel UI
+        assert_eq!(reader_summary_label("Rincian", false, false), "▸ Rincian");
+        assert_eq!(reader_summary_label("Rincian", true, true), "▾ Rincian");
+        assert_eq!(reader_summary_label("", false, false), "▸ Rincian");
+        assert_eq!(reader_summary_label("", true, true), "▾ Details");
+        // summary panjang dipotong batas kata + elipsis
+        let panjang = format!(
+            "{{\"cmd\":\"reader\",\"id\":1,\"token\":2,\"title\":\"T\",\"blocks\":[             {{\"k\":\"summary\",\"t\":{},\"fid\":1}},             {{\"k\":\"p\",\"t\":\"isi\",\"f\":[1]}}]}}",
+            serde_json::to_string(&"kata ".repeat(100)).unwrap()
+        );
+        let (_, _, doc) = parse_reader_payload(&panjang).unwrap();
+        assert_eq!(doc.blocks[0].kind, "summary");
+        assert!(doc.blocks[0].text.chars().count() <= READER_MAX_SUMMARY_CHARS);
+        assert!(doc.blocks[0].text.ends_with('…'));
+        assert!(doc.truncated);
+    }
+
+    #[test]
+    fn mode_baca_lipatan_yatim_kembar_dan_jalur_rusak() {
+        // Payload tidak dipercaya: summary tanpa isi,
+        // summary berid kembar, dan summary di luar batas
+        // turun jadi paragraf biasa; jalur ke lipatan yang
+        // belum ada dibuang supaya isi tidak terjebak
+        // tertutup tanpa judul yang bisa diklik.
+        let body = "{\"cmd\":\"reader\",\"id\":7,\"token\":42,\"title\":\"Judul\",\"blocks\":[            {\"k\":\"summary\",\"t\":\"Tanpa isi\",\"fid\":1}            ,{\"k\":\"p\",\"t\":\"Isi jalur yatim tampil biasa.\",\"f\":[99]}            ,{\"k\":\"summary\",\"t\":\"Lipatan sah\",\"fid\":2}            ,{\"k\":\"p\",\"t\":\"Isi sah.\",\"f\":[2]}            ,{\"k\":\"summary\",\"t\":\"Id kembar\",\"fid\":2}            ,{\"k\":\"summary\",\"t\":\"Id nol\",\"fid\":0}            ,{\"k\":\"summary\",\"t\":\"\",\"fid\":3}            ,{\"k\":\"p\",\"t\":\"Isi sebelum judulnya.\",\"f\":[4]}            ,{\"k\":\"summary\",\"t\":\"Judul telat\",\"fid\":4}            ,{\"k\":\"p\",\"t\":\"Isi sesudah judul.\",\"f\":[4]}]}";
+        let (_, _, doc) = parse_reader_payload(body).unwrap();
+        let kinds: Vec<&str> =
+            doc.blocks.iter().map(|b| b.kind.as_str()).collect();
+        // summary kosong tanpa isi dibuang sekalian
+        assert_eq!(
+            kinds,
+            ["p", "p", "summary", "p", "p", "p", "p", "summary", "p"]
+        );
+        assert_eq!(doc.blocks[0].text, "Tanpa isi");
+        assert!(doc.blocks[1].fold_path.is_empty());
+        assert_eq!(doc.blocks[3].fold_path, [2]);
+        assert!(doc.blocks[6].fold_path.is_empty());
+        assert_eq!(doc.blocks[8].fold_path, [4]);
+        // field lipatan blok bukan summary dibersihkan
+        let body = "{\"cmd\":\"reader\",\"id\":7,\"token\":42,\"title\":\"Judul\",\"blocks\":[            {\"k\":\"p\",\"t\":\"Paragraf titipan field.\",\"fid\":5,\"open\":true}]}";
+        let (_, _, doc) = parse_reader_payload(body).unwrap();
+        assert_eq!(doc.blocks[0].fold_id, 0);
+        assert!(!doc.blocks[0].fold_open);
+    }
+
+    #[test]
+    fn mode_baca_lipatan_tertutup_tidak_bocor_ke_daftar_isi_dan_catatan() {
+        // Heading, tautan, gambar, dl, blockquote, dan
+        // penanda/isi catatan di lipatan tertutup tidak
+        // tampil dan tidak masuk daftar isi/daftar catatan
+        // sebelum dibuka; begitu dibuka semuanya masuk
+        // tanpa dobel. Isi lipatan tetap menghitung ambang
+        // ketersediaan, judul summary tidak.
+        let mut blocks: Vec<ReaderBlock> = Vec::new();
+        fn blok(kind: &str, text: &str, path: &[usize]) -> ReaderBlock {
+            ReaderBlock {
+                kind: kind.into(),
+                text: text.into(),
+                fold_path: path.to_vec(),
+                ..Default::default()
+            }
+        }
+        for i in 1..=3 {
+            blocks.push(blok("h2", &format!("Heading luar {i}"), &[]));
+            blocks.push(blok("p", &"Paragraf luar yang panjang. ".repeat(8), &[]));
+        }
+        blocks.push(ReaderBlock {
+            kind: "summary".into(),
+            text: "Lipatan".into(),
+            fold_id: 1,
+            ..Default::default()
+        });
+        blocks.push(blok("h2", "Heading di lipatan", &[1]));
+        blocks.push(blok("a", "tautan lipatan", &[1]));
+        blocks.push(blok("img", "gambar lipatan", &[1]));
+        blocks.push(blok("dt", "Istilah lipatan", &[1]));
+        blocks.push(blok("dd", "Definisi lipatan", &[1]));
+        blocks.push(blok("blockquote", "Kutipan lipatan", &[1]));
+        blocks.push(ReaderBlock {
+            kind: "fnref".into(),
+            note_id: "fn1".into(),
+            fold_path: vec![1],
+            ..Default::default()
+        });
+        blocks.push(ReaderBlock {
+            kind: "fn".into(),
+            text: "Catatan di lipatan".into(),
+            note_id: "fn1".into(),
+            fold_path: vec![1],
+            ..Default::default()
+        });
+        let doc = ReaderDoc {
+            title: "Judul".into(),
+            blocks,
+            ..Default::default()
+        };
+        assert!(reader_available(&doc));
+        // tertutup: daftar isi belum tampil (3 heading
+        // tampil di bawah ambang 4), catatan tidak bocor,
+        // semua blok isi lipatan tidak tampil
+        assert!(reader_toc_entries_visible(&doc, &[]).is_empty());
+        assert!(reader_notes_visible(&doc, &[]).is_empty());
+        for b in doc.blocks.iter().filter(|b| !b.fold_path.is_empty()) {
+            assert!(!reader_block_visible(b, &[]), "{}", b.kind);
+        }
+        // dibuka: heading keempat masuk daftar isi,
+        // catatan berpasangan, isi tampil semua sekali
+        let toc = reader_toc_entries_visible(&doc, &[1]);
+        assert_eq!(toc.len(), 4);
+        assert_eq!(toc[3].text, "Heading di lipatan");
+        let notes = reader_notes_visible(&doc, &[1]);
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].number, 1);
+        // ambang: artikel yang isinya di lipatan tertutup
+        // tetap layak (bisa dibuka), summary saja tidak
+        let doc_lipatan = ReaderDoc {
+            blocks: vec![
+                ReaderBlock {
+                    kind: "summary".into(),
+                    text: "Judul lipatan".into(),
+                    fold_id: 1,
+                    ..Default::default()
+                },
+                ReaderBlock {
+                    kind: "p".into(),
+                    text: "x".repeat(200),
+                    fold_path: vec![1],
+                    ..Default::default()
+                },
+                ReaderBlock {
+                    kind: "p".into(),
+                    text: "y".repeat(200),
+                    fold_path: vec![1],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        assert!(reader_available(&doc_lipatan));
+        let doc_summary_saja = ReaderDoc {
+            blocks: vec![ReaderBlock {
+                kind: "summary".into(),
+                text: "s".repeat(500),
+                fold_id: 1,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(!reader_available(&doc_summary_saja));
+    }
+
+    #[test]
+    fn mode_baca_lipatan_script_summary_anak_pertama() {
+        // Script ekstraksi: hanya summary anak pertama
+        // details yang jadi judul lipatan, isi membawa
+        // jalur lipatannya, summary tambahan/bukan anak
+        // pertama dan details tanpa summary tampil biasa,
+        // tautan summary terpisah dari lipatan, isi
+        // tertutup dibaca tanpa mengubah halaman.
+        let script = reader_extract_script(7, 42);
+        for wajib in [
+            "details,summary",
+            "firstElementChild",
+            "foldIdOf",
+            "foldPathOf",
+            "visibleReader",
+            "summaryEmits",
+            "emitTextBlock('summary'",
+            "fid:foldIdOf(sumDet)",
+            "open:!!sumDet.open",
+            "currentFoldPath",
+            "directText",
+            "closedDetailsAncestor",
+        ] {
+            assert!(script.contains(wajib), "{wajib}");
+        }
+        // halaman tidak diubah buat membuka lipatan:
+        // atribut open details tidak pernah disetel script
+        for terlarang in [".open=true", ".open = true", "setAttribute('open'"] {
             assert!(!script.contains(terlarang), "{terlarang}");
         }
     }

@@ -1072,6 +1072,21 @@ unsafe fn wrapped_text_height(hdc: HDC, width: i32, txt: &str) -> i32 {
     (r.bottom - r.top).max(1)
 }
 
+/// Jenis baris mode baca bisa membawa kedalaman lipatan
+/// details sesudah tanda pagar (mis. "p#1" isi lipatan
+/// tingkat pertama, "summary#1" judul lipatan bersarang):
+/// indentasi tambahannya 18px per tingkat dibatasi 4
+/// tingkat, penanda buatan UI yang tidak bisa ditiru isi
+/// halaman.
+fn reader_kind_depth(kind: &str) -> (&str, usize) {
+    match kind.rsplit_once('#') {
+        Some((base, depth)) => {
+            (base, depth.parse::<usize>().unwrap_or(0).min(4))
+        }
+        None => (kind, 0),
+    }
+}
+
 /// Indentasi baris mode baca menurut jenisnya: li/
 /// blockquote/tautan/penanda dan isi catatan 18px,
 /// baris sumber qcite 36px (lebih dalam dari kutipannya
@@ -1087,7 +1102,9 @@ fn reader_row_indent(kind: &str, scale: f64) -> i32 {
     match kind {
         "qcite" => s(scale, 36),
         "dd" => s(scale, 24),
-        "li" | "blockquote" | "a" | "fnref" | "fn" => s(scale, 18),
+        "li" | "blockquote" | "a" | "fnref" | "fn" | "summary" => {
+            s(scale, 18)
+        }
         "toc1" => s(scale, 14),
         "toc2" => s(scale, 28),
         "toc3" => s(scale, 42),
@@ -1152,7 +1169,11 @@ fn reader_active_toc_row(
 /// bawah yang kliknya menggulir ke isi catatannya di
 /// daftar catatan akhir panel (notehead kepalanya), dan
 /// fn isi catatan yang kliknya kembali ke penanda asal
-/// persisnya, dt istilah daftar definisi tebal rata kiri
+/// persisnya, summary judul lipatan details tebal aksen
+/// bergaris kiri yang kliknya membuka/menutup isinya di
+/// panel ini (chevron di labelnya buatan UI, isi lipatan
+/// menjorok per kedalaman lewat akhiran #kedalaman jenis
+/// barisnya), dt istilah daftar definisi tebal rata kiri
 /// dan dd definisinya menjorok 24px (penanda buatan UI,
 /// isi halaman tidak bisa menirunya); entri aktif
 /// mengikuti gulir diberi
@@ -1180,24 +1201,26 @@ unsafe fn paint_reader(hdc: HDC, w: i32, h: i32, sh: &Shared, p: &Palette) {
     let gaps: Vec<i32> = snap
         .panel_rows
         .iter()
-        .map(|(_, kind)| reader_row_gap(kind, scale))
+        .map(|(_, kind)| reader_row_gap(reader_kind_depth(kind).0, scale))
         .collect();
     // Ukur dulu semua blok buat gulir maksimum yang jujur,
     // baru gambar yang masuk layar.
     let mut heights: Vec<i32> = Vec::with_capacity(snap.panel_rows.len());
     for (main, kind) in &snap.panel_rows {
-        let big = matches!(kind.as_str(), "title" | "h1");
+        let (base_kind, depth) = reader_kind_depth(kind);
+        let big = matches!(base_kind, "title" | "h1");
         SelectObject(
             hdc,
             if big {
                 sh.font_reader_title
-            } else if kind == "dt" {
+            } else if base_kind == "dt" || base_kind == "summary" {
                 sh.font_reader_bold
             } else {
                 sh.font_reader
             } as _,
         );
-        let indent = reader_row_indent(kind, scale);
+        let indent = reader_row_indent(base_kind, scale)
+            + s(scale, 18 * depth as i32);
         heights.push(wrapped_text_height(hdc, col_w - indent, main));
     }
     let content_h: i32 = heights.iter().sum::<i32>()
@@ -1231,27 +1254,42 @@ unsafe fn paint_reader(hdc: HDC, w: i32, h: i32, sh: &Shared, p: &Palette) {
     {
         let bottom = y + height;
         if bottom >= top && y < h {
-            let big = matches!(kind.as_str(), "title" | "h1");
-            let toc_entry = matches!(kind.as_str(), "toc0" | "toc1" | "toc2" | "toc3");
+            let (base_kind, depth) = reader_kind_depth(kind);
+            let depth_indent = s(scale, 18 * depth as i32);
+            let big = matches!(base_kind, "title" | "h1");
+            let toc_entry = matches!(base_kind, "toc0" | "toc1" | "toc2" | "toc3");
             SelectObject(
                 hdc,
                 if big {
                     sh.font_reader_title
-                } else if kind == "dt" {
+                } else if base_kind == "dt" || base_kind == "summary" {
                     sh.font_reader_bold
-                } else if kind == "a" || kind == "fnref" || toc_entry {
+                } else if base_kind == "a" || base_kind == "fnref" || toc_entry {
                     sh.font_reader_link
                 } else {
                     sh.font_reader
                 } as _,
             );
-            let indent = reader_row_indent(kind, scale);
-            if kind == "li" {
-                let dot = RECT { left: x0, top: y, right: x0 + indent, bottom };
+            let indent = reader_row_indent(base_kind, scale) + depth_indent;
+            if base_kind == "li" {
+                let dot = RECT {
+                    left: x0 + depth_indent,
+                    top: y,
+                    right: x0 + indent,
+                    bottom,
+                };
                 text(hdc, &dot, "•", p.accent, DT_SINGLELINE);
             }
-            if kind == "blockquote" || kind == "qcite" {
-                let bar = RECT { left: x0, top: y, right: x0 + s(scale, 3), bottom };
+            if base_kind == "blockquote"
+                || base_kind == "qcite"
+                || base_kind == "summary"
+            {
+                let bar = RECT {
+                    left: x0 + depth_indent,
+                    top: y,
+                    right: x0 + depth_indent + s(scale, 3),
+                    bottom,
+                };
                 fill(hdc, &bar, p.accent);
             }
             if active_toc_row == Some(row) {
@@ -1266,15 +1304,17 @@ unsafe fn paint_reader(hdc: HDC, w: i32, h: i32, sh: &Shared, p: &Palette) {
                 };
                 fill(hdc, &bar, p.accent);
             }
-            let color = match kind.as_str() {
+            let color = match base_kind {
                 "h2" | "h3" | "h4" | "h5" | "h6" | "a" | "tochead" | "toc0"
-                | "toc1" | "toc2" | "toc3" | "fnref" | "notehead" => p.accent,
+                | "toc1" | "toc2" | "toc3" | "fnref" | "notehead"
+                | "summary" => p.accent,
                 "blockquote" | "qcite" | "pre" | "note" => p.muted,
                 _ => p.fg,
             };
             let r = RECT { left: x0 + indent, top: y, right: x0 + col_w, bottom };
-            if kind == "a" || kind == "tochead" || kind == "fnref"
-                || kind == "fn" || toc_entry
+            if base_kind == "a" || base_kind == "tochead"
+                || base_kind == "fnref" || base_kind == "fn"
+                || base_kind == "summary" || toc_entry
             {
                 // Area klik persis rect lukisan baris ini;
                 // main memetakan nomor barisnya ke alamat
