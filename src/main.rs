@@ -9294,6 +9294,24 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                                 b.text.clone(),
                                 kind_at("address", depth),
                             ));
+                        } else if b.kind == "aside" {
+                            // Catatan samping aside artikel:
+                            // label kecil buatan UI di barisnya
+                            // sendiri di atas isi, isinya di
+                            // bawahnya menjorok sebaris kolom
+                            // dengan garis kiri yang sama.
+                            // Tautan http/https di dalamnya
+                            // baris a tersendiri sesudahnya;
+                            // mailto/tel tetap teks biasa,
+                            // tidak bisa diklik.
+                            rows.push((
+                                reader_aside_label(en).into(),
+                                kind_at("asidehead", depth),
+                            ));
+                            rows.push((
+                                b.text.clone(),
+                                kind_at("aside", depth),
+                            ));
                         } else if b.kind == "table" {
                             // Tabel data sederhana satu blok
                             // utuh: caption isi halaman di

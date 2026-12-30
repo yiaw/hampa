@@ -8277,6 +8277,36 @@ pub const READER_MAX_TABLE_CELL_IMAGE_ALT_CHARS: usize = 120;
 /// Sekali Pakai; nol proses/renderer/unduhan baru dan
 /// tanpa shortcut baru.
 pub const READER_MAX_SEPARATORS: usize = 300;
+/// Catatan samping aside artikel mode baca: aside
+/// sederhana yang langsung di alur artikel utama dan
+/// isinya dominan teks editorial singkat
+/// (READER_MIN_ASIDE_CHARS..=READER_MAX_ASIDE_CHARS huruf)
+/// jadi blok aside dengan label kecil buatan UI
+/// "Catatan samping"/"Side note" di atas isinya, garis
+/// tepi kiri, dan indentasi sebaris kolom teks (Fengbo/
+/// Daikoku); judul tidak pernah dikarang dari isi
+/// halaman. Aside navigasi/komplementer/sidebar/promosi,
+/// aside di luar artikel utama, dan aside bersarang di
+/// blockquote/li/dl/tabel/figure/heading/pre/summary/
+/// caption/address/tautan tetap dibuang atau rata sebagai
+/// teks wadahnya seperti sebelumnya, jadi isinya tidak
+/// dipanen dobel (Pangu/Bixia). Aside di dalam details
+/// tertutup tidak diekstrak sama sekali, jadi tidak
+/// bocor ke panel/daftar isi/daftar catatan sebelum
+/// lipatannya dibuka (Bixia). Aside yang isinya
+/// mengulang paragraf artikel persis sesudah normalisasi
+/// teks dibuang host (Idun), dan jumlah blok catatan
+/// samping dibatasi READER_MAX_ASIDES. Tautan di dalamnya
+/// mengikuti pola tautan mode baca yang sama: hanya
+/// http/https berhost yang jadi baris bisa diklik dengan
+/// host asli dan userinfo dibuang; mailto:/tel: tetap
+/// teks biasa tidak bisa diklik (Eir). Hidup di memori
+/// saja bersama dokumennya, termasuk tab privat dan
+/// Sekali Pakai; nol proses/renderer/unduhan baru dan
+/// tanpa shortcut baru.
+pub const READER_MIN_ASIDE_CHARS: usize = 20;
+pub const READER_MAX_ASIDE_CHARS: usize = 1_000;
+pub const READER_MAX_ASIDES: usize = 50;
 
 /// Alasan mode baca tidak tersedia, dari script ekstraksi
 /// (allowlist, divalidasi host) atau keadaan tab. Labelnya
@@ -8365,6 +8395,19 @@ pub struct ReaderBlock {
     /// berurutan diringkas satu dan yang di awal/akhir
     /// dokumen atau isi lipatan dibuang host, lihat
     /// normalize_reader_separators),
+    /// aside (catatan samping aside artikel sederhana
+    /// yang langsung di alur artikel utama: teksnya isi
+    /// editorial singkatnya, label kecil "Catatan
+    /// samping"/"Side note"-nya buatan UI di luar isi
+    /// jadi isi halaman tidak bisa menyamar jadi label
+    /// sistem dan judul tidak dikarang dari isi halaman;
+    /// aside navigasi/komplementer/sidebar/promosi atau
+    /// bersarang aneh sudah dibuang/rata di script,
+    /// aside yang mengulang paragraf artikel persis
+    /// dibuang host, tautan http/https di dalamnya baris
+    /// a sesudahnya dengan host asli dan userinfo
+    /// dibuang, mailto:/tel: tetap teks biasa tidak bisa
+    /// diklik),
     /// img (penanda gambar dihilangkan; teks = keterangan
     /// figcaption yang menyatu ke penanda, atau alt bila
     /// keterangan kosong, sudah disanitasi dan dibatasi,
@@ -8938,7 +8981,8 @@ pub fn reader_note_label(number: usize, text: &str, en: bool) -> String {
 /// lampiran sesudah istilah/definisi (tautan a, penanda
 /// gambar img, penanda catatan fnref, kutipan blockquote
 /// beserta baris sumber qcite-nya, blok kontak address,
-/// blok table, pemisah tematik hr)
+/// blok table, pemisah tematik hr, blok catatan samping
+/// aside)
 /// tidak memutus
 /// kelompoknya. dt baru sesudah dd memulai kelompok
 /// berikutnya. dt tanpa dd sesudahnya dan dd tanpa dt
@@ -8954,7 +8998,7 @@ pub fn reader_note_label(number: usize, text: &str, en: bool) -> String {
 /// dokumennya, termasuk tab privat dan Sekali Pakai.
 pub fn normalize_reader_definition_lists(blocks: &mut [ReaderBlock]) {
     fn lampiran(kind: &str) -> bool {
-        matches!(kind, "a" | "img" | "fnref" | "blockquote" | "qcite" | "address" | "table" | "hr")
+        matches!(kind, "a" | "img" | "fnref" | "blockquote" | "qcite" | "address" | "table" | "hr" | "aside")
     }
     let mut i = 0;
     while i < blocks.len() {
@@ -9061,6 +9105,98 @@ pub fn reader_address_label(en: bool) -> &'static str {
     } else {
         "Kontak"
     }
+}
+
+/// Label kepala blok catatan samping aside: kata buatan
+/// UI saja di barisnya sendiri yang kecil di atas isi,
+/// jadi isi halaman tidak bisa menyamar jadi label
+/// sistem, labelnya tidak pernah terbaca sebagai isi
+/// catatan, dan judul tidak dikarang dari isi halaman
+/// (Fengbo).
+pub fn reader_aside_label(en: bool) -> &'static str {
+    if en {
+        "Side note"
+    } else {
+        "Catatan samping"
+    }
+}
+
+/// Potong teks catatan samping aside ke
+/// READER_MAX_ASIDE_CHARS di batas kata dengan elipsis.
+/// Nilai kedua true bila terpotong.
+fn truncate_reader_aside_text(text: &str) -> (String, bool) {
+    if text.chars().count() <= READER_MAX_ASIDE_CHARS {
+        return (text.to_string(), false);
+    }
+    let mut cut: String = text
+        .chars()
+        .take(READER_MAX_ASIDE_CHARS - 1)
+        .collect();
+    if let Some(pos) = cut.rfind(' ') {
+        if pos > READER_MAX_ASIDE_CHARS / 2 {
+            cut.truncate(pos);
+        }
+    }
+    (format!("{}…", cut.trim_end()), true)
+}
+
+/// Bentuk perbandingan isi catatan samping lawan
+/// paragraf artikel: huruf kecil, hanya huruf/angka dan
+/// spasi tunggal, jadi beda tanda baca tepi, huruf
+/// besar/kecil, dan spasi tidak menyembunyikan pengulangan
+/// persis (Idun).
+fn normalize_reader_aside_compare(text: &str) -> String {
+    let mut out = String::new();
+    for c in text.chars() {
+        if c.is_alphanumeric() {
+            out.extend(c.to_lowercase());
+        } else if !out.is_empty() && !out.ends_with(' ') {
+            out.push(' ');
+        }
+    }
+    out.trim_end().to_string()
+}
+
+/// Catatan samping aside yang diakui panel sesudah semua
+/// batas (payload script tidak dipercaya): aside di bawah
+/// READER_MIN_ASIDE_CHARS huruf dibuang, aside yang
+/// isinya mengulang paragraf artikel persis sesudah
+/// normalisasi teks dibuang di posisi mana pun paragraf
+/// aslinya berada (Idun), dan jumlah blok catatan
+/// samping dibatasi READER_MAX_ASIDES. Mengembalikan
+/// true bila batas jumlah tercapai.
+pub fn normalize_reader_asides(blocks: &mut Vec<ReaderBlock>) -> bool {
+    let paragraf: Vec<String> = blocks
+        .iter()
+        .filter(|b| b.kind == "p")
+        .map(|b| normalize_reader_aside_compare(&b.text))
+        .filter(|t| !t.is_empty())
+        .collect();
+    let mut truncated = false;
+    let mut count = 0usize;
+    let mut idx = 0;
+    while idx < blocks.len() {
+        if blocks[idx].kind != "aside" {
+            idx += 1;
+            continue;
+        }
+        let banding = normalize_reader_aside_compare(&blocks[idx].text);
+        if blocks[idx].text.chars().count() < READER_MIN_ASIDE_CHARS
+            || banding.is_empty()
+            || paragraf.iter().any(|p| p == &banding)
+        {
+            blocks.remove(idx);
+            continue;
+        }
+        count += 1;
+        if count > READER_MAX_ASIDES {
+            blocks.remove(idx);
+            truncated = true;
+            continue;
+        }
+        idx += 1;
+    }
+    truncated
 }
 
 /// Normalisasi isi blok kontak address di host (payload
@@ -9650,7 +9786,21 @@ pub fn normalize_reader_separators(blocks: &mut Vec<ReaderBlock>) -> bool {
 /// normalize_reader_separators. Hr di dalam lipatan
 /// tertutup membawa jalur lipatannya jadi tidak bocor
 /// sebelum dibuka, dan hr tidak masuk daftar isi atau
-/// daftar catatan.
+/// daftar catatan. Catatan samping aside artikel
+/// sederhana yang langsung di alur artikel utama jadi
+/// blok aside yang disanitasi dan dibatasi
+/// READER_MAX_ASIDE_CHARS di host, label kecilnya buatan
+/// UI di luar isi dan judul tidak dikarang dari isi
+/// halaman; aside navigasi/komplementer/sidebar/promosi
+/// atau bersarang aneh sudah dibuang/rata di script,
+/// aside di details tertutup tidak diekstrak, aside di
+/// bawah READER_MIN_ASIDE_CHARS atau yang mengulang
+/// paragraf artikel persis dibuang host, dan jumlahnya
+/// dibatasi READER_MAX_ASIDES di normalize_reader_asides.
+/// Tautan di dalam aside mengikuti pola tautan mode baca
+/// yang sama (http/https berhost saja yang bisa diklik,
+/// host asli tampil, userinfo dibuang; mailto:/tel:
+/// tetap teks biasa, tidak membuka aplikasi luar).
 /// Alasan tidak
 /// tersedia dan penanda media aktif allowlist boolean/
 /// enum pendek dari script, bukan teks bebas halaman.
@@ -9699,7 +9849,7 @@ pub fn parse_reader_payload(body: &str) -> Option<(u64, u64, ReaderDoc)> {
                 kind,
                 "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "p" | "li"
                     | "blockquote" | "qcite" | "pre" | "dt" | "dd" | "img" | "a"
-                    | "fnref" | "fn" | "summary" | "address" | "table" | "hr"
+                    | "fnref" | "fn" | "summary" | "address" | "table" | "hr" | "aside"
             ) {
                 continue;
             }
@@ -9788,6 +9938,13 @@ pub fn parse_reader_payload(body: &str) -> Option<(u64, u64, ReaderDoc)> {
                 // sesudah sanitasi dan batas host, label
                 // kepalanya buatan UI di luar isi.
                 normalize_reader_address_text(text_raw)
+            } else if kind == "aside" {
+                // Catatan samping: sanitasi seperti teks
+                // lain lalu batasi panjangnya di host,
+                // label kecilnya buatan UI di luar isi.
+                let (clean, _) =
+                    sanitize_reader_text(text_raw, 2_000, false);
+                truncate_reader_aside_text(&clean)
             } else if kind == "summary" {
                 // Judul lipatan: sanitasi seperti teks lain
                 // lalu batasi panjangnya di host, chevron
@@ -9925,7 +10082,11 @@ pub fn parse_reader_payload(body: &str) -> Option<(u64, u64, ReaderDoc)> {
             // table juga tidak (dua tabel berurutan yang
             // isinya sama tetap dua tabel), pemisah hr
             // juga tidak (teksnya selalu kosong, ringkasnya
-            // di normalize_reader_separators), dan blok
+            // di normalize_reader_separators), catatan
+            // samping aside juga tidak di sini (pengulangan
+            // paragraf artikelnya dibuang
+            // normalize_reader_asides sesudah semua blok
+            // terkumpul, di posisi mana pun aslinya), dan blok
             // berteks sama di jalur lipatan berbeda tidak
             // didedupe: isi lipatan tertutup yang teksnya
             // sama dengan blok tampil di luarnya tetap isi
@@ -9940,6 +10101,7 @@ pub fn parse_reader_payload(body: &str) -> Option<(u64, u64, ReaderDoc)> {
                 && kind != "address"
                 && kind != "table"
                 && kind != "hr"
+                && kind != "aside"
                 && doc.blocks.last().is_some_and(|b| {
                     b.text == text
                         && b.fold_path == fold_path
@@ -10013,9 +10175,17 @@ pub fn parse_reader_payload(body: &str) -> Option<(u64, u64, ReaderDoc)> {
     if normalize_reader_separators(&mut doc.blocks) {
         doc.truncated = true;
     }
-    // Lipatan yang isinya tinggal pemisah yang baru saja
-    // dibuang bukan lipatan lagi: summary-nya turun jadi
-    // paragraf biasa, bukan judul yang membuka kosong.
+    // Catatan samping aside divalidasi ulang di host
+    // sesudah semua batas: yang di bawah ambang editorial
+    // atau mengulang paragraf artikel persis dibuang,
+    // jumlahnya dibatasi.
+    if normalize_reader_asides(&mut doc.blocks) {
+        doc.truncated = true;
+    }
+    // Lipatan yang isinya tinggal pemisah/catatan samping
+    // yang baru saja dibuang bukan lipatan lagi:
+    // summary-nya turun jadi paragraf biasa, bukan judul
+    // yang membuka kosong.
     normalize_reader_folds(&mut doc.blocks);
     Some((id, token, doc))
 }
@@ -10074,8 +10244,8 @@ pub fn reader_link_label(text: &str, url: &str) -> String {
 /// blok paragraf, jadi halaman tabel saja tetap tidak
 /// tersedia. Alt penanda gambar,
 /// teks tautan, atribusi kutipan, judul lipatan
-/// summary, blok kontak address, dan pemisah hr tidak
-/// menghitung,
+/// summary, blok kontak address, pemisah hr, dan catatan
+/// samping aside tidak menghitung,
 /// jadi halaman galeri/menu pendek jujur
 /// tidak tersedia.
 pub fn reader_available(doc: &ReaderDoc) -> bool {
@@ -10092,7 +10262,7 @@ pub fn reader_available(doc: &ReaderDoc) -> bool {
         .filter(|b| {
             !matches!(
                 b.kind.as_str(),
-                "img" | "a" | "fn" | "fnref" | "qcite" | "summary" | "address" | "hr"
+                "img" | "a" | "fn" | "fnref" | "qcite" | "summary" | "address" | "hr" | "aside"
             )
         })
         .map(|b| b.text.chars().count())
@@ -10557,10 +10727,38 @@ pub fn reader_result_current(
 /// lipatannya seperti blok lain, jadi tidak bocor ke
 /// panel/daftar isi/daftar catatan sebelum lipatannya
 /// dibuka dan tampil di posisinya sesudah dibuka.
+/// Catatan samping aside: hanya aside sederhana yang
+/// langsung di alur artikel utama (di dalam article/
+/// main hasil pilihan atau wadah isi terpilih, bukan
+/// bersarang di blockquote/li/dl/dt/dd/tabel/figure/
+/// heading/pre/summary/caption/address/tautan/aside
+/// lain) dan isinya dominan teks editorial singkat
+/// 20..1.000 huruf yang jadi blok aside di posisi
+/// dokumennya dengan label kecil buatan UI di panel di
+/// luar isinya; aside navigasi/komplementer eksplisit/
+/// sidebar/promosi/junk, aside mayoritas tautan, aside
+/// beranak daftar/tabel/gambar/details/heading/form/
+/// media, dan aside terlalu pendek/panjang tetap dibuang
+/// seperti sebelumnya, dan isi aside yang jadi blok
+/// tidak jadi blok lepas lagi jadi tidak dobel. Aside
+/// di dalam li/dt/dd/sel tabel tetap rata sebagai teks
+/// wadahnya sekali, aside di blockquote dilewati seperti
+/// isi kutipan bersarang lain. Aside di dalam details
+/// tertutup tidak diekstrak sama sekali, jadi tidak
+/// bocor ke panel/daftar isi/daftar catatan; aside di
+/// details terbuka membawa jalur lipatannya. Tautan
+/// http/https di dalam aside jadi baris a sesudahnya
+/// dengan host asli (userinfo dibuang host), mailto:/
+/// tel: tetap teks biasa tidak bisa diklik, penanda
+/// catatan di aside ikut sesudahnya, dan jumlah blok
+/// catatan samping dibatasi 50 di script sebagai
+/// penghemat payload (host memvalidasi ulang, termasuk
+/// membuang aside yang mengulang paragraf artikel).
 /// Nol proses/renderer/
 /// unduhan baru dan tanpa shortcut baru; hasilnya memori
 /// saja semua tab termasuk privat/Sekali Pakai.
-/// nav/header/footer/aside/form/dialog/iframe, elemen
+/// nav/header/footer/form/dialog/iframe dan aside yang
+/// tidak lolos syarat catatan samping di atas, elemen
 /// tersembunyi, dan blok iklan/berbagi/rekomendasi menurut
 /// class/id dilewati; blok yang mayoritas tautan dibuang;
 /// blok bersarang di li/blockquote/pre/baris tabel/
@@ -10648,7 +10846,7 @@ if(det.closest('figure,figcaption,pre,table,tr,td,th,caption,h1,h2,h3,h4,h5,h6,s
 if(!visibleReader(det)||!visibleReader(firstSum))continue;
 if(foldPathOf(det).length>=6)continue;
 foldEls.push(det);foldIds.push(foldEls.length);}
-var els=root.querySelectorAll('h1,h2,h3,h4,h5,h6,p,li,blockquote,pre,figure,img,figcaption,caption,tr,table,dl,details,summary,address,hr');
+var els=root.querySelectorAll('h1,h2,h3,h4,h5,h6,p,li,blockquote,pre,figure,img,figcaption,caption,tr,table,dl,details,summary,address,hr,aside');
 var linkCount=0;var currentFoldPath=[];
 function foldKey(path){return path.join(',');}
 function pushLinks(el,dlScope,direct){
@@ -10670,14 +10868,15 @@ if(aAddr&&aAddr!==el&&el.contains(aAddr)&&
 !/^(summary|figcaption|caption|h[1-6])$/.test(el.tagName.toLowerCase()))continue;
 var aSkip=a.closest(skip);
 if(aSkip&&!(aSkip.tagName.toLowerCase()==='footer'&&aSkip.parentElement===el&&el.tagName.toLowerCase()==='blockquote')&&
-!(el.tagName.toLowerCase()==='address'&&aAddr===el))continue;
+!(el.tagName.toLowerCase()==='address'&&aAddr===el)&&
+!(el.tagName.toLowerCase()==='aside'&&aSkip===el))continue;
 var aDet=a.closest('details');
 if(aDet&&foldIdOf(aDet)&&aDet!==el&&el.contains(aDet))continue;
 var aSum=a.closest('summary');
 if(aSum&&aSum!==el&&el.contains(aSum)&&summaryEmits(aSum))continue;
 if(direct){var dn=a.parentElement;var directOk=true;
 while(dn&&dn!==el){var dnt=dn.tagName.toLowerCase();
-if(/^(p|li|ul|ol|div|section|article|blockquote|dl|dt|dd|figure|figcaption|h[1-6]|pre|tr|td|th|caption|table|details|summary|address)$/.test(dnt)){directOk=false;break;}
+if(/^(p|li|ul|ol|div|section|article|blockquote|dl|dt|dd|figure|figcaption|h[1-6]|pre|tr|td|th|caption|table|details|summary|address|aside)$/.test(dnt)){directOk=false;break;}
 dn=dn.parentElement;}
 if(!directOk)continue;}
 if((inJunk(a,root)&&!(el.tagName.toLowerCase()==='address'&&aAddr===el))||!visibleReader(a))continue;
@@ -10696,13 +10895,20 @@ var s=classId(a)+' '+(a.getAttribute('rel')||'')+' '+(a.getAttribute('aria-label
 return /(footnote|endnote|cite_ref|cite-ref|noteref|note-ref)/.test(s.toLowerCase());}
 function noteElOf(t){var n=t;while(n&&n!==root){var tn=n.tagName.toLowerCase();
 if(tn==='li'||tn==='p'||tn==='div'||tn==='dd'||tn==='td'||tn==='blockquote')return n;n=n.parentElement;}return null;}
+var qualifiedAsides=[];var asideEls=root.querySelectorAll('aside');
+for(var asi=0;asi<asideEls.length;asi++){if(++scanned>25000){trunc=true;break;}
+if(!asideQualifies(asideEls[asi]))continue;
+if(qualifiedAsides.length>=50){trunc=true;break;}
+qualifiedAsides.push(asideEls[asi]);}
 var allAnchors=root.querySelectorAll('a[href]');
 for(var ai=0;ai<allAnchors.length;ai++){if(++scanned>25000)break;var aa=allAnchors[ai];
 var hrefRaw=aa.getAttribute('href')||'';
 if(hrefRaw.charAt(0)!=='#'||hrefRaw.length<2)continue;
 if(/(backref|backlink)/.test(classId(aa)))continue;
 var aaSkip=aa.closest(skip);
-if(aaSkip&&!(aaSkip.tagName.toLowerCase()==='footer'&&aaSkip.parentElement&&aaSkip.parentElement.tagName.toLowerCase()==='blockquote'))continue;
+var aaAside=aa.closest('aside');
+if(aaSkip&&!(aaSkip.tagName.toLowerCase()==='footer'&&aaSkip.parentElement&&aaSkip.parentElement.tagName.toLowerCase()==='blockquote')&&
+!(aaAside&&qualifiedAsides.indexOf(aaAside)>=0))continue;
 if(inJunk(aa,root)||!visibleReader(aa))continue;
 var frag=hrefRaw.slice(1);var decoded=frag;try{decoded=decodeURIComponent(frag);}catch(e){}
 var target=document.getElementById(decoded)||document.getElementById(frag);
@@ -10729,10 +10935,10 @@ var aDet=a.closest('details');
 if(aDet&&foldIdOf(aDet)&&aDet!==el&&el.contains(aDet))continue;
 if(direct){var dn=a.parentElement;var directOk=true;
 while(dn&&dn!==el){var dnt=dn.tagName.toLowerCase();
-if(/^(p|li|ul|ol|div|section|article|blockquote|dl|dt|dd|figure|figcaption|h[1-6]|pre|tr|td|th|caption|table|details|summary|address)$/.test(dnt)){directOk=false;break;}
+if(/^(p|li|ul|ol|div|section|article|blockquote|dl|dt|dd|figure|figcaption|h[1-6]|pre|tr|td|th|caption|table|details|summary|address|aside)$/.test(dnt)){directOk=false;break;}
 dn=dn.parentElement;}
 if(!directOk)continue;}
-var holder=a.closest('p,li,blockquote,h1,h2,h3,h4,h5,h6,figcaption,caption,dt,dd,summary,address,td,th');
+var holder=a.closest('p,li,blockquote,h1,h2,h3,h4,h5,h6,figcaption,caption,dt,dd,summary,address,aside,td,th');
 if(holder&&holder!==el&&!(holder.tagName.toLowerCase()==='summary'&&
 !summaryEmits(holder)&&el.contains(holder))&&
 !(holder.tagName.toLowerCase()==='address'&&el.contains(holder)&&
@@ -10851,6 +11057,50 @@ var simple=!forceP&&addressSimple(el);
 var t=simple?lines:lines.replace(/\n/g,' ');
 if(t.length>4000){t=t.slice(0,4000);trunc=true;}
 if(!emitTextBlock(simple?'address':'p',t))return false;
+prev='';pushLinks(el);pushFnRefs(el);prev='';return true;}
+function asideText(el){var parts=[];var count=0;var stop=false;
+function walk(n){for(var i=0;i<n.childNodes.length&&!stop;i++){var c=n.childNodes[i];
+if(c.nodeType===3){parts.push(c.data);continue;}
+if(c.nodeType!==1)continue;
+if(++count>10000){stop=true;trunc=true;break;}
+var t=c.tagName.toLowerCase();
+if(t==='script'||t==='style'||t==='iframe'||t==='noscript'||t==='svg'||t==='button'||t==='select'||t==='textarea'||t==='input'||t==='nav'||t==='header'||t==='form'||t==='dialog'||t==='aside'||t==='figure'||t==='figcaption'||t==='dl'||t==='table'||t==='ul'||t==='ol'||t==='details'||t==='summary'||t==='address'||t==='hr'||t==='img'||t==='video'||t==='audio'||t==='canvas'||t==='object'||t==='embed'||t==='fieldset'||t==='pre'||t==='li'||t==='dt'||t==='dd'||t==='section'||t==='article'||/^h[1-6]$/.test(t))continue;
+if(c.hidden||c.getAttribute('aria-hidden')==='true')continue;
+try{var cs=window.getComputedStyle(c);if(cs.display==='none'||cs.visibility==='hidden')continue;}catch(e){}
+if(inJunk(c,el))continue;
+if(t==='br'){parts.push(' ');continue;}
+walk(c);
+if(t==='p'||t==='div'||t==='blockquote'||t==='footer'||t==='cite')parts.push(' ');}}
+walk(el);return parts.join(' ').replace(/\s+/g,' ').trim();}
+function asideQualifies(el){
+var role=(el.getAttribute('role')||'').trim().toLowerCase();
+if(role==='complementary'||role==='navigation'||role==='banner'||role==='contentinfo'||role==='dialog'||role==='search'||role==='presentation'||role==='none')return false;
+if(inJunk(el,root)||!visibleReader(el))return false;
+if(closedDetailsAncestor(el))return false;
+var par=el.parentElement;
+if(par&&par.closest('nav,header,footer,form,dialog,blockquote,li,ul,ol,dl,dt,dd,table,tr,td,th,figure,figcaption,pre,h1,h2,h3,h4,h5,h6,summary,caption,address,a,button,select,textarea,input,aside,[role="complementary"],[role="navigation"],[role="banner"],[role="contentinfo"],[role="dialog"]'))return false;
+if(root===document.body&&!el.closest('article,main,[role="main"]'))return false;
+var all=el.querySelectorAll('*');
+if(all.length>200)return false;
+for(var i=0;i<all.length;i++){var t=all[i].tagName.toLowerCase();
+if(!/^(p|div|blockquote|cite|footer|span|a|br|strong|em|b|i|u|s|small|sub|sup|abbr|time|code|kbd|samp|mark|wbr|data|dfn|q)$/.test(t))return false;
+var drole=(all[i].getAttribute('role')||'').trim().toLowerCase();
+if(drole==='complementary'||drole==='navigation'||drole==='banner'||drole==='contentinfo'||drole==='dialog'||drole==='search')return false;
+if(inJunk(all[i],el))return false;}
+var text=asideText(el);
+if(text.length<20||text.length>1000)return false;
+var links=el.querySelectorAll('a[href]');var linkText=0;
+if(links.length>8)return false;
+for(var j=0;j<links.length;j++)linkText+=textOf(links[j],false).length;
+if(linkText>text.length*0.5)return false;
+return true;}
+var doneAside=[];
+function emitAside(el){
+if(doneAside.indexOf(el)>=0)return true;doneAside.push(el);
+if(qualifiedAsides.indexOf(el)<0)return true;
+currentFoldPath=foldPathOf(el);
+var t=asideText(el);if(!t)return true;
+if(!emitTextBlock('aside',t))return false;
 prev='';pushLinks(el);pushFnRefs(el);prev='';return true;}
 var doneTables=[];
 function tableImgMarker(alt){return alt?'[gambar: '+alt+']':'[gambar]';}
@@ -11170,6 +11420,9 @@ if(ancNode.tagName&&ancNode.tagName.toLowerCase()==='table'&&
 doneTables.indexOf(ancNode)>=0){inDoneTable=true;break;}
 ancNode=ancNode.parentElement;}
 if(inDoneTable)continue;
+if(tag==='aside'){
+if(!emitAside(el))break;
+continue;}
 if(tag==='address'){
 if(el.parentElement&&el.parentElement.closest('address'))continue;
 if(!visibleReader(el))continue;
@@ -19952,6 +20205,187 @@ mod tests {
             "mailto",
             "tel:",
         ] {
+            assert!(!script.contains(terlarang), "{terlarang}");
+        }
+    }
+
+    #[test]
+    fn mode_baca_aside_catatan_samping_label_dan_batas() {
+        // Aside artikel sederhana jadi blok catatan
+        // samping: isinya disanitasi host (bidi/kontrol
+        // dibuang), label kecilnya buatan UI di luar isi,
+        // tautan http/https di dalamnya baris a sesudahnya
+        // dengan host asli dan userinfo dibuang;
+        // mailto/tel tidak pernah jadi tautan bisa diklik.
+        let body = format!(
+            "{{\"cmd\":\"reader\",\"id\":7,\"token\":42,\"title\":\"Judul\",\"blocks\":[\
+             {{\"k\":\"p\",\"t\":\"Pembuka artikel yang cukup panjang buat dibaca.\"}},\
+             {{\"k\":\"aside\",\"t\":{}}},\
+             {{\"k\":\"a\",\"t\":\"sumber data\",\"u\":\"https://user:secret@contoh.id/data\"}},\
+             {{\"k\":\"p\",\"t\":\"Penutup artikel yang juga cukup panjang.\"}}]}}",
+            serde_json::to_string(
+                "Angka ini\u{202e}\u{0007} berasal dari survei kota tahun lalu."
+            )
+            .unwrap()
+        );
+        let (_, _, doc) = parse_reader_payload(&body).unwrap();
+        let kinds: Vec<&str> =
+            doc.blocks.iter().map(|b| b.kind.as_str()).collect();
+        assert_eq!(kinds, ["p", "aside", "a", "p"]);
+        assert_eq!(
+            doc.blocks[1].text,
+            "Angka ini berasal dari survei kota tahun lalu."
+        );
+        assert_eq!(doc.blocks[2].url, "https://contoh.id/data");
+        assert_eq!(reader_aside_label(false), "Catatan samping");
+        assert_eq!(reader_aside_label(true), "Side note");
+        assert!(reader_link_url("mailto:redaksi@contoh.id").is_none());
+        assert!(reader_link_url("tel:+62215550100").is_none());
+        // aside yang mengulang paragraf artikel persis
+        // sesudah normalisasi dibuang, di posisi mana pun
+        // paragraf aslinya berada; paragrafnya tetap ada
+        for blocks in [
+            vec![
+                ("p", "Kota ini tumbuh cepat sejak pelabuhan dibuka."),
+                ("aside", "kota ini tumbuh cepat, sejak pelabuhan dibuka!"),
+            ],
+            vec![
+                ("aside", "Kota ini tumbuh cepat sejak pelabuhan dibuka."),
+                ("p", "KOTA INI TUMBUH CEPAT SEJAK PELABUHAN DIBUKA"),
+            ],
+        ] {
+            let (_, _, doc) =
+                parse_reader_payload(&reader_payload(&blocks)).unwrap();
+            let kinds: Vec<&str> =
+                doc.blocks.iter().map(|b| b.kind.as_str()).collect();
+            assert_eq!(kinds, ["p"]);
+        }
+        // dua catatan samping berteks sama yang bukan
+        // pengulangan paragraf tetap dua blok
+        let (_, _, doc) = parse_reader_payload(&reader_payload(&[
+            ("p", "Pembuka artikel yang cukup panjang buat dibaca."),
+            ("aside", "Catatan tambahan buat pembaca artikel ini."),
+            ("aside", "Catatan tambahan buat pembaca artikel ini."),
+        ]))
+        .unwrap();
+        assert_eq!(
+            doc.blocks.iter().filter(|b| b.kind == "aside").count(),
+            2
+        );
+        // di bawah ambang editorial dibuang, di atas batas
+        // panjang dipotong elipsis di host
+        let (_, _, doc) = parse_reader_payload(&reader_payload(&[
+            ("p", "Pembuka artikel yang cukup panjang buat dibaca."),
+            ("aside", "Terlalu pendek."),
+        ]))
+        .unwrap();
+        assert!(doc.blocks.iter().all(|b| b.kind != "aside"));
+        let panjang = "kata ".repeat(400);
+        let (_, _, doc) = parse_reader_payload(&reader_payload(&[
+            ("p", "Pembuka artikel yang cukup panjang buat dibaca."),
+            ("aside", panjang.trim()),
+        ]))
+        .unwrap();
+        let aside = doc.blocks.iter().find(|b| b.kind == "aside").unwrap();
+        assert!(aside.text.chars().count() <= READER_MAX_ASIDE_CHARS);
+        assert!(aside.text.ends_with('…'));
+        assert!(doc.truncated);
+        // jumlah blok catatan samping dibatasi host
+        let mut blocks: Vec<serde_json::Value> = vec![serde_json::json!(
+            {"k": "p", "t": "Pembuka artikel yang cukup panjang buat dibaca."}
+        )];
+        for i in 0..(READER_MAX_ASIDES + 5) {
+            blocks.push(serde_json::json!({
+                "k": "aside",
+                "t": format!("Catatan samping nomor {i} buat pembaca.")
+            }));
+        }
+        let body = serde_json::json!({
+            "cmd": "reader", "id": 7, "token": 42,
+            "title": "Judul", "blocks": blocks
+        })
+        .to_string();
+        let (_, _, doc) = parse_reader_payload(&body).unwrap();
+        assert_eq!(
+            doc.blocks.iter().filter(|b| b.kind == "aside").count(),
+            READER_MAX_ASIDES
+        );
+        assert!(doc.truncated);
+        // blok catatan samping tidak menghitung ambang
+        // ketersediaan
+        let doc_aside_saja = ReaderDoc {
+            blocks: vec![
+                ReaderBlock {
+                    kind: "aside".into(),
+                    text: "x".repeat(500),
+                    ..Default::default()
+                },
+                ReaderBlock {
+                    kind: "aside".into(),
+                    text: "y".repeat(500),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        assert!(!reader_available(&doc_aside_saja));
+        // aside di jalur lipatan tidak tampil sebelum
+        // dibuka, tampil di posisinya sesudah dibuka
+        let body = "{\"cmd\":\"reader\",\"id\":7,\"token\":42,\"title\":\"Judul\",\"blocks\":[\
+            {\"k\":\"summary\",\"t\":\"Rincian tambahan\",\"fid\":1},\
+            {\"k\":\"aside\",\"t\":\"Catatan di dalam lipatan artikel ini.\",\"f\":[1]},\
+            {\"k\":\"a\",\"t\":\"situs\",\"u\":\"https://contoh.id/\",\"f\":[1]}]}";
+        let (_, _, doc) = parse_reader_payload(body).unwrap();
+        assert_eq!(doc.blocks[1].kind, "aside");
+        assert_eq!(doc.blocks[1].fold_path, [1]);
+        assert!(!reader_block_visible(&doc.blocks[1], &[]));
+        assert!(!reader_block_visible(&doc.blocks[2], &[]));
+        assert!(reader_block_visible(&doc.blocks[1], &[1]));
+        assert!(reader_block_visible(&doc.blocks[2], &[1]));
+        // blok catatan samping di antara dt/dd tidak
+        // memutus kelompok definisinya
+        let (_, _, doc) = parse_reader_payload(&reader_payload(&[
+            ("dt", "Pelabuhan"),
+            ("aside", "Catatan tambahan buat pembaca artikel ini."),
+            ("dd", "Tempat kapal bersandar dan bongkar muat."),
+        ]))
+        .unwrap();
+        let kinds: Vec<&str> =
+            doc.blocks.iter().map(|b| b.kind.as_str()).collect();
+        assert_eq!(kinds, ["dt", "aside", "dd"]);
+    }
+
+    #[test]
+    fn mode_baca_aside_script_sederhana_dan_yang_dibuang() {
+        // Script ekstraksi: aside ikut dipindai, hanya
+        // yang sederhana langsung di alur artikel utama dan
+        // dominan teks editorial singkat yang jadi blok
+        // catatan samping; navigasi/komplementer/sidebar/
+        // promosi, mayoritas tautan, bersarang aneh, dan
+        // aside di details tertutup tetap dibuang, dan
+        // tidak ada penanganan mailto/tel sebagai tautan
+        // bisa diklik.
+        let script = reader_extract_script(7, 42);
+        for wajib in [
+            "address,hr,aside",
+            "asideText",
+            "asideQualifies",
+            "emitAside",
+            "qualifiedAsides",
+            "doneAside",
+            "role==='complementary'",
+            "closedDetailsAncestor(el)",
+            "text.length<20||text.length>1000",
+            "linkText>text.length*0.5",
+            "qualifiedAsides.length>=50",
+            "emitTextBlock('aside',t)",
+            "el.tagName.toLowerCase()==='aside'&&aSkip===el",
+            "summary,address,aside,td,th",
+            "root===document.body",
+        ] {
+            assert!(script.contains(wajib), "{wajib}");
+        }
+        for terlarang in ["mailto", "tel:"] {
             assert!(!script.contains(terlarang), "{terlarang}");
         }
     }
