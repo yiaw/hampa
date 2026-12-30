@@ -1095,16 +1095,18 @@ fn reader_kind_depth(kind: &str) -> (&str, usize) {
 /// bisa meniru labelnya),
 /// definisi dd 24px (istilah dt rata kiri tebal, jadi
 /// pasangan istilah-definisi jelas dan penandanya buatan
-/// UI), entri daftar isi toc0-toc3
+/// UI), kepala+isi blok kontak address/addresshead 18px
+/// (labelnya buatan UI di baris sendiri di luar isi,
+/// baris-baris kontaknya dipertahankan di bawahnya),
+/// entri daftar isi toc0-toc3
 /// 14px per langkah relatif terdangkal (maks 42px, Frigg),
 /// sisanya rata kiri kolom.
 fn reader_row_indent(kind: &str, scale: f64) -> i32 {
     match kind {
         "qcite" => s(scale, 36),
         "dd" => s(scale, 24),
-        "li" | "blockquote" | "a" | "fnref" | "fn" | "summary" => {
-            s(scale, 18)
-        }
+        "li" | "blockquote" | "a" | "fnref" | "fn" | "summary"
+        | "address" | "addresshead" => s(scale, 18),
         "toc1" => s(scale, 14),
         "toc2" => s(scale, 28),
         "toc3" => s(scale, 42),
@@ -1113,9 +1115,11 @@ fn reader_row_indent(kind: &str, scale: f64) -> i32 {
 }
 
 /// Jarak tegak sebelum baris mode baca: baris sumber
-/// qcite rapat 6px menempel kutipannya, baris lain 18px.
+/// qcite rapat 6px menempel kutipannya, isi blok kontak
+/// address rapat 6px menempel label kepalanya, baris
+/// lain 18px.
 fn reader_row_gap(kind: &str, scale: f64) -> i32 {
-    if kind == "qcite" {
+    if kind == "qcite" || kind == "address" {
         s(scale, 6)
     } else {
         s(scale, 18)
@@ -1169,7 +1173,13 @@ fn reader_active_toc_row(
 /// bawah yang kliknya menggulir ke isi catatannya di
 /// daftar catatan akhir panel (notehead kepalanya), dan
 /// fn isi catatan yang kliknya kembali ke penanda asal
-/// persisnya, summary judul lipatan details tebal aksen
+/// persisnya, addresshead label kepala blok kontak
+/// address tebal aksen di baris sendiri di luar isi dan
+/// address baris-baris kontaknya menjorok bergaris kiri
+/// yang sama (label buatan UI, isi halaman tidak bisa
+/// menirunya; tautan di dalamnya baris a tersendiri,
+/// mailto/tel tetap teks biasa tidak bisa diklik),
+/// summary judul lipatan details tebal aksen
 /// bergaris kiri yang kliknya membuka/menutup isinya di
 /// panel ini (chevron di labelnya buatan UI, isi lipatan
 /// menjorok per kedalaman lewat akhiran #kedalaman jenis
@@ -1213,7 +1223,7 @@ unsafe fn paint_reader(hdc: HDC, w: i32, h: i32, sh: &Shared, p: &Palette) {
             hdc,
             if big {
                 sh.font_reader_title
-            } else if base_kind == "dt" || base_kind == "summary" {
+            } else if base_kind == "dt" || base_kind == "summary" || base_kind == "addresshead" {
                 sh.font_reader_bold
             } else {
                 sh.font_reader
@@ -1262,7 +1272,7 @@ unsafe fn paint_reader(hdc: HDC, w: i32, h: i32, sh: &Shared, p: &Palette) {
                 hdc,
                 if big {
                     sh.font_reader_title
-                } else if base_kind == "dt" || base_kind == "summary" {
+                } else if base_kind == "dt" || base_kind == "summary" || base_kind == "addresshead" {
                     sh.font_reader_bold
                 } else if base_kind == "a" || base_kind == "fnref" || toc_entry {
                     sh.font_reader_link
@@ -1283,6 +1293,8 @@ unsafe fn paint_reader(hdc: HDC, w: i32, h: i32, sh: &Shared, p: &Palette) {
             if base_kind == "blockquote"
                 || base_kind == "qcite"
                 || base_kind == "summary"
+                || base_kind == "address"
+                || base_kind == "addresshead"
             {
                 let bar = RECT {
                     left: x0 + depth_indent,
@@ -1307,7 +1319,7 @@ unsafe fn paint_reader(hdc: HDC, w: i32, h: i32, sh: &Shared, p: &Palette) {
             let color = match base_kind {
                 "h2" | "h3" | "h4" | "h5" | "h6" | "a" | "tochead" | "toc0"
                 | "toc1" | "toc2" | "toc3" | "fnref" | "notehead"
-                | "summary" => p.accent,
+                | "summary" | "addresshead" => p.accent,
                 "blockquote" | "qcite" | "pre" | "note" => p.muted,
                 _ => p.fg,
             };

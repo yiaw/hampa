@@ -9276,6 +9276,24 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                                 ),
                                 kind_at("summary", depth),
                             ));
+                        } else if b.kind == "address" {
+                            // Blok kontak address: label
+                            // kepala buatan UI di barisnya
+                            // sendiri di luar isi, baris-baris
+                            // kontaknya di bawahnya menjorok
+                            // dengan garis kiri yang sama.
+                            // Tautan http/https di dalamnya
+                            // baris a tersendiri sesudahnya;
+                            // mailto/tel tetap teks kontak
+                            // biasa, tidak bisa diklik.
+                            rows.push((
+                                reader_address_label(en).into(),
+                                kind_at("addresshead", depth),
+                            ));
+                            rows.push((
+                                b.text.clone(),
+                                kind_at("address", depth),
+                            ));
                         } else if b.kind == "qcite" {
                             // Baris sumber kutipan berlabel
                             // buatan UI, jenis qcite membuat

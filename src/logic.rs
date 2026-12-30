@@ -8188,6 +8188,28 @@ pub const READER_MAX_QUOTE_CITE_CHARS: usize = 320;
 pub const READER_MAX_SUMMARY_CHARS: usize = 300;
 pub const READER_MAX_FOLDS: usize = 300;
 pub const READER_MAX_FOLD_DEPTH: usize = 6;
+/// Blok kontak address artikel mode baca: address
+/// sederhana (teks/tautan/jeda baris saja) jadi blok
+/// kontak berlabel buatan UI di luar isinya, baris-baris
+/// isinya dipertahankan apa adanya sesudah sanitasi.
+/// Address di footer/nav/junk atau bersarang aneh turun
+/// jadi paragraf biasa di script supaya isinya tidak
+/// hilang. Panjang total, jumlah baris, dan panjang per
+/// baris dibatasi terpisah di host supaya blok kontak
+/// tidak menenggelamkan artikel. Tautan di dalamnya
+/// mengikuti pola tautan mode baca yang sama: hanya
+/// http/https berhost yang jadi baris bisa diklik dengan
+/// host asli dan userinfo dibuang; mailto:/tel: tidak
+/// pernah jadi baris bisa diklik dan tidak membuka
+/// aplikasi luar, teks alamat/nomornya tetap tampil di
+/// baris kontaknya. Hidup di memori saja bersama
+/// dokumennya, termasuk tab privat dan Sekali Pakai;
+/// nol proses/renderer/unduhan baru, tujuan tautan tidak
+/// pernah dihubungi buat labelnya, dan tanpa shortcut
+/// baru.
+pub const READER_MAX_ADDRESS_CHARS: usize = 1_000;
+pub const READER_MAX_ADDRESS_LINES: usize = 12;
+pub const READER_MAX_ADDRESS_LINE_CHARS: usize = 300;
 
 /// Alasan mode baca tidak tersedia, dari script ekstraksi
 /// (allowlist, divalidasi host) atau keadaan tab. Labelnya
@@ -8224,6 +8246,15 @@ pub struct ReaderBlock {
     /// anak pertama turun jadi p biasa di script dan
     /// summary tanpa isi lipatan turun jadi p di host,
     /// lihat normalize_reader_folds),
+    /// address (blok kontak address artikel sederhana:
+    /// teksnya baris-baris kontak yang dipertahankan,
+    /// label Kontak/Contact-nya buatan UI di luar isi
+    /// jadi isi halaman tidak bisa menyamar jadi label
+    /// sistem; address di footer/nav/junk atau bersarang
+    /// aneh turun jadi p biasa di script, tautan
+    /// http/https di dalamnya baris a sesudahnya dengan
+    /// host asli dan userinfo dibuang, mailto:/tel:
+    /// tetap teks biasa tidak bisa diklik),
     /// img (penanda gambar dihilangkan; teks = keterangan
     /// figcaption yang menyatu ke penanda, atau alt bila
     /// keterangan kosong, sudah disanitasi dan dibatasi,
@@ -8763,7 +8794,8 @@ pub fn reader_note_label(number: usize, text: &str, en: bool) -> String {
 /// dokumen dipertahankan apa adanya (Pangu), baris
 /// lampiran sesudah istilah/definisi (tautan a, penanda
 /// gambar img, penanda catatan fnref, kutipan blockquote
-/// beserta baris sumber qcite-nya) tidak memutus
+/// beserta baris sumber qcite-nya, blok kontak address)
+/// tidak memutus
 /// kelompoknya. dt baru sesudah dd memulai kelompok
 /// berikutnya. dt tanpa dd sesudahnya dan dd tanpa dt
 /// sebelumnya bukan pasangan istilah-definisi: jenisnya
@@ -8778,7 +8810,7 @@ pub fn reader_note_label(number: usize, text: &str, en: bool) -> String {
 /// dokumennya, termasuk tab privat dan Sekali Pakai.
 pub fn normalize_reader_definition_lists(blocks: &mut [ReaderBlock]) {
     fn lampiran(kind: &str) -> bool {
-        matches!(kind, "a" | "img" | "fnref" | "blockquote" | "qcite")
+        matches!(kind, "a" | "img" | "fnref" | "blockquote" | "qcite" | "address")
     }
     let mut i = 0;
     while i < blocks.len() {
@@ -8873,6 +8905,63 @@ fn truncate_reader_summary(text: &str) -> (String, bool) {
         }
     }
     (format!("{}…", cut.trim_end()), true)
+}
+
+/// Label kepala blok kontak address: kata buatan UI saja
+/// di barisnya sendiri di luar isi kontak, jadi isi
+/// halaman tidak bisa menyamar jadi label sistem dan
+/// labelnya tidak pernah terbaca sebagai isi kontak.
+pub fn reader_address_label(en: bool) -> &'static str {
+    if en {
+        "Contact"
+    } else {
+        "Kontak"
+    }
+}
+
+/// Normalisasi isi blok kontak address di host (payload
+/// script tidak dipercaya): kontrol/bidi/zero-width
+/// dibuang seperti teks mode baca lain, baris-barisnya
+/// dipertahankan (spasi di dalam baris diringkas, baris
+/// kosong dibuang, indentasi halaman tidak ikut), lalu
+/// dibatasi READER_MAX_ADDRESS_LINES baris,
+/// READER_MAX_ADDRESS_LINE_CHARS huruf per baris, dan
+/// READER_MAX_ADDRESS_CHARS huruf total dengan elipsis
+/// bila terpotong. Nilai kedua true bila ada yang
+/// dipotong.
+pub fn normalize_reader_address_text(raw: &str) -> (String, bool) {
+    let (clean, mut cut) = sanitize_reader_text(raw, 4_000, true);
+    let mut lines: Vec<String> = Vec::new();
+    for line in clean.lines() {
+        let line = line.split_whitespace().collect::<Vec<_>>().join(" ");
+        if line.is_empty() {
+            continue;
+        }
+        if lines.len() >= READER_MAX_ADDRESS_LINES {
+            cut = true;
+            break;
+        }
+        if line.chars().count() > READER_MAX_ADDRESS_LINE_CHARS {
+            cut = true;
+            let kept: String = line
+                .chars()
+                .take(READER_MAX_ADDRESS_LINE_CHARS - 1)
+                .collect();
+            lines.push(format!("{}…", kept.trim_end()));
+        } else {
+            lines.push(line);
+        }
+    }
+    let mut text = lines.join("\n");
+    if text.chars().count() > READER_MAX_ADDRESS_CHARS {
+        cut = true;
+        let kept: String = text
+            .chars()
+            .take(READER_MAX_ADDRESS_CHARS - 1)
+            .collect();
+        text = format!("{}…", kept.trim_end());
+    }
+    (text, cut)
 }
 
 /// Lipatan details yang diakui panel, divalidasi ulang di
@@ -9029,7 +9118,17 @@ pub fn reader_block_visible(block: &ReaderBlock, open_folds: &[usize]) -> bool {
 /// ke lipatan yang belum ada dibuang, jadi isi tidak
 /// pernah terjebak tertutup tanpa judul yang bisa
 /// diklik. Keadaan lipatan hidup di memori saja bersama
-/// dokumennya.
+/// dokumennya. Blok kontak address disanitasi per baris
+/// dan dibatasi jumlah baris/panjangnya di host
+/// (normalize_reader_address_text), label kepalanya
+/// buatan UI di luar isi; address di footer/nav/junk
+/// atau bersarang aneh sudah turun jadi paragraf biasa
+/// di script jadi isinya tidak hilang, dan tautan di
+/// dalam address mengikuti pola tautan mode baca yang
+/// sama (http/https berhost saja yang bisa diklik, host
+/// asli tampil, userinfo dibuang; mailto:/tel: tetap
+/// teks kontak biasa, tidak membuka aplikasi luar dan
+/// tujuannya tidak pernah dihubungi).
 /// Alasan tidak
 /// tersedia dan penanda media aktif allowlist boolean/
 /// enum pendek dari script, bukan teks bebas halaman.
@@ -9077,7 +9176,7 @@ pub fn parse_reader_payload(body: &str) -> Option<(u64, u64, ReaderDoc)> {
                 kind,
                 "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "p" | "li"
                     | "blockquote" | "qcite" | "pre" | "dt" | "dd" | "img" | "a"
-                    | "fnref" | "fn" | "summary"
+                    | "fnref" | "fn" | "summary" | "address"
             ) {
                 continue;
             }
@@ -9137,6 +9236,11 @@ pub fn parse_reader_payload(body: &str) -> Option<(u64, u64, ReaderDoc)> {
                     })
                     .to_string();
                 truncate_reader_quote_cite(&clean)
+            } else if kind == "address" {
+                // Blok kontak: baris-barisnya dipertahankan
+                // sesudah sanitasi dan batas host, label
+                // kepalanya buatan UI di luar isi.
+                normalize_reader_address_text(text_raw)
             } else if kind == "summary" {
                 // Judul lipatan: sanitasi seperti teks lain
                 // lalu batasi panjangnya di host, chevron
@@ -9261,7 +9365,9 @@ pub fn parse_reader_payload(body: &str) -> Option<(u64, u64, ReaderDoc)> {
             // tidak: atribusi yang teksnya sama persis
             // dengan kutipannya, atau sama dengan atribusi
             // kutipan lain, tetap baris sumbernya sendiri.
-            // Judul lipatan summary juga tidak, dan blok
+            // Judul lipatan summary juga tidak, blok kontak
+            // address juga tidak (dua kontak berurutan yang
+            // isinya sama tetap dua blok kontak), dan blok
             // berteks sama di jalur lipatan berbeda tidak
             // didedupe: isi lipatan tertutup yang teksnya
             // sama dengan blok tampil di luarnya tetap isi
@@ -9273,6 +9379,7 @@ pub fn parse_reader_payload(body: &str) -> Option<(u64, u64, ReaderDoc)> {
                 && kind != "dd"
                 && kind != "qcite"
                 && kind != "summary"
+                && kind != "address"
                 && doc.blocks.last().is_some_and(|b| {
                     b.text == text
                         && b.fold_path == fold_path
@@ -9388,8 +9495,8 @@ pub fn reader_link_label(text: &str, url: &str) -> String {
 /// READER_MIN_TOTAL_CHARS huruf. Isi lipatan details
 /// menghitung seperti isi biasa karena memang terekstrak
 /// dan bisa dibuka di panel; alt penanda gambar,
-/// teks tautan, atribusi kutipan, dan judul lipatan
-/// summary tidak menghitung,
+/// teks tautan, atribusi kutipan, judul lipatan
+/// summary, dan blok kontak address tidak menghitung,
 /// jadi halaman galeri/menu pendek jujur
 /// tidak tersedia.
 pub fn reader_available(doc: &ReaderDoc) -> bool {
@@ -9406,7 +9513,7 @@ pub fn reader_available(doc: &ReaderDoc) -> bool {
         .filter(|b| {
             !matches!(
                 b.kind.as_str(),
-                "img" | "a" | "fn" | "fnref" | "qcite" | "summary"
+                "img" | "a" | "fn" | "fnref" | "qcite" | "summary" | "address"
             )
         })
         .map(|b| b.text.chars().count())
@@ -9793,7 +9900,31 @@ pub fn reader_result_current(
 /// tidak ada isi yang hilang atau dipanen dobel. Isi
 /// details tertutup dibaca dari DOM yang sudah termuat
 /// sama seperti isi terbuka, elemen tersembunyi/junk/
-/// skip di dalamnya tetap dilewati. Nol proses/renderer/
+/// skip di dalamnya tetap dilewati. Blok kontak address:
+/// address artikel sederhana (teks, tautan, dan jeda
+/// baris saja, termasuk penanda inline biasa) jadi blok
+/// address dengan baris-barisnya dipertahankan dan
+/// label kepala buatan UI di panel di luar isinya;
+/// address di footer/nav/header/aside/form/dialog atau
+/// junk, address beranak blok/daftar/tabel/gambar/
+/// details/address bersarang, dan address di dalam li/
+/// blockquote/figure turun jadi paragraf biasa supaya
+/// isinya tidak hilang (teks induk li/blockquote/dt/dd
+/// tidak memuat isi address itu, jadi tidak dobel;
+/// address di dt/dd jadi paragraf sesudah daftar
+/// definisinya supaya kelompok dt/dd tidak putus).
+/// Address di dalam heading/pre/summary/figcaption/
+/// caption/baris tabel tetap rata sebagai teks wadahnya.
+/// Address di dalam details tertutup membawa jalur
+/// lipatannya seperti blok lain, jadi tidak bocor dan
+/// tidak dobel sebelum lipatannya dibuka. Tautan di
+/// dalam address mengikuti pola tautan mode baca yang
+/// sama: http/https jadi baris a sesudahnya dengan host
+/// asli (userinfo dibuang host, tujuan tidak pernah
+/// dihubungi), mailto:/tel: tidak pernah jadi baris
+/// bisa diklik dan tidak membuka aplikasi luar, teks
+/// alamat/nomornya tetap di baris kontaknya; penanda
+/// catatan di address ikut sesudahnya. Nol proses/renderer/
 /// unduhan baru dan tanpa shortcut baru; hasilnya memori
 /// saja semua tab termasuk privat/Sekali Pakai.
 /// nav/header/footer/aside/form/dialog/iframe, elemen
@@ -9884,7 +10015,7 @@ if(det.closest('figure,figcaption,pre,tr,td,th,caption,h1,h2,h3,h4,h5,h6,summary
 if(!visibleReader(det)||!visibleReader(firstSum))continue;
 if(foldPathOf(det).length>=6)continue;
 foldEls.push(det);foldIds.push(foldEls.length);}
-var els=root.querySelectorAll('h1,h2,h3,h4,h5,h6,p,li,blockquote,pre,figure,img,figcaption,caption,tr,dl,details,summary');
+var els=root.querySelectorAll('h1,h2,h3,h4,h5,h6,p,li,blockquote,pre,figure,img,figcaption,caption,tr,dl,details,summary,address');
 var linkCount=0;var currentFoldPath=[];
 function foldKey(path){return path.join(',');}
 function pushLinks(el,dlScope,direct){
@@ -9901,18 +10032,22 @@ if(a.closest('figure')&&!el.closest('figure'))continue;}
 else if(aDl&&aDl!==el&&el.contains(aDl))continue;
 var aBq=a.closest('blockquote');
 if(aBq&&aBq!==el&&el.contains(aBq))continue;
+var aAddr=a.closest('address');
+if(aAddr&&aAddr!==el&&el.contains(aAddr)&&
+!/^(summary|figcaption|caption|h[1-6])$/.test(el.tagName.toLowerCase()))continue;
 var aSkip=a.closest(skip);
-if(aSkip&&!(aSkip.tagName.toLowerCase()==='footer'&&aSkip.parentElement===el&&el.tagName.toLowerCase()==='blockquote'))continue;
+if(aSkip&&!(aSkip.tagName.toLowerCase()==='footer'&&aSkip.parentElement===el&&el.tagName.toLowerCase()==='blockquote')&&
+!(el.tagName.toLowerCase()==='address'&&aAddr===el))continue;
 var aDet=a.closest('details');
 if(aDet&&foldIdOf(aDet)&&aDet!==el&&el.contains(aDet))continue;
 var aSum=a.closest('summary');
 if(aSum&&aSum!==el&&el.contains(aSum)&&summaryEmits(aSum))continue;
 if(direct){var dn=a.parentElement;var directOk=true;
 while(dn&&dn!==el){var dnt=dn.tagName.toLowerCase();
-if(/^(p|li|ul|ol|div|section|article|blockquote|dl|dt|dd|figure|figcaption|h[1-6]|pre|tr|td|th|caption|table|details|summary)$/.test(dnt)){directOk=false;break;}
+if(/^(p|li|ul|ol|div|section|article|blockquote|dl|dt|dd|figure|figcaption|h[1-6]|pre|tr|td|th|caption|table|details|summary|address)$/.test(dnt)){directOk=false;break;}
 dn=dn.parentElement;}
 if(!directOk)continue;}
-if(inJunk(a,root)||!visibleReader(a))continue;
+if((inJunk(a,root)&&!(el.tagName.toLowerCase()==='address'&&aAddr===el))||!visibleReader(a))continue;
 blocks.push({k:'a',t:textOf(a,false).slice(0,300),u:href.slice(0,2048)});linkCount++;added++;}}
 var blocks=[];var total=0;var paras=0;var prev='';var prevFoldKey='';var trunc=false;var title='';
 var rawBlockPush=blocks.push.bind(blocks);
@@ -9961,12 +10096,14 @@ var aDet=a.closest('details');
 if(aDet&&foldIdOf(aDet)&&aDet!==el&&el.contains(aDet))continue;
 if(direct){var dn=a.parentElement;var directOk=true;
 while(dn&&dn!==el){var dnt=dn.tagName.toLowerCase();
-if(/^(p|li|ul|ol|div|section|article|blockquote|dl|dt|dd|figure|figcaption|h[1-6]|pre|tr|td|th|caption|table|details|summary)$/.test(dnt)){directOk=false;break;}
+if(/^(p|li|ul|ol|div|section|article|blockquote|dl|dt|dd|figure|figcaption|h[1-6]|pre|tr|td|th|caption|table|details|summary|address)$/.test(dnt)){directOk=false;break;}
 dn=dn.parentElement;}
 if(!directOk)continue;}
-var holder=a.closest('p,li,blockquote,h1,h2,h3,h4,h5,h6,figcaption,caption,dt,dd,summary');
+var holder=a.closest('p,li,blockquote,h1,h2,h3,h4,h5,h6,figcaption,caption,dt,dd,summary,address');
 if(holder&&holder!==el&&!(holder.tagName.toLowerCase()==='summary'&&
-!summaryEmits(holder)&&el.contains(holder)))continue;
+!summaryEmits(holder)&&el.contains(holder))&&
+!(holder.tagName.toLowerCase()==='address'&&el.contains(holder)&&
+/^(summary|figcaption|caption|h[1-6])$/.test(el.tagName.toLowerCase())))continue;
 blocks.push({k:'fnref',t:'',id:refFrags[i].slice(0,800)});}}
 var emittedNotes=[];
 function emitNote(el,frag){if(emittedNotes.indexOf(el)>=0)return true;emittedNotes.push(el);
@@ -9995,7 +10132,8 @@ if(cap.closest(skip)||inJunk(cap,root)||!visibleReader(cap))continue;
 var ct=cap.querySelector('details')?blockText(cap):textOf(cap,false);
 if(ct)out.push({el:cap,t:ct});}return out;}
 function blockText(el){var btag=el.tagName.toLowerCase();
-var extra=(btag==='li'||btag==='dt'||btag==='dd')?',blockquote,footer':'';
+var extra=(btag==='li'||btag==='dt'||btag==='dd')?',blockquote,footer,address':
+(btag==='dl'?',address':'');
 var dets=el.querySelectorAll('details');
 if(!el.querySelector('figure,figcaption,dl'+extra)&&dets.length===0)return textOf(el,false);
 var cl=el.cloneNode(true);
@@ -10029,13 +10167,62 @@ if(t||kind==='summary')blocks.push(b);prev='';return false;}
 blocks.push(b);total+=t.length;
 if(kind==='p'||kind==='li')paras++;
 prev=t;prevFoldKey=foldKey(currentFoldPath);return true;}
+var doneAddress=[];var deferredAddress=[];var dlDepth=0;
+function addressSimple(el){var all=el.querySelectorAll('*');
+if(all.length>200)return false;
+for(var i=0;i<all.length;i++){var t=all[i].tagName.toLowerCase();
+if(!/^(a|br|span|strong|em|b|i|u|s|small|sub|sup|abbr|time|code|kbd|samp|mark|wbr|data|dfn|cite|q)$/.test(t))return false;
+if(inJunk(all[i],el))return false;}
+return true;}
+function addressText(el){var parts=[];var count=0;var stop=false;
+function walk(n){for(var i=0;i<n.childNodes.length&&!stop;i++){var c=n.childNodes[i];
+if(c.nodeType===3){parts.push(c.data);continue;}
+if(c.nodeType!==1)continue;
+if(++count>10000){stop=true;trunc=true;break;}
+var t=c.tagName.toLowerCase();
+if(t==='script'||t==='style'||t==='iframe'||t==='noscript'||t==='svg'||t==='input'||t==='select'||t==='textarea')continue;
+if(c.hidden||c.getAttribute('aria-hidden')==='true')continue;
+var disp='';try{var cs=window.getComputedStyle(c);
+if(cs.display==='none'||cs.visibility==='hidden')continue;disp=cs.display||'';}catch(e){}
+if(inJunk(c,el))continue;
+if(t==='br'){parts.push('\n');continue;}
+if(t==='details'&&!c.open){var sum=c.firstElementChild;
+if(sum&&sum.tagName.toLowerCase()==='summary')walk(sum);continue;}
+var blocky=/^(p|div|li|dt|dd|tr|td|th|h[1-6]|blockquote|figure|figcaption|dl|details|summary|address|footer|header|nav|aside|section|article|form|dialog|table|ul|ol|pre|hr|button|label)$/.test(t)||
+/^(block|list-item|flex|grid|table|table-row|table-cell)$/.test(disp);
+if(blocky)parts.push('\n');
+walk(c);
+if(blocky)parts.push('\n');}}
+walk(el);
+var rawLines=parts.join('').split('\n');var lines=[];
+for(var j=0;j<rawLines.length;j++){
+var line=rawLines[j].replace(/\s+/g,' ').trim();
+if(line)lines.push(line);}
+return lines.join('\n');}
+function emitAddress(el,forceP){
+if(doneAddress.indexOf(el)>=0)return true;doneAddress.push(el);
+currentFoldPath=foldPathOf(el);
+var lines=addressText(el);if(!lines)return true;
+var simple=!forceP&&addressSimple(el);
+var t=simple?lines:lines.replace(/\n/g,' ');
+if(t.length>4000){t=t.slice(0,4000);trunc=true;}
+if(!emitTextBlock(simple?'address':'p',t))return false;
+prev='';pushLinks(el);pushFnRefs(el);prev='';return true;}
+function dlEmittable(dl){
+if(dl.closest(skip)||inJunk(dl,root))return false;
+if(dl.closest('figure,pre,tr,summary'))return false;
+if(!visibleReader(dl))return false;
+var anc=dl.parentElement;var depth=0;
+while(anc&&anc!==root){var tn=anc.tagName.toLowerCase();
+if(tn==='ul'||tn==='ol')depth++;anc=anc.parentElement;}
+return depth<=6;}
 function collectQuoteText(el,isQuote){var parts=[];var count=0;var stop=false;
 function walk(n){for(var i=0;i<n.childNodes.length&&!stop;i++){var c=n.childNodes[i];
 if(c.nodeType===3){parts.push(c.data);continue;}
 if(c.nodeType!==1)continue;
 if(++count>10000){stop=true;trunc=true;break;}
 var t=c.tagName.toLowerCase();
-if(t==='script'||t==='style'||t==='iframe'||t==='noscript'||t==='svg'||t==='button'||t==='select'||t==='textarea'||t==='input'||t==='nav'||t==='header'||t==='aside'||t==='form'||t==='dialog'||t==='footer'||t==='figure'||t==='figcaption'||t==='dl'||t==='blockquote')continue;
+if(t==='script'||t==='style'||t==='iframe'||t==='noscript'||t==='svg'||t==='button'||t==='select'||t==='textarea'||t==='input'||t==='nav'||t==='header'||t==='aside'||t==='form'||t==='dialog'||t==='footer'||t==='figure'||t==='figcaption'||t==='dl'||t==='blockquote'||t==='address')continue;
 if(t==='details'&&foldIdOf(c))continue;
 if(isQuote&&t==='cite'&&c.parentElement===el)continue;
 if(c.hidden||c.getAttribute('aria-hidden')==='true')continue;
@@ -10075,7 +10262,7 @@ blocks.push({k:'qcite',t:cite});total+=cite.length;}
 pushLinks(el,dlScope);pushFnRefs(el);return true;}
 var doneDl=[];
 function emitDlAttachments(el,dl){
-var media=el.querySelectorAll('figure,img,blockquote');
+var media=el.querySelectorAll('figure,img,blockquote,address');
 for(var i=0;i<media.length;i++){var m=media[i];var mt=m.tagName.toLowerCase();
 if(m.closest('dl')!==dl)continue;
 var mDet=m.closest('details');
@@ -10084,6 +10271,10 @@ currentFoldPath=foldPathOf(m);
 if(mt==='img'&&m.closest('figure'))continue;
 if(mt==='blockquote'){if(m.closest('figure'))continue;
 if(!emitQuote(m,dl))return false;continue;}
+if(mt==='address'){
+if(m.closest('figcaption,caption,pre,tr,td,th,summary,h1,h2,h3,h4,h5,h6'))continue;
+if(!visibleReader(m))continue;
+deferredAddress.push(m);continue;}
 if(blocks.length>=1500){trunc=true;return false;}
 if(mt==='figure'){var fimgs=ownImgs(m);var fcaps=ownCaptions(m);var fparts=[];
 for(var fi=0;fi<fcaps.length;fi++)fparts.push(fcaps[fi].t);
@@ -10113,7 +10304,13 @@ if(ndDet&&foldIdOf(ndDet)&&el.contains(ndDet))continue;
 if(nd.closest(skip)||inJunk(nd,root)||!visibleReader(nd))continue;
 if(!emitDl(nd))return false;}
 return true;}
-function emitDl(dl){
+function emitDl(dl){dlDepth++;
+var ok=emitDlInner(dl);dlDepth--;
+if(dlDepth===0){var def=deferredAddress;deferredAddress=[];
+if(ok){for(var di2=0;di2<def.length;di2++){
+if(!emitAddress(def[di2],true)){ok=false;break;}}}}
+return ok;}
+function emitDlInner(dl){
 doneDl.push(dl);currentFoldPath=foldPathOf(dl);
 var items=[];var kids=dl.children;
 for(var i=0;i<kids.length;i++){var k=kids[i];var kt=k.tagName.toLowerCase();
@@ -10129,7 +10326,7 @@ for(var n2=0;n2<noteEls.length;n2++){
 if(noteEls[n2]===it||noteEls[n2].contains(it)){noteIdx=n2;break;}}
 if(noteIdx>=0){entries.push({el:it,kind:'fn',t:'',note:noteIdx});continue;}
 var t=blockText(it);
-if(!t&&!it.querySelector('dl,figure,img,blockquote'))continue;
+if(!t&&!it.querySelector('dl,figure,img,blockquote,address'))continue;
 entries.push({el:it,kind:t?it.tagName.toLowerCase():'p',t:t,note:-1});}
 if(entries.length===0){
 var ft2=blockText(dl);
@@ -10180,6 +10377,28 @@ for(var j2=0;j2<els.length;j2++){if(++scanned>25000){trunc=true;break;}
 if(blocks.length>=1500){trunc=true;break;}
 var el=els[j2];var tag=el.tagName.toLowerCase();
 currentFoldPath=foldPathOf(el);
+if(tag==='address'){
+if(el.parentElement&&el.parentElement.closest('address'))continue;
+if(!visibleReader(el))continue;
+var addrNote=-1;for(var ani=0;ani<noteEls.length;ani++){
+if(noteEls[ani]===el||noteEls[ani].contains(el)){addrNote=ani;break;}}
+if(addrNote>=0){
+if(!emitNote(noteEls[addrNote],noteFrags[addrNote]))break;continue;}
+if(el.closest('pre,h1,h2,h3,h4,h5,h6,summary,figcaption,caption,tr,td,th'))continue;
+var ancDlA=el.parentElement?el.parentElement.closest('dl'):null;
+if(ancDlA&&root.contains(ancDlA)){
+var betweenFoldA=false;var bnA=el.parentElement;
+while(bnA&&bnA!==ancDlA){
+if(bnA.tagName.toLowerCase()==='details'&&foldIdOf(bnA)){betweenFoldA=true;break;}
+bnA=bnA.parentElement;}
+if(!betweenFoldA){
+if(el.closest('dt,dd')&&dlEmittable(ancDlA))continue;
+if(!emitAddress(el,true))break;continue;}}
+var forceAddrP=!!el.closest(skip)||inJunk(el,root)||
+!!el.closest('li,blockquote,figure');
+if(!emitAddress(el,forceAddrP))break;
+continue;}
+if(tag!=='img'&&el.closest('address'))continue;
 if(el.closest(skip)||inJunk(el,root))continue;
 var ownerNote=-1;for(var oni=0;oni<noteEls.length;oni++){
 if(noteEls[oni]===el||noteEls[oni].contains(el)){ownerNote=oni;break;}}
@@ -18318,6 +18537,136 @@ mod tests {
         // halaman tidak diubah buat membuka lipatan:
         // atribut open details tidak pernah disetel script
         for terlarang in [".open=true", ".open = true", "setAttribute('open'"] {
+            assert!(!script.contains(terlarang), "{terlarang}");
+        }
+    }
+
+    #[test]
+    fn mode_baca_address_blok_kontak_baris_dan_label() {
+        // Address sederhana jadi blok kontak: baris-baris
+        // dipertahankan, baris kosong dan indentasi halaman
+        // dibuang, bidi/kontrol dibuang host, label kepala
+        // buatan UI di luar isi. Tautan http/https di
+        // dalamnya baris a sesudahnya dengan host asli dan
+        // userinfo dibuang; mailto/tel tidak pernah jadi
+        // tautan bisa diklik (teksnya tetap di kontak).
+        let body = format!(
+            "{{\"cmd\":\"reader\",\"id\":7,\"token\":42,\"title\":\"Judul\",\"blocks\":[\
+             {{\"k\":\"p\",\"t\":\"Pembuka artikel.\"}},\
+             {{\"k\":\"address\",\"t\":{}}},\
+             {{\"k\":\"a\",\"t\":\"situs contoh\",\"u\":\"https://user:secret@contoh.id/kontak\"}},\
+             {{\"k\":\"address\",\"t\":{}}}]}}",
+            serde_json::to_string(
+                "  Redaksi Contoh\u{202e}\u{0007}\n\n  Jalan Merdeka 1  \nKota Contoh\nredaksi@contoh.id"
+            )
+            .unwrap(),
+            serde_json::to_string(
+                "Redaksi Contoh\nJalan Merdeka 1\nKota Contoh\nredaksi@contoh.id"
+            )
+            .unwrap()
+        );
+        let (_, _, doc) = parse_reader_payload(&body).unwrap();
+        let kinds: Vec<&str> =
+            doc.blocks.iter().map(|b| b.kind.as_str()).collect();
+        // dua blok kontak berteks sama tidak didedupe
+        assert_eq!(kinds, ["p", "address", "a", "address"]);
+        assert_eq!(
+            doc.blocks[1].text,
+            "Redaksi Contoh\nJalan Merdeka 1\nKota Contoh\nredaksi@contoh.id"
+        );
+        assert_eq!(doc.blocks[1].text, doc.blocks[3].text);
+        assert_eq!(doc.blocks[2].url, "https://contoh.id/kontak");
+        assert_eq!(reader_address_label(false), "Kontak");
+        assert_eq!(reader_address_label(true), "Contact");
+        // mailto/tel dan skema lain bukan tautan mode baca
+        assert!(reader_link_url("mailto:redaksi@contoh.id").is_none());
+        assert!(reader_link_url("tel:+62215550100").is_none());
+        // batas baris, per baris, dan total di host
+        let banyak_baris = (1..=20)
+            .map(|i| format!("Baris kontak {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let (teks, potong) = normalize_reader_address_text(&banyak_baris);
+        assert!(potong);
+        assert_eq!(teks.lines().count(), READER_MAX_ADDRESS_LINES);
+        let (teks, potong) =
+            normalize_reader_address_text(&"x".repeat(2_000));
+        assert!(potong);
+        assert!(teks.chars().count() <= READER_MAX_ADDRESS_CHARS);
+        assert!(teks.ends_with('…'));
+        let (teks, potong) = normalize_reader_address_text(
+            &format!("{}\n{}", "a".repeat(400), "b".repeat(400)),
+        );
+        assert!(potong);
+        for line in teks.lines() {
+            assert!(line.chars().count() <= READER_MAX_ADDRESS_LINE_CHARS);
+        }
+        // blok kontak tidak menghitung ambang ketersediaan
+        let doc_kontak_saja = ReaderDoc {
+            blocks: vec![
+                ReaderBlock {
+                    kind: "address".into(),
+                    text: "x".repeat(500),
+                    ..Default::default()
+                },
+                ReaderBlock {
+                    kind: "address".into(),
+                    text: "y".repeat(500),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        assert!(!reader_available(&doc_kontak_saja));
+        // address di lipatan tertutup tidak tampil sebelum
+        // dibuka, tampil di posisinya sesudah dibuka
+        let body = "{\"cmd\":\"reader\",\"id\":7,\"token\":42,\"title\":\"Judul\",\"blocks\":[\
+            {\"k\":\"summary\",\"t\":\"Kontak redaksi\",\"fid\":1},\
+            {\"k\":\"address\",\"t\":\"Redaksi Contoh\\nKota Contoh\",\"f\":[1]},\
+            {\"k\":\"a\",\"t\":\"situs\",\"u\":\"https://contoh.id/\",\"f\":[1]}]}";
+        let (_, _, doc) = parse_reader_payload(body).unwrap();
+        assert_eq!(doc.blocks[1].kind, "address");
+        assert_eq!(doc.blocks[1].fold_path, [1]);
+        assert!(!reader_block_visible(&doc.blocks[1], &[]));
+        assert!(!reader_block_visible(&doc.blocks[2], &[]));
+        assert!(reader_block_visible(&doc.blocks[1], &[1]));
+        assert!(reader_block_visible(&doc.blocks[2], &[1]));
+        // blok kontak di antara dt/dd tidak memutus kelompok
+        let (_, _, doc) = parse_reader_payload(&reader_payload(&[
+            ("dt", "Redaksi"),
+            ("address", "Jalan Merdeka 1\nKota Contoh"),
+            ("dd", "Alamat redaksi contoh."),
+        ]))
+        .unwrap();
+        let kinds: Vec<&str> =
+            doc.blocks.iter().map(|b| b.kind.as_str()).collect();
+        assert_eq!(kinds, ["dt", "address", "dd"]);
+    }
+
+    #[test]
+    fn mode_baca_address_script_sederhana_dan_turun_paragraf() {
+        // Script ekstraksi: address ikut dipindai, yang
+        // sederhana jadi blok kontak berbaris, yang di
+        // footer/nav/junk atau bersarang aneh turun
+        // paragraf biasa, address dt/dd ditunda sesudah
+        // daftarnya, dan tidak ada penanganan mailto/tel
+        // sebagai tautan bisa diklik.
+        let script = reader_extract_script(7, 42);
+        for wajib in [
+            "details,summary,address",
+            "addressSimple",
+            "addressText",
+            "emitAddress",
+            "doneAddress",
+            "deferredAddress",
+            "dlEmittable",
+            "forceAddrP",
+            "closest('li,blockquote,figure')",
+            "simple?'address':'p'",
+        ] {
+            assert!(script.contains(wajib), "{wajib}");
+        }
+        for terlarang in ["mailto", "tel:"] {
             assert!(!script.contains(terlarang), "{terlarang}");
         }
     }
