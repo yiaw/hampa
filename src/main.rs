@@ -9338,6 +9338,44 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                                 },
                                 kind_at("math", depth),
                             ));
+                        } else if b.kind == "video" || b.kind == "audio" {
+                            // Penanda media berdiri sendiri:
+                            // label kecil buatan UI jujur
+                            // tidak dimuat di barisnya
+                            // sendiri di atas teks
+                            // pendampingnya, menjorok sebaris
+                            // kolom dengan garis kiri yang
+                            // sama. Tanpa tombol putar,
+                            // poster, atau pemutar semu, dan
+                            // barisnya tidak pernah jadi
+                            // area klik, jadi kliknya tidak
+                            // diam-diam memuat media dari
+                            // sumber luar.
+                            rows.push((
+                                reader_media_placeholder_label(
+                                    &b.kind, en,
+                                )
+                                .into(),
+                                kind_at("mediahead", depth),
+                            ));
+                            if !b.text.is_empty() {
+                                rows.push((
+                                    b.text.clone(),
+                                    kind_at("media", depth),
+                                ));
+                            }
+                        } else if b.kind == "mediaextra" {
+                            // Ringkasan kelebihan blok media
+                            // di atas batas host: label
+                            // jumlah buatan UI saja, tidak
+                            // bisa diklik dan tidak memuat
+                            // sumber media tambahannya.
+                            rows.push((
+                                reader_media_extra_label(
+                                    b.image_count, en,
+                                ),
+                                kind_at("mediahead", depth),
+                            ));
                         } else if b.kind == "table" {
                             // Tabel data sederhana satu blok
                             // utuh: caption isi halaman di
