@@ -94,6 +94,11 @@ pub enum Action {
     /// gulir panel kembali ke atas/daftar isi (Uzume),
     /// tanpa tombol atau shortcut baru.
     ReaderScrollTop,
+    /// Tombol "Salin" kepala panel mode baca, tepat di
+    /// kiri tombol simpan: salin artikel yang sedang
+    /// tampil ke clipboard. Tanpa shortcut baru; main
+    /// yang menilai artikelnya ada atau tidak.
+    ReaderCopyText,
     /// Tombol "Simpan teks" kepala panel mode baca:
     /// simpan artikel yang sedang tampil sebagai berkas
     /// teks lewat dialog simpan native. Tanpa shortcut
@@ -248,12 +253,12 @@ pub struct Snap {
     /// baris heading tujuannya) buat penanda bagian aktif
     /// mengikuti gulir. Kosong di panel lain. Memori saja.
     pub reader_toc_targets: Vec<(usize, usize)>,
-    /// Artikel mode baca sedang tampil dan bisa disimpan
-    /// sebagai teks: tombol "Simpan teks" kepala panel
-    /// hanya dilukis dan bisa diklik saat true, jadi
-    /// keadaan membaca/tidak tersedia tidak menjanjikan
-    /// berkas yang belum ada isinya.
-    pub reader_save: bool,
+    /// Artikel mode baca sedang tampil dan bisa disalin
+    /// atau disimpan sebagai teks: tombol "Salin" dan
+    /// "Simpan teks" kepala panel hanya dilukis dan bisa
+    /// diklik saat true, jadi keadaan membaca/tidak
+    /// tersedia tidak menjanjikan isi yang belum ada.
+    pub reader_text_actions: bool,
     /// Baris panel cari tab yang disorot panah atas/bawah;
     /// None di panel lain atau hasil kosong. Main yang
     /// memetakannya dari TabId yang disorot.
@@ -388,7 +393,7 @@ impl Default for Snap {
             panel_title: String::new(),
             panel_rows: Vec::new(),
             reader_toc_targets: Vec::new(),
-            reader_save: false,
+            reader_text_actions: false,
             panel_highlight: None,
             downloads_active: 0,
             scale: 1.0,
@@ -1838,26 +1843,37 @@ fn reader_active_toc_row(
 /// ada HTML yang digambar. Gulir maksimum hasil ukur
 /// disimpan buat roda mouse/tombol gulir.
 /// Rect kepala panel mode baca satu sumber buat lukisan
-/// dan klik: judul kiri (klik balik ke atas), tombol
-/// "Simpan teks" hanya saat artikelnya ada, dan tombol
-/// Tutup kanan 88x44. Jendela terlalu sempit buat tiga
-/// area sekaligus menyembunyikan tombol simpan daripada
-/// menumpuknya di atas judul/tombol tutup.
-fn reader_header_rects(w: i32, scale: f64, save: bool) -> (RECT, Option<RECT>, RECT) {
+/// dan klik: judul kiri (klik balik ke atas), lalu di
+/// kanan berurutan tombol "Salin", tombol "Simpan teks",
+/// dan tombol Tutup 88x44 (Bixia). Salin dan Simpan
+/// hanya saat artikelnya ada. Panel sempit judulnya
+/// yang menyusut sampai habis; tombol-tombolnya tidak
+/// hilang dan tidak bergeser dari tepi kanan.
+fn reader_header_rects(
+    w: i32,
+    scale: f64,
+    actions: bool,
+) -> (RECT, Option<RECT>, Option<RECT>, RECT) {
     let close_r = RECT { left: w - s(scale, 112), top: s(scale, CHROME_H) + s(scale, 8), right: w - s(scale, 24), bottom: s(scale, CHROME_H) + s(scale, 52) };
-    let save_r = (save && w >= s(scale, 460)).then(|| RECT {
+    let save_r = actions.then(|| RECT {
         left: w - s(scale, 240),
         top: s(scale, CHROME_H) + s(scale, 8),
         right: w - s(scale, 120),
         bottom: s(scale, CHROME_H) + s(scale, 52),
     });
-    let title_right = if save_r.is_some() {
-        w - s(scale, 256)
+    let copy_r = actions.then(|| RECT {
+        left: w - s(scale, 320),
+        top: s(scale, CHROME_H) + s(scale, 8),
+        right: w - s(scale, 248),
+        bottom: s(scale, CHROME_H) + s(scale, 52),
+    });
+    let title_right = if actions {
+        w - s(scale, 336)
     } else {
         w - s(scale, 128)
     };
-    let title_r = RECT { left: s(scale, 24), top: s(scale, CHROME_H) + s(scale, 12), right: title_right, bottom: s(scale, CHROME_H) + s(scale, 48) };
-    (title_r, save_r, close_r)
+    let title_r = RECT { left: s(scale, 24), top: s(scale, CHROME_H) + s(scale, 12), right: title_right.max(s(scale, 24)), bottom: s(scale, CHROME_H) + s(scale, 48) };
+    (title_r, copy_r, save_r, close_r)
 }
 
 unsafe fn paint_reader(hdc: HDC, w: i32, h: i32, sh: &Shared, p: &Palette) {
@@ -1865,9 +1881,12 @@ unsafe fn paint_reader(hdc: HDC, w: i32, h: i32, sh: &Shared, p: &Palette) {
     let scale = snap.scale;
     let area = RECT { left: 0, top: s(scale, CHROME_H), right: w, bottom: h };
     fill(hdc, &area, p.bg2);
-    let (title_r, save_r, close_r) =
-        reader_header_rects(w, scale, snap.reader_save);
+    let (title_r, copy_r, save_r, close_r) =
+        reader_header_rects(w, scale, snap.reader_text_actions);
     text(hdc, &title_r, &snap.panel_title, p.fg, DT_SINGLELINE | DT_VCENTER);
+    if let Some(copy_r) = copy_r {
+        text(hdc, &copy_r, if snap.lang_en { "Copy" } else { "Salin" }, p.accent, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
+    }
     if let Some(save_r) = save_r {
         text(hdc, &save_r, if snap.lang_en { "Save text" } else { "Simpan teks" }, p.accent, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
     }
@@ -3072,7 +3091,7 @@ unsafe fn on_click(hwnd: HWND, x: i32, y: i32) {
         // Tombol Tutup mode baca area kliknya 88x44 sesuai
         // lukisannya; panel lain tetap tombol × lama.
         let close_r = if snap.panel == Panel::Reader {
-            reader_header_rects(w, scale, snap.reader_save).2
+            reader_header_rects(w, scale, snap.reader_text_actions).3
         } else {
             RECT { left: w - s(scale, 64), top: s(scale, CHROME_H) + s(scale, 12), right: w - s(scale, 24), bottom: s(scale, CHROME_H) + s(scale, 48) }
         };
@@ -3101,12 +3120,20 @@ unsafe fn on_click(hwnd: HWND, x: i32, y: i32) {
         }
         if snap.panel == Panel::Reader {
             // Kepala panel rect-nya sama persis dengan
-            // lukisannya: tombol Simpan teks (hanya saat
-            // artikelnya ada) membuka dialog simpan di
-            // main, judul kiri atas balik ke atas/daftar
-            // isi.
-            let (title_r, save_r, _) =
-                reader_header_rects(w, scale, snap.reader_save);
+            // lukisannya: tombol Salin dan Simpan teks
+            // (hanya saat artikelnya ada) bekerja di main,
+            // judul kiri atas balik ke atas/daftar isi.
+            // Klik tombol lukisan ini tidak memindahkan
+            // fokus ke mana pun, jadi sesudah menyalin
+            // fokus tetap di panel yang sama (Idun).
+            let (title_r, copy_r, save_r, _) =
+                reader_header_rects(w, scale, snap.reader_text_actions);
+            if let Some(copy_r) = copy_r {
+                if in_rect(&copy_r, x, y) {
+                    push_action(Action::ReaderCopyText);
+                    return;
+                }
+            }
             if let Some(save_r) = save_r {
                 if in_rect(&save_r, x, y) {
                     push_action(Action::ReaderSaveText);

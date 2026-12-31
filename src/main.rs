@@ -11337,11 +11337,11 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
                 } else {
                     Vec::new()
                 },
-                // Tombol Simpan teks kepala panel mode baca
-                // hanya saat artikelnya benar-benar tampil;
-                // keadaan membaca/tidak tersedia tidak
-                // menjanjikan berkas.
-                reader_save: self.panel == Panel::Reader
+                // Tombol Salin dan Simpan teks kepala panel
+                // mode baca hanya saat artikelnya benar-
+                // benar tampil; keadaan membaca/tidak
+                // tersedia tidak menjanjikan isi.
+                reader_text_actions: self.panel == Panel::Reader
                     && !self.reader_unavailable
                     && self.reader_doc.is_some(),
                 panel_highlight: if self.panel == Panel::Tabs {
@@ -11648,6 +11648,64 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
                 );
             }
         }
+
+        /// Klik tombol "Salin" kepala panel mode baca:
+        /// artikel yang sedang tampil disalin ke
+        /// clipboard Windows lewat jalur in-process yang
+        /// sama dengan salin alamat, dari blok yang sudah
+        /// ada di memori panel saja, nol proses/renderer/
+        /// fetch baru. Formatnya sama persis berkas .txt
+        /// tanpa baris tanggal simpan, CRLF tanpa BOM.
+        /// Tab privat dan sekali pakai boleh menyalin
+        /// atas klik eksplisit ini, dengan flag privat
+        /// yang sama seperti salin alamat supaya isi
+        /// tidak masuk riwayat/cloud clipboard; isi tidak
+        /// dicatat ke riwayat, sesi, log, atau disk.
+        /// Artikel kosong dan isi di atas batas 4 MiB
+        /// ditolak jujur tanpa menimpa clipboard lama,
+        /// gagal clipboard juga bunyi jujur, dan toast
+        /// "Artikel tersalin" hanya sesudah clipboard
+        /// benar-benar tertulis. Panel tetap terbuka apa
+        /// pun hasilnya.
+        fn copy_reader_text(&mut self) {
+            let en = self.store.settings.lang == "en";
+            if self.panel != Panel::Reader || self.reader_unavailable {
+                return;
+            }
+            let Some(doc) = &self.reader_doc else {
+                native::show_toast(
+                    self.hwnd,
+                    &reader_copy_status_label(en, "empty"),
+                );
+                return;
+            };
+            match reader_article_clipboard_text(doc, &self.reader_url, en) {
+                ReaderCopyText::Empty => native::show_toast(
+                    self.hwnd,
+                    &reader_copy_status_label(en, "empty"),
+                ),
+                ReaderCopyText::TooLarge => native::show_toast(
+                    self.hwnd,
+                    &reader_copy_status_label(en, "toolarge"),
+                ),
+                ReaderCopyText::Text(text) => {
+                    let outcome = if native::copy_to_clipboard(
+                        self.hwnd,
+                        &text,
+                        self.active_is_private(),
+                    ) {
+                        "copied"
+                    } else {
+                        "failed"
+                    };
+                    native::show_toast(
+                        self.hwnd,
+                        &reader_copy_status_label(en, outcome),
+                    );
+                }
+            }
+        }
+
         /// Klik tombol "Simpan teks" kepala panel mode
         /// baca: artikel yang sedang tampil disimpan
         /// sebagai berkas teks .txt lewat dialog simpan
@@ -13262,6 +13320,7 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
                     native::scroll_reader_to_row(app.hwnd, 0);
                 }
             }
+            Action::ReaderCopyText => app.copy_reader_text(),
             Action::ReaderSaveText => app.save_reader_text_dialog(),
             Action::ImportBookmarks => app.import_bookmarks_dialog(),
             Action::InstallExtension => app.install_extension_dialog(),

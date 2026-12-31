@@ -12098,12 +12098,14 @@ pub fn reader_image_label_count(text: &str, count: usize, en: bool) -> String {
     }
 }
 
-/// Batas ukuran berkas teks artikel mode baca. Blok
-/// ekstraksi sendiri sudah dibatasi host (total huruf,
-/// jumlah tautan, panjang alamat), jadi batas ini hanya
-/// pagar terakhir: isi di atasnya dipotong di batas
-/// karakter dengan penanda terpotong yang jujur, bukan
-/// ditulis setengah diam-diam (Sigyn).
+/// Batas ukuran berkas teks dan salinan clipboard
+/// artikel mode baca. Blok ekstraksi sendiri sudah
+/// dibatasi host (total huruf, jumlah tautan, panjang
+/// alamat), jadi batas ini hanya pagar terakhir: berkas
+/// di atasnya dipotong di batas karakter dengan penanda
+/// terpotong yang jujur, bukan ditulis setengah
+/// diam-diam (Sigyn), sedangkan salinan clipboard di
+/// atasnya ditolak utuh tanpa menimpa clipboard lama.
 pub const READER_TEXT_MAX_BYTES: usize = 4 * 1024 * 1024;
 
 /// Baris tanggal simpan kepala berkas teks artikel,
@@ -12222,6 +12224,24 @@ fn reader_article_text_capped(
     saved_label: &str,
     en: bool,
     max_bytes: usize,
+) -> Option<String> {
+    reader_article_text_inner(doc, source_url, saved_label, en, max_bytes, true)
+}
+
+/// Satu serialisasi bersama berkas teks dan clipboard
+/// (Daikoku): isinya sama persis, yang beda hanya baris
+/// tanggal simpan yang dikosongkan pemanggil clipboard
+/// dan perlakuan batas ukuran. Berkas memotong isi di
+/// atas batas dengan penanda jujur; clipboard menolak
+/// utuh (truncate_over_cap false) supaya tempelan tidak
+/// pernah setengah artikel tanpa user tahu.
+fn reader_article_text_inner(
+    doc: &ReaderDoc,
+    source_url: &str,
+    saved_label: &str,
+    en: bool,
+    max_bytes: usize,
+    truncate_over_cap: bool,
 ) -> Option<String> {
     let notes = reader_notes(doc);
     let mut in_notes = vec![false; doc.blocks.len()];
@@ -12440,7 +12460,7 @@ fn reader_article_text_capped(
         }
     }
     out.push('\n');
-    if out.len() > max_bytes {
+    if truncate_over_cap && out.len() > max_bytes {
         let note = format!("\n\n{}\n", reader_truncated_label(en));
         let mut cut = max_bytes.saturating_sub(note.len());
         while cut > 0 && !out.is_char_boundary(cut) {
@@ -12462,10 +12482,30 @@ fn reader_article_text_capped(
 /// CRLF/CR lama dinormalkan dulu, jadi tidak ada
 /// CRCRLF (Eir).
 pub fn reader_text_file_content(text: &str) -> String {
+    let mut out = String::from('\u{feff}');
+    out.push_str(&reader_text_crlf(text));
+    out
+}
+
+/// Bentuk clipboard teks artikel: CRLF sama seperti
+/// berkas, tapi TANPA BOM (Eir). Clipboard Windows
+/// membawa teks Unicode (CF_UNICODETEXT), jadi BOM
+/// tidak dibutuhkan buat membaca huruf non-ASCII dan
+/// justru mengotori awal tempelan di aplikasi tujuan.
+/// BOM yang kebetulan ada di awal teks dibuang, bukan
+/// dipertahankan.
+pub fn reader_clipboard_content(text: &str) -> String {
+    reader_text_crlf(text)
+}
+
+/// Normalisasi akhir baris bersama berkas dan
+/// clipboard: BOM awal dibuang, CRLF/CR lama jadi LF
+/// dulu baru CRLF semua, jadi tidak ada CRCRLF, dan
+/// akhir teks selalu tepat satu CRLF.
+fn reader_text_crlf(text: &str) -> String {
     let text = text.trim_start_matches('\u{feff}');
     let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
     let mut out = String::with_capacity(normalized.len() + 16);
-    out.push('\u{feff}');
     for c in normalized.chars() {
         if c == '\n' {
             out.push_str("\r\n");
@@ -12477,6 +12517,76 @@ pub fn reader_text_file_content(text: &str) -> String {
         out.push_str("\r\n");
     }
     out
+}
+
+/// Hasil menyiapkan salinan clipboard artikel mode
+/// baca. Empty dan TooLarge tidak boleh menyentuh
+/// clipboard sama sekali: clipboard lama user tidak
+/// ditimpa artikel kosong atau ditolak (Idun).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReaderCopyText {
+    Empty,
+    TooLarge,
+    Text(String),
+}
+
+/// Isi clipboard artikel mode baca dari blok yang sudah
+/// ada di memori panel: format sama persis berkas .txt
+/// dari serialisasi bersama yang sama, kecuali baris
+/// "Disimpan:" dihilangkan karena salinan bukan berkas
+/// bertanggal (Fengbo) — judul, baris Sumber tanpa
+/// userinfo, isi blok, catatan kaki, dan daftar Tautan
+/// bernomor dedupe tetap sama (Daikoku). Akhir baris
+/// CRLF tanpa BOM (Eir). Di atas READER_TEXT_MAX_BYTES
+/// ditolak utuh, bukan dipotong diam-diam.
+pub fn reader_article_clipboard_text(
+    doc: &ReaderDoc,
+    source_url: &str,
+    en: bool,
+) -> ReaderCopyText {
+    reader_article_clipboard_text_capped(
+        doc,
+        source_url,
+        en,
+        READER_TEXT_MAX_BYTES,
+    )
+}
+
+fn reader_article_clipboard_text_capped(
+    doc: &ReaderDoc,
+    source_url: &str,
+    en: bool,
+    max_bytes: usize,
+) -> ReaderCopyText {
+    let Some(text) =
+        reader_article_text_inner(doc, source_url, "", en, max_bytes, false)
+    else {
+        return ReaderCopyText::Empty;
+    };
+    let text = reader_clipboard_content(&text);
+    if text.len() > max_bytes {
+        ReaderCopyText::TooLarge
+    } else {
+        ReaderCopyText::Text(text)
+    }
+}
+
+/// Label toast jujur hasil salin artikel dua bahasa,
+/// pola reader_text_status_label. "copied" hanya
+/// sesudah clipboard benar-benar tertulis (Idun);
+/// kosong, terlalu besar, dan gagal clipboard masing-
+/// masing bunyi apa adanya dan tidak mengaku tersalin.
+pub fn reader_copy_status_label(en: bool, outcome: &str) -> String {
+    match (en, outcome) {
+        (true, "copied") => "Article copied".into(),
+        (false, "copied") => "Artikel tersalin".into(),
+        (true, "empty") => "There is no article text to copy yet.".into(),
+        (false, "empty") => "Belum ada teks artikel yang bisa disalin.".into(),
+        (true, "toolarge") => "The article is too large to copy.".into(),
+        (false, "toolarge") => "Artikel terlalu besar untuk disalin.".into(),
+        (true, _) => "Could not copy the article.".into(),
+        (false, _) => "Gagal menyalin artikel.".into(),
+    }
 }
 
 /// Label toast jujur hasil simpan artikel teks dua
@@ -23248,6 +23358,148 @@ mod tests {
         assert_eq!(
             reader_text_status_label(false, "failed", ""),
             "Gagal menyimpan artikel."
+        );
+    }
+
+    #[test]
+    fn mode_baca_salin_artikel_format_crlf_tanpa_bom_dan_kosong() {
+        // Salinan clipboard formatnya sama persis berkas
+        // .txt dari serialisasi bersama yang sama, kecuali
+        // baris Disimpan dihilangkan (Fengbo/Daikoku):
+        // judul, Sumber tanpa userinfo, isi blok, tautan
+        // bernomor dedupe + daftar Tautan akhir, catatan
+        // kaki. Akhir baris CRLF tanpa BOM (Eir).
+        let blok = |kind: &str, text: &str| ReaderBlock {
+            kind: kind.to_string(),
+            text: text.to_string(),
+            ..Default::default()
+        };
+        let mut tautan = blok("a", "Situs contoh");
+        tautan.url = "https://contoh.id/artikel".to_string();
+        let mut tautan_sama = blok("a", "Contoh lagi");
+        tautan_sama.url = "https://contoh.id/artikel".to_string();
+        let mut penanda = blok("fnref", "");
+        penanda.note_id = "catatan-1".to_string();
+        let mut isi_catatan = blok("fn", "Isi catatan kaki.");
+        isi_catatan.note_id = "catatan-1".to_string();
+        let doc = ReaderDoc {
+            title: "Judul Artikel".to_string(),
+            blocks: vec![
+                blok("h1", "Judul Artikel"),
+                blok("p", "Paragraf pertama."),
+                tautan,
+                penanda,
+                blok("p", "Paragraf penutup."),
+                tautan_sama,
+                isi_catatan,
+            ],
+            truncated: false,
+            unavailable: ReaderUnavailable::NoArticle,
+            media_active: false,
+        };
+        let ReaderCopyText::Text(salinan) = reader_article_clipboard_text(
+            &doc,
+            "https://user:rahasia@contoh.id/artikel-utama",
+            false,
+        ) else {
+            panic!("artikel berisi harus menghasilkan teks salinan");
+        };
+        assert_eq!(
+            salinan,
+            "Judul Artikel\r\n\
+             Sumber: https://contoh.id/artikel-utama\r\n\
+             ----------------------------------------\r\n\r\n\
+             Paragraf pertama.\r\n\r\n\
+             Situs contoh [1]\r\n\r\n\
+             [Catatan 1]\r\n\r\n\
+             Paragraf penutup.\r\n\r\n\
+             Contoh lagi [1]\r\n\r\n\
+             Catatan (1)\r\n\
+             1. Isi catatan kaki.\r\n\r\n\
+             Tautan\r\n\
+             1. https://contoh.id/artikel\r\n"
+        );
+        assert!(!salinan.contains("Disimpan:"));
+        assert!(!salinan.contains("rahasia"));
+        // Tanpa BOM dan tanpa LF telanjang/CRCRLF.
+        assert!(!salinan.starts_with('\u{feff}'));
+        assert_ne!(salinan.as_bytes()[..3], [0xEF, 0xBB, 0xBF]);
+        assert!(!salinan.contains("\r\r\n"));
+        assert!(salinan
+            .match_indices('\n')
+            .all(|(i, _)| i > 0 && salinan.as_bytes()[i - 1] == b'\r'));
+        // Satu serialisasi bersama: salinan persis teks
+        // berkas tanpa baris tanggal, di-CRLF-kan.
+        let berkas_tanpa_tanggal = reader_article_text(
+            &doc,
+            "https://user:rahasia@contoh.id/artikel-utama",
+            "",
+            false,
+        )
+        .unwrap();
+        assert_eq!(salinan, reader_clipboard_content(&berkas_tanpa_tanggal));
+        // BOM lama dibuang, CRLF lama tidak jadi CRCRLF.
+        assert_eq!(
+            reader_clipboard_content("\u{feff}Satu\r\nDua\rTiga"),
+            "Satu\r\nDua\r\nTiga\r\n"
+        );
+        // Artikel kosong dan yang isinya hanya tautan
+        // tidak menyalin apa-apa (Idun).
+        assert_eq!(
+            reader_article_clipboard_text(
+                &ReaderDoc::default(),
+                "https://contoh.id/",
+                false
+            ),
+            ReaderCopyText::Empty
+        );
+        let mut hanya_tautan = ReaderDoc::default();
+        let mut tautan = blok("a", "Situs");
+        tautan.url = "https://contoh.id/".to_string();
+        hanya_tautan.blocks.push(tautan);
+        assert_eq!(
+            reader_article_clipboard_text(
+                &hanya_tautan,
+                "https://contoh.id/",
+                false
+            ),
+            ReaderCopyText::Empty
+        );
+        // Di atas batas ditolak utuh, bukan dipotong;
+        // tepat di batas masih boleh.
+        assert_eq!(
+            reader_article_clipboard_text_capped(
+                &doc,
+                "https://user:rahasia@contoh.id/artikel-utama",
+                false,
+                salinan.len() - 1
+            ),
+            ReaderCopyText::TooLarge
+        );
+        assert!(matches!(
+            reader_article_clipboard_text_capped(
+                &doc,
+                "https://user:rahasia@contoh.id/artikel-utama",
+                false,
+                salinan.len()
+            ),
+            ReaderCopyText::Text(_)
+        ));
+        // Toast sukses persis sesudah tertulis; kosong,
+        // terlalu besar, dan gagal tidak mengaku tersalin.
+        assert_eq!(reader_copy_status_label(false, "copied"), "Artikel tersalin");
+        assert_eq!(reader_copy_status_label(true, "copied"), "Article copied");
+        assert_eq!(
+            reader_copy_status_label(false, "empty"),
+            "Belum ada teks artikel yang bisa disalin."
+        );
+        assert_eq!(
+            reader_copy_status_label(true, "toolarge"),
+            "The article is too large to copy."
+        );
+        assert_eq!(
+            reader_copy_status_label(false, "failed"),
+            "Gagal menyalin artikel."
         );
     }
 

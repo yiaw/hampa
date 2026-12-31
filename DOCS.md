@@ -83,7 +83,8 @@ design, not a current benchmark.
   saved URL instead of staying black, and background tabs rebuild
   when activated. Repeated crashes stop auto-recovering and offer
   Ctrl+R.
-- Reader mode (including saving the article as a plain-text file),
+- Reader mode (including saving the article as a plain-text file
+  or copying it to the clipboard),
   picture-in-picture, print to PDF, screenshot, QR code for the
   current address, copy clean/Markdown links with tracking
   parameters removed.
