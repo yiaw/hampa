@@ -2836,8 +2836,11 @@ fn meta_down() -> bool {
     unsafe { GetKeyState(VK_LWIN as i32) < 0 || GetKeyState(VK_RWIN as i32) < 0 }
 }
 
-fn shortcut_for(vk: u32) -> Option<&'static str> {
+fn shortcut_for(vk: u32, lparam: LPARAM) -> Option<&'static str> {
     let (ctrl, shift) = (ctrl_down(), shift_down());
+    // Bit 30 lParam WM_KEYDOWN/WM_SYSKEYDOWN: keadaan
+    // tombol sebelumnya, alias repeat karena tombol ditahan.
+    let repeat = (lparam >> 30) & 1 == 1;
     // Alt+Left/Alt+Right mundur/maju riwayat tab aktif,
     // modifier persis Alt (Ctrl+Alt/AltGr dan Alt+Shift
     // tidak). Dipanggil dari chrome native saja; editor teks
@@ -2868,6 +2871,14 @@ fn shortcut_for(vk: u32) -> Option<&'static str> {
     // (Athena 27 Des 16.01), kombinasi itu punya sistem.
     // Ctrl+Alt/Meta+U juga bukan lihat sumber, persis Ctrl+U.
     if (vk == 0x21 || vk == 0x22 || vk == 0x55) && (alt_down() || meta_down()) {
+        return None;
+    }
+    // Ctrl+T/W/L polos persis tanpa Alt/Meta dan tanpa
+    // repeat, sama seperti shortcut JS halaman: AltGr
+    // terbaca Ctrl+Alt (karakter khusus), menahan tombol
+    // tidak membuka/menutup tab beruntun. Ctrl+Shift+T/L
+    // (buka lagi/lipat grup) tidak berubah.
+    if matches!(vk, 0x54 | 0x57 | 0x4C) && !shift && (alt_down() || meta_down() || repeat) {
         return None;
     }
     match (vk, shift) {
@@ -3191,7 +3202,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             // WM_KEYDOWN. Hanya Alt+Left/Alt+Right yang diambil
             // (riwayat); Alt lain (Alt+F4, Alt+Space, dst)
             // diteruskan apa adanya ke proc lama.
-            if let Some(action @ ("back" | "forward")) = shortcut_for(wparam as u32) {
+            if let Some(action @ ("back" | "forward")) = shortcut_for(wparam as u32, lparam) {
                 push_action(Action::Shortcut(action.to_string()));
                 return 0;
             }
@@ -3238,7 +3249,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     }
                 }
             }
-            if let Some(action) = shortcut_for(wparam as u32) {
+            if let Some(action) = shortcut_for(wparam as u32, lparam) {
                 push_action(Action::Shortcut(action.to_string()));
                 return 0;
             }
@@ -3586,7 +3597,7 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
                             return 0;
                         }
                         _ => {
-                            if let Some(action) = shortcut_for(wparam as u32) {
+                            if let Some(action) = shortcut_for(wparam as u32, lparam) {
                                 if action == "pasteGo" {
                                     // Editor fokus (kolom alamat,
                                     // ganti nama grup, kolom

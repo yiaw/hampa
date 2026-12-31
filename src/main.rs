@@ -832,6 +832,11 @@ mod app {
         if v == 0 { 1 } else { v }
     }
 
+    /// Shortcut halaman. Ctrl+T/W/L persis tanpa Alt/Meta
+    /// dan tanpa repeat: AltGr di layout Windows terbaca
+    /// Ctrl+Alt (karakter khusus, bukan perintah tab), dan
+    /// menahan tombol tidak boleh membuka/menutup tab
+    /// beruntun. Jalur native shortcut_for sama persis.
     fn shortcut_script(id: u64, token: u64) -> String {
         format!(
             r#"(function(){{if(window.__hampaKeys)return;window.__hampaKeys=1;
@@ -842,9 +847,9 @@ else if(e.ctrlKey&&e.shiftKey&&k==='e')c='newSekaliPakai';else if(e.ctrlKey&&e.s
 else if(e.ctrlKey&&e.shiftKey&&k==='t')c='reopen';else if(e.ctrlKey&&e.shiftKey&&k==='c'&&!sel)c='copyAddress';else if(e.ctrlKey&&e.shiftKey&&k==='v'&&!ed)c='pasteGo';else if(e.ctrlKey&&!e.shiftKey&&!e.altKey&&!e.metaKey&&k==='u'&&!ed)c='viewSource';else if(e.ctrlKey&&e.shiftKey&&k==='k')c='duplicate';else if(e.ctrlKey&&e.shiftKey&&k==='o')c='bookmarks';else if(e.ctrlKey&&e.shiftKey&&k==='d')c='bookmarkAll';else if(e.ctrlKey&&e.shiftKey&&k==='p')c='pin';else if(e.ctrlKey&&e.shiftKey&&k==='g')c='newGroup';else if(e.ctrlKey&&e.shiftKey&&k==='l')c='toggleCollapse';else if(e.ctrlKey&&e.shiftKey&&k==='pageup')c='moveLeft';else if(e.ctrlKey&&e.shiftKey&&k==='pagedown')c='moveRight';
 else if(e.ctrlKey&&!e.shiftKey&&!e.altKey&&!e.metaKey&&k==='pageup')c='cyclePrev';else if(e.ctrlKey&&!e.shiftKey&&!e.altKey&&!e.metaKey&&k==='pagedown')c='cycle';
 else if(e.ctrlKey&&e.shiftKey&&k==='r')c='hardReload';else if(e.ctrlKey&&k==='r')c='reload';else if(k==='f5')c=e.ctrlKey?'hardReload':'reload';
-else if(e.ctrlKey&&k==='t')c='new';else if(e.ctrlKey&&k==='w')c='close';
+else if(e.ctrlKey&&!e.altKey&&!e.metaKey&&!e.repeat&&k==='t')c='new';else if(e.ctrlKey&&!e.altKey&&!e.metaKey&&!e.repeat&&k==='w')c='close';
 else if(e.ctrlKey&&k==='tab')c=e.shiftKey?'cyclePrev':'cycle';
-else if(e.ctrlKey&&k==='l')c='addr';else if(e.ctrlKey&&k==='d')c='bookmark';
+else if(e.ctrlKey&&!e.altKey&&!e.metaKey&&!e.repeat&&k==='l')c='addr';else if(e.ctrlKey&&k==='d')c='bookmark';
 else if(e.ctrlKey&&k==='h')c='history';else if(e.ctrlKey&&k==='j')c='downloads';
 else if(e.ctrlKey&&k==='f')c='find';else if(e.ctrlKey&&k==='p')c='print';else if(e.ctrlKey&&k==='m')c='mute';
 else if(e.ctrlKey&&!e.shiftKey&&!e.altKey&&!e.metaKey&&k>='1'&&k<='9')c='jump'+k;

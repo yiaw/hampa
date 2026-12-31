@@ -198,14 +198,21 @@ pub fn select_orphan_disposable_folders(entries: &[OrphanDisposableEntry]) -> Ve
 }
 
 /// URL terjemahan halaman lewat Google Translate (auto -> bahasa UI).
+/// Alamat yang dikirim ke Google dibersihkan dulu dari
+/// parameter rahasia (strip_sensitive_params) dan userinfo,
+/// supaya token/sandi di URL tab aktif tidak ikut terkirim
+/// ke pihak ketiga; halaman hasil terjemahan mungkin perlu
+/// masuk ulang bila aslinya bergantung token itu.
 pub fn translate_url(url: &str, lang: &str) -> Option<String> {
     if !(url.starts_with("http://") || url.starts_with("https://")) {
         return None;
     }
     let tl = if lang == "en" { "en" } else { "id" };
+    let (clean, _) = strip_sensitive_params(url);
+    let clean = strip_address_userinfo(&clean);
     Some(format!(
         "https://translate.google.com/translate?sl=auto&tl={tl}&u={}",
-        url_encode(url)
+        url_encode(&clean)
     ))
 }
 
@@ -5589,8 +5596,11 @@ fn fragment_is_query_like(fragment: &str) -> bool {
 /// Alamat bersih buat menu "Salin alamat bersih", tautan
 /// Markdown, dan QR: satu inti dan satu daftar pelacak
 /// yang sama persis buat semua menu (forseti), URL
-/// http/https tab aktif tanpa parameter pelacak, beserta
-/// jumlah parameter yang dibuang. Kerja di string mentah
+/// http/https tab aktif tanpa parameter pelacak dan
+/// tanpa parameter rahasia (SENSITIVE_PARAMS di bawah,
+/// dibuang strip_sensitive_params termasuk dari fragment
+/// rute SPA), beserta jumlah parameter yang dibuang
+/// gabungan keduanya. Kerja di string mentah
 /// (hermod): query dipisah '&', nama dikenali sebelum '='
 /// harfiah pertama sesudah decode persen tepat satu kali
 /// khusus nama (urd), segmen lain dipertahankan persis
@@ -5609,19 +5619,48 @@ fn fragment_is_query_like(fragment: &str) -> bool {
 /// disk/log (skadi), nol proses/renderer/fetch baru.
 /// Parameter query/fragment yang nilainya rahasia dan
 /// tidak boleh ikut tersimpan ke riwayat/bookmark/sesi/
-/// ekspor: token akses, kunci API, kata sandi, rahasia
-/// klien. Daftar sempit dan persis nama, parameter lain
-/// (termasuk code OAuth sekali pakai yang sudah hangus
-/// dan sid biasa) dipertahankan apa adanya.
+/// ekspor, terbagikan lewat salinan bersih/Markdown/QR,
+/// atau terkirim ke layanan terjemahan: token akses,
+/// kunci API, kata sandi, rahasia klien, kode OAuth/OTP,
+/// id sesi, tanda tangan URL bertanda tangan. Daftar
+/// persis nama (bukan awalan bebas), jadi parameter umum
+/// sah seperti id/q/page/ref tidak ikut dibuang; nama
+/// generik yang masuk daftar (code, key, sid, sig, auth)
+/// memang lazim membawa kredensial sekali pakai/sesi,
+/// dan membuangnya dari salinan/simpanan hanya membuat
+/// tautan hasil perlu masuk ulang, bukan membocorkan.
 const SENSITIVE_PARAMS: &[&str] = &[
     "token", "access_token", "refresh_token", "id_token", "auth_token",
-    "session_token", "api_key", "apikey", "api-key", "password", "passwd",
-    "secret", "client_secret", "private_key", "authorization",
+    "session_token", "reset_token", "api_key", "apikey", "api-key",
+    "password", "passwd", "secret", "client_secret", "private_key",
+    "authorization", "code", "sid", "session", "session_id",
+    "signature", "sig", "key", "auth", "jwt", "otp",
 ];
 
-/// Buang parameter rahasia dari query dan fragment
-/// query-like. Mengembalikan alamat bersih dan jumlah
-/// yang dibuang; tanpa yang dibuang alamat persis sama.
+/// Segmen ini parameter rahasia? Nama mentah sebelum '='
+/// harfiah pertama di-decode persen tepat satu kali lalu
+/// dicocokkan utuh tanpa peka huruf (sama seperti nama
+/// pelacak), jadi access%5Ftoken dan token%3Dabc ikut
+/// dikenali; decode ganda tidak.
+fn is_sensitive_param(raw_name: &str) -> bool {
+    let name = decode_param_name_once(raw_name);
+    let known = |n: &[u8]| SENSITIVE_PARAMS.iter().any(|s| s.as_bytes() == n);
+    known(&name)
+        || match name.iter().position(|&b| b == b'=') {
+            Some(eq) => known(&name[..eq]),
+            None => false,
+        }
+}
+
+/// Buang parameter rahasia dari query dan fragment.
+/// Fragment berbentuk rute SPA "#/rute?token=x&b=1" ikut
+/// dibersihkan parameter sesudah '?' pertamanya (rute
+/// dipertahankan), beda dari pelacak yang di rute SPA
+/// sengaja tidak disentuh: token tidak boleh terbagikan
+/// walau bersembunyi di fragment. Fragment biasa tanpa
+/// '='/'?' dipertahankan persis. Mengembalikan alamat
+/// bersih dan jumlah yang dibuang; tanpa yang dibuang
+/// alamat persis sama, segmen lain urutan/encoding utuh.
 pub fn strip_sensitive_params(url: &str) -> (String, usize) {
     let (before_fragment, fragment) = match url.find('#') {
         Some(i) => (&url[..i], Some(&url[i + 1..])),
@@ -5631,46 +5670,67 @@ pub fn strip_sensitive_params(url: &str) -> (String, usize) {
         Some(q) => (&before_fragment[..q], Some(&before_fragment[q + 1..])),
         None => (before_fragment, None),
     };
-    let mut removed = 0usize;
-    let clean = |segments: &str, removed: &mut usize| -> Vec<String> {
+    fn clean<'a>(segments: &'a str, removed: &mut usize) -> Vec<&'a str> {
         segments
             .split('&')
             .filter(|seg| {
-                let name = seg.split('=').next().unwrap_or("").to_ascii_lowercase();
-                let sensitive = SENSITIVE_PARAMS.contains(&name.as_str());
+                let name = seg.split('=').next().unwrap_or("");
+                let sensitive = is_sensitive_param(name);
                 if sensitive {
                     *removed += 1;
                 }
                 !sensitive
             })
-            .map(|seg| seg.to_string())
             .collect()
-    };
-    let clean_query = query.map(|q| clean(q, &mut removed));
-    let clean_fragment = fragment.map(|f| {
-        if f.contains('=') {
-            clean(f, &mut removed)
+    }
+    let mut removed = 0usize;
+    // None = buang penanda '?'/'#' sekalian karena semua
+    // segmennya rahasia; Some("") = penanda asli kosong
+    // yang dipertahankan apa adanya.
+    let clean_query: Option<Option<String>> = query.map(|q| {
+        let kept = clean(q, &mut removed);
+        (!kept.is_empty()).then(|| kept.join("&"))
+    });
+    let clean_fragment: Option<Option<String>> = fragment.map(|f| {
+        if let Some(q) = f.find('?') {
+            let (route, params) = (&f[..q], &f[q + 1..]);
+            let kept = clean(params, &mut removed);
+            if kept.is_empty() {
+                (!route.is_empty()).then(|| route.to_string())
+            } else {
+                Some(format!("{route}?{}", kept.join("&")))
+            }
+        } else if f.contains('=') {
+            let kept = clean(f, &mut removed);
+            (!kept.is_empty()).then(|| kept.join("&"))
         } else {
-            vec![f.to_string()]
+            Some(f.to_string())
         }
     });
     if removed == 0 {
         return (url.to_string(), 0);
     }
     let mut out = base.to_string();
-    if let Some(kept) = clean_query.filter(|k| k.iter().any(|x| !x.is_empty())) {
+    if let Some(Some(kept)) = clean_query {
         out.push('?');
-        out.push_str(&kept.join("&"));
+        out.push_str(&kept);
     }
-    if let Some(kept) = clean_fragment.filter(|k| k.iter().any(|x| !x.is_empty())) {
+    if let Some(Some(kept)) = clean_fragment {
         out.push('#');
-        out.push_str(&kept.join("&"));
+        out.push_str(&kept);
     }
     (out, removed)
 }
 
 pub fn clean_address(url: &str) -> Option<(String, usize)> {
     let host = clean_address_host(url)?;
+    // Permukaan berbagi (salin bersih/Markdown/QR) tidak
+    // boleh membawa parameter rahasia: buang dulu lewat
+    // strip_sensitive_params yang sama dengan penyimpanan
+    // dan terjemahan, baru pelacak dibersihkan di bawah.
+    // Jumlah dibuang yang dilaporkan gabungan keduanya.
+    let (stripped, sensitive_removed) = strip_sensitive_params(url);
+    let url = stripped.as_str();
     let share_host = CLEAN_ADDRESS_SHARE_HOSTS
         .iter()
         .any(|known| host == *known || host.ends_with(&format!(".{known}")));
@@ -5682,7 +5742,7 @@ pub fn clean_address(url: &str) -> Option<(String, usize)> {
         Some(q) => (&before_fragment[..q], Some(&before_fragment[q + 1..])),
         None => (before_fragment, None),
     };
-    let mut removed = 0usize;
+    let mut removed = sensitive_removed;
     let clean_query = query.map(|query| {
         let (kept, gone) = clean_param_segments(query, share_host);
         removed += gone;
@@ -5732,16 +5792,17 @@ pub fn clean_address_state(url: &str) -> &'static str {
 }
 
 /// Toast sesudah menyalin alamat bersih (frigg): menyebut
-/// jumlah parameter pelacak yang dibuang, atau jujur
-/// bilang tidak ada yang dibuang bila alamat sudah bersih.
+/// jumlah parameter pelacak/rahasia yang dibuang, atau
+/// jujur bilang tidak ada yang dibuang bila alamat sudah
+/// bersih.
 pub fn clean_address_toast(removed: usize, en: bool) -> String {
     match (en, removed) {
-        (true, 0) => "Address copied, no tracking parameters".into(),
-        (false, 0) => "Alamat tersalin, tidak ada parameter pelacak".into(),
-        (true, 1) => "Clean address copied, 1 tracking parameter removed".into(),
-        (false, 1) => "Alamat bersih tersalin, 1 parameter pelacak dibuang".into(),
-        (true, n) => format!("Clean address copied, {n} tracking parameters removed"),
-        (false, n) => format!("Alamat bersih tersalin, {n} parameter pelacak dibuang"),
+        (true, 0) => "Address copied, no tracking/sensitive parameters".into(),
+        (false, 0) => "Alamat tersalin, tidak ada parameter pelacak/rahasia".into(),
+        (true, 1) => "Clean address copied, 1 tracking/sensitive parameter removed".into(),
+        (false, 1) => "Alamat bersih tersalin, 1 parameter pelacak/rahasia dibuang".into(),
+        (true, n) => format!("Clean address copied, {n} tracking/sensitive parameters removed"),
+        (false, n) => format!("Alamat bersih tersalin, {n} parameter pelacak/rahasia dibuang"),
     }
 }
 
@@ -16500,6 +16561,17 @@ mod tests {
         assert_eq!(s.profile, "Utama");
         assert!(translate_url("https://example.com/a?b=1", "id").unwrap().contains("tl=id"));
         assert!(translate_url("hampa://beranda", "id").is_none());
+        // parameter rahasia + userinfo tidak ikut terkirim
+        // ke Google, parameter biasa tetap dibawa
+        let t = translate_url(
+            "https://nama:sandi@example.com/a?b=1&access_token=RAHASIA&code=C#/rute?otp=123456",
+            "id",
+        )
+        .unwrap();
+        assert!(!t.contains("RAHASIA"), "{t}");
+        assert!(!t.contains("123456"), "{t}");
+        assert!(!t.contains("sandi"), "{t}");
+        assert!(t.contains("b%3D1"), "{t}");
         assert!(Settings::default().browser_args().contains("--disable-extensions"));
         let s2 = Settings { extensions: true, ..Default::default() };
         assert!(!s2.browser_args().contains("--disable-extensions"));
@@ -19138,8 +19210,66 @@ mod tests {
         // toast menyebut jumlah yang dibuang, dua bahasa
         assert!(clean_address_toast(0, false).contains("tidak ada"));
         assert!(clean_address_toast(3, false).contains('3'));
-        assert!(clean_address_toast(1, true).contains("1 tracking parameter removed"));
-        assert!(clean_address_toast(2, true).contains("2 tracking parameters removed"));
+        assert!(clean_address_toast(1, true).contains("1 tracking/sensitive parameter removed"));
+        assert!(clean_address_toast(2, true).contains("2 tracking/sensitive parameters removed"));
+    }
+    #[test]
+    fn salin_alamat_bersih_buang_parameter_rahasia() {
+        // rahasia di query + fragment query-like dibuang
+        // bersama pelacak, jumlahnya gabungan, sisanya utuh
+        assert_eq!(
+            clean_address(
+                "https://contoh.id/a?id=7&access_token=RAHASIA&utm_source=x&code=abc&sid=s1#token=T&bab=2"
+            ),
+            Some(("https://contoh.id/a?id=7#bab=2".to_string(), 5))
+        );
+        // daftar rahasia yang diperluas semua dibuang;
+        // parameter umum sah (id/q/page/ref/lang) tetap
+        assert_eq!(
+            clean_address(
+                "https://contoh.id/a?code=1&sid=2&session=3&session_id=4&signature=5&sig=6&reset_token=7&key=8&auth=9&jwt=10&otp=11&id=12&q=kopi&page=2&ref=teman&lang=id"
+            ),
+            Some((
+                "https://contoh.id/a?id=12&q=kopi&page=2&ref=teman&lang=id".to_string(),
+                11
+            ))
+        );
+        // nama mirip tapi bukan persis daftar dipertahankan
+        for url in [
+            "https://contoh.id/a?tokenizer=1&monkey=2&keyboard=3&codex=4&authentic=5",
+            "https://contoh.id/a?access%255Ftoken=RAHASIA&b=1",
+        ] {
+            assert_eq!(clean_address(url), Some((url.to_string(), 0)), "{url}");
+        }
+        // nama ter-encode sekali + huruf besar tetap dikenali
+        assert_eq!(
+            clean_address("https://contoh.id/a?access%5Ftoken=X&TOKEN=Y&b=1"),
+            Some(("https://contoh.id/a?b=1".to_string(), 2))
+        );
+        // token di fragment rute SPA ikut dibuang walau
+        // pelacak di rute yang sama sengaja dipertahankan
+        assert_eq!(
+            clean_address("https://contoh.id/app#/rute?token=RAHASIA&b=1"),
+            Some(("https://contoh.id/app#/rute?b=1".to_string(), 1))
+        );
+        assert_eq!(
+            clean_address("https://contoh.id/app#/rute?access_token=RAHASIA"),
+            Some(("https://contoh.id/app#/rute".to_string(), 1))
+        );
+        // userinfo + token: dua-duanya tidak terbagikan
+        assert_eq!(
+            clean_address("https://nama:sandi@contoh.id/a?token=RAHASIA"),
+            Some(("https://contoh.id/a".to_string(), 1))
+        );
+        // Markdown dan QR memakai inti yang sama: tanpa token
+        assert_eq!(
+            markdown_link_text("Judul", "https://contoh.id/a?token=RAHASIA&id=7"),
+            Some("[Judul](https://contoh.id/a?id=7)".to_string())
+        );
+        assert_eq!(
+            qr_address("https://contoh.id/a?otp=123456&id=7"),
+            Some("https://contoh.id/a?id=7".to_string())
+        );
     }
     #[test]
     fn salin_tautan_markdown_judul_dan_alamat_bersih() {
@@ -25916,5 +26046,15 @@ mod tests {
         assert_eq!(n, 3);
         let (u2, n2) = strip_sensitive_params("https://contoh.id/a?x=1#judul");
         assert_eq!((u2.as_str(), n2), ("https://contoh.id/a?x=1#judul", 0));
+        // nama baru daftar rahasia + fragment rute SPA +
+        // nama ter-encode sekali; parameter umum sah utuh
+        let (u3, n3) = strip_sensitive_params(
+            "https://contoh.id/app?code=C&sid=S&otp=1&id=7#/rute?jwt=J&access%5Ftoken=T&b=1",
+        );
+        assert_eq!(u3, "https://contoh.id/app?id=7#/rute?b=1");
+        assert_eq!(n3, 5);
+        // semua segmen rahasia: tidak ada '?'/'#' menggantung
+        let (u4, n4) = strip_sensitive_params("https://contoh.id/a?key=K#sig=S");
+        assert_eq!((u4.as_str(), n4), ("https://contoh.id/a", 2));
     }
 }
