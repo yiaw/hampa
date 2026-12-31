@@ -2321,6 +2321,12 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
         /// tanpa host barisnya tampil nonaktif dan tidak
         /// masuk peta klik ini.
         site_info_copy_host_row: Option<usize>,
+        /// Baris "Salin origin" render terakhir panel
+        /// Info situs, tepat sesudah baris "Salin host";
+        /// hanya terisi bila halaman punya origin
+        /// http/https sah, selain itu tampil nonaktif
+        /// beralasan dan tidak masuk peta klik ini.
+        site_info_copy_origin_row: Option<usize>,
         /// Jenis izin yang baru dicabut dari panel Info
         /// situs ini: barisnya tetap tampil berlabel
         /// "Tanya dulu" di panel yang sama, urutan jenis
@@ -5205,6 +5211,7 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
             self.site_info_perm_rows.clear();
             self.site_info_revoke_all_row = None;
             self.site_info_copy_host_row = None;
+            self.site_info_copy_origin_row = None;
             self.site_info_revoked.clear();
         }
 
@@ -5298,19 +5305,24 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
         /// CookieManager host lalu memuat ulang daftar).
         /// Baris "Salin host" menyalin host asli hasil
         /// parse saja (logic::copy_host_value, port
-        /// nonbawaan ikut) lewat jalur clipboard
-        /// in-process yang sama dengan salin alamat,
-        /// termasuk tab privat/sekali pakai atas klik
-        /// eksplisit ini; nilai dihitung dari URL panel
-        /// yang sama dengan yang tampil, dan baris basi
+        /// nonbawaan ikut) dan baris "Salin origin"
+        /// sesudahnya menyalin skema://host[:port
+        /// nonbawaan] saja (logic::copy_origin_value,
+        /// host IDN bentuk kanonis punycode), keduanya
+        /// lewat jalur clipboard in-process yang sama
+        /// dengan salin alamat, termasuk tab
+        /// privat/sekali pakai atas klik eksplisit ini;
+        /// nilai dihitung dari URL panel yang sama
+        /// dengan yang tampil, dan baris basi
         /// (tab/URL/jenis sudah berubah) tidak menyalin
-        /// host lama. Toast menyebut host persis yang
-        /// tersalin, kegagalan dilaporkan jujur. Nol
-        /// proses/renderer baru, tanpa shortcut tab baru.
-        /// Baris lain tidak navigasi dan tidak menyalin
-        /// apa pun.
+        /// nilai lama. Toast menyebut nilai persis yang
+        /// tersalin, kegagalan dilaporkan jujur tanpa
+        /// mengklaim tersalin. Nol proses/renderer baru,
+        /// tanpa shortcut tab baru. Baris lain tidak
+        /// navigasi dan tidak menyalin apa pun.
         fn click_site_info_row(&mut self, row: usize) {
-            if self.site_info_copy_host_row == Some(row) {
+            let copy_origin = self.site_info_copy_origin_row == Some(row);
+            if copy_origin || self.site_info_copy_host_row == Some(row) {
                 let en = self.store.settings.lang == "en";
                 let current = self
                     .site_info_tab
@@ -5321,20 +5333,30 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
                 {
                     return;
                 }
-                let Some(value) = copy_host_value(&self.site_info_url)
-                else {
+                let value = if copy_origin {
+                    copy_origin_value(&self.site_info_url)
+                } else {
+                    copy_host_value(&self.site_info_url)
+                };
+                let Some(value) = value else {
                     return;
                 };
                 let private = self.site_info_kind != Kind::Normal;
                 if native::copy_to_clipboard(self.hwnd, &value, private) {
-                    native::show_toast(
-                        self.hwnd,
-                        &copy_host_toast(&value, en),
-                    );
+                    let toast = if copy_origin {
+                        copy_origin_toast(&value, en)
+                    } else {
+                        copy_host_toast(&value, en)
+                    };
+                    native::show_toast(self.hwnd, &toast);
                 } else {
                     native::show_toast(
                         self.hwnd,
-                        copy_host_failure_toast(en),
+                        if copy_origin {
+                            copy_origin_failure_toast(en)
+                        } else {
+                            copy_host_failure_toast(en)
+                        },
                     );
                 }
                 return;
@@ -10441,6 +10463,7 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
                     self.site_info_perm_rows.clear();
                     self.site_info_revoke_all_row = None;
                     self.site_info_copy_host_row = None;
+                    self.site_info_copy_origin_row = None;
                     let url = self.site_info_url.clone();
                     let cert_error = self
                         .site_info_tab
@@ -10522,6 +10545,23 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
                     }
                     rows.push(copy_host_row(
                         copy_host.as_deref(),
+                        en,
+                        self.site_info_kind != Kind::Normal,
+                    ));
+                    // Baris "Salin origin" tepat sesudah
+                    // "Salin host": judul menyebut persis
+                    // skema://host[:port nonbawaan] yang
+                    // disalin (host IDN kanonis punycode,
+                    // tanpa userinfo/path/query/fragment);
+                    // halaman tanpa origin http/https
+                    // barisnya tampil nonaktif beralasan
+                    // dan tidak masuk peta klik.
+                    let copy_origin = copy_origin_value(&url);
+                    if copy_origin.is_some() {
+                        self.site_info_copy_origin_row = Some(rows.len());
+                    }
+                    rows.push(copy_origin_row(
+                        copy_origin.as_deref(),
                         en,
                         self.site_info_kind != Kind::Normal,
                     ));
@@ -12111,6 +12151,7 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
             site_info_perm_rows: Vec::new(),
             site_info_revoke_all_row: None,
             site_info_copy_host_row: None,
+            site_info_copy_origin_row: None,
             site_info_revoked: Vec::new(),
             qr_tab: None,
             qr_address: String::new(),

@@ -15208,6 +15208,138 @@ pub fn copy_host_failure_toast(en: bool) -> &'static str {
     }
 }
 
+/// Nilai persis baris "Salin origin" panel Info situs:
+/// `skema://host[:port nonbawaan]` saja, tanpa userinfo,
+/// path, query, atau fragment, jadi kredensial mirip
+/// domain dan token di URL tidak pernah ikut tersalin.
+/// Hanya http/https berhost sah; file/data/about/blob/
+/// beranda/skema lain/host atau port tidak sah None,
+/// barisnya nonaktif beralasan dan clipboard tidak
+/// diubah (origin di dalam blob: tidak pernah diambil).
+/// IPv6 tetap berkurung siku, port bawaan skema dibuang.
+///
+/// Host IDN disalin bentuk kanonis ASCII/punycode-nya,
+/// bukan Unicode apa adanya: huruf homograf (mis. "а"
+/// Kiril di depan "pple") tampak seperti host Latin
+/// tepercaya padahal origin-nya beda, jadi yang masuk
+/// clipboard wajib identitas sebenarnya (fengbo, sigyn).
+/// Konversinya memakai encoder RFC 3492 + validasi label
+/// yang sama dengan kanonisasi host address bar, bukan
+/// konversi karangan; label ASCII (termasuk garis bawah)
+/// dipertahankan apa adanya, label xn-- wajib lolos
+/// decode + encode ulang persis. Host IDN/xn-- yang
+/// gagal kanonisasi tidak disalin sama sekali (None),
+/// bukan jatuh ke bentuk Unicode yang menipu. Hasil
+/// akhir tetap divalidasi site_origin yang ketat, jadi
+/// origin yang disalin konsisten dengan kunci origin
+/// izin/zoom. Murni membaca URL di memori: nol proses,
+/// renderer, atau fetch baru.
+pub fn copy_origin_value(url: &str) -> Option<String> {
+    let info = site_security_info(url, None);
+    let host = info.host?;
+    let host = if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        let mut labels = Vec::new();
+        for label in host.split('.') {
+            if label.is_ascii()
+                && !label
+                    .get(..4)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("xn--"))
+            {
+                labels.push(label.to_string());
+            } else {
+                labels.push(canonicalize_label(label)?);
+            }
+        }
+        labels.join(".")
+    };
+    let origin = match info.port {
+        Some(p) => format!("{}://{host}:{p}", info.scheme),
+        None => format!("{}://{host}", info.scheme),
+    };
+    // Validasi ketat yang sama dengan kunci origin lain:
+    // host angka bertitik tidak sah, label kepanjangan,
+    // dan sejenisnya bukan origin yang boleh disalin.
+    (site_origin(&origin).as_deref() == Some(origin.as_str()))
+        .then_some(origin)
+}
+
+/// Judul + rincian baris "Salin origin": judul menyebut
+/// persis nilai yang akan disalin (bixia), rincian
+/// menyebut alamat dasar saja tanpa userinfo/path/
+/// query/fragment dan, di tab privat/sekali pakai,
+/// bahwa clipboard sistem tetap bisa dibaca aplikasi
+/// lain walau penyalinannya in-process. Tanpa origin
+/// baris tetap tampil nonaktif beralasan, bukan hilang
+/// diam-diam atau menyalin origin basi. Menyalin origin
+/// bukan bukti situs aman/resmi/tepercaya, jadi label
+/// tidak pernah mengklaim itu.
+pub fn copy_origin_row(
+    value: Option<&str>,
+    en: bool,
+    private: bool,
+) -> (String, String) {
+    match value {
+        Some(value) => {
+            let mut detail = if en {
+                "Only the site's base address \u{2014} no userinfo, path, query, or fragment. Click to copy."
+                    .to_string()
+            } else {
+                "Alamat dasar situs saja \u{2014} tanpa userinfo, path, query, atau fragment. Klik untuk menyalin."
+                    .to_string()
+            };
+            if private {
+                detail.push_str(if en {
+                    " Other apps can still read the current clipboard."
+                } else {
+                    " Aplikasi lain tetap dapat membaca clipboard saat ini."
+                });
+            }
+            (
+                if en {
+                    format!("Copy origin: {value}")
+                } else {
+                    format!("Salin origin: {value}")
+                },
+                detail,
+            )
+        }
+        None => (
+            if en {
+                "Copy origin".into()
+            } else {
+                "Salin origin".into()
+            },
+            if en {
+                "Origin is not available for this page.".into()
+            } else {
+                "Origin tidak tersedia untuk halaman ini.".into()
+            },
+        ),
+    }
+}
+
+/// Toast sesudah origin benar-benar masuk clipboard:
+/// menyebut origin persis yang tersalin (eir), tanpa
+/// klaim situs aman/tepercaya.
+pub fn copy_origin_toast(value: &str, en: bool) -> String {
+    if en {
+        format!("Origin copied: {value}")
+    } else {
+        format!("Origin tersalin: {value}")
+    }
+}
+
+/// Toast gagal salin origin, tanpa memuat alamat.
+pub fn copy_origin_failure_toast(en: bool) -> &'static str {
+    if en {
+        "Failed to copy origin"
+    } else {
+        "Gagal menyalin origin"
+    }
+}
+
 /// Keadaan ikon keamanan bilah alamat dari klasifikasi
 /// yang sama dengan panel Info situs: gembok hanya buat
 /// HTTPS tanpa error sertifikat host, peringatan buat
@@ -26047,6 +26179,142 @@ mod tests {
             "No host is available for this page."
         );
         assert_eq!(copy_host_failure_toast(false), "Gagal menyalin host");
+    }
+
+    #[test]
+    fn salin_origin_panel_info_situs() {
+        // Userinfo menipu + port bawaan + token: yang
+        // tersalin origin host asli saja, persis.
+        assert_eq!(
+            copy_origin_value(
+                "https://bank.example:443@evil.example/login?token=x"
+            )
+            .as_deref(),
+            Some("https://evil.example")
+        );
+        // Port nonbawaan dipertahankan; judul baris dan
+        // toast menyebut persis nilai yang disalin
+        // (bixia, eir), rincian menyebut alamat dasar
+        // saja dan yang tidak ikut.
+        let value =
+            copy_origin_value("https://user:sandi@contoh.id:8443/a?b=1#c")
+                .unwrap();
+        assert_eq!(value, "https://contoh.id:8443");
+        let (title, detail) = copy_origin_row(Some(&value), false, false);
+        assert_eq!(title, "Salin origin: https://contoh.id:8443");
+        assert!(
+            detail.contains(
+                "Alamat dasar situs saja \u{2014} tanpa userinfo, path, query, atau fragment"
+            ),
+            "{detail}"
+        );
+        assert!(!detail.contains("clipboard"), "{detail}");
+        assert_eq!(
+            copy_origin_toast(&value, false),
+            "Origin tersalin: https://contoh.id:8443"
+        );
+        assert_eq!(
+            copy_origin_toast(&value, true),
+            "Origin copied: https://contoh.id:8443"
+        );
+        assert_eq!(
+            copy_origin_row(Some(&value), true, false).0,
+            "Copy origin: https://contoh.id:8443"
+        );
+        // Tab privat: rincian jujur clipboard sistem bisa
+        // dibaca aplikasi lain.
+        let (_, detail) = copy_origin_row(Some(&value), false, true);
+        assert!(detail.contains("dapat membaca clipboard"), "{detail}");
+        // Port bawaan dibuang, port bukan bawaan skemanya
+        // dipertahankan; skema/host huruf besar
+        // dinormalkan; konsisten dengan site_origin.
+        for (url, want) in [
+            ("http://example.com:80/x", "http://example.com"),
+            ("https://example.com:443/x", "https://example.com"),
+            ("http://example.com:443/x", "http://example.com:443"),
+            ("HTTPS://Example.COM/a?b=1#c", "https://example.com"),
+            ("http://localhost:8080/x", "http://localhost:8080"),
+        ] {
+            assert_eq!(copy_origin_value(url).as_deref(), Some(want), "{url}");
+            assert_eq!(site_origin(url).as_deref(), Some(want), "{url}");
+        }
+        // IPv6 berkurung, dengan dan tanpa port nonbawaan.
+        assert_eq!(
+            copy_origin_value("https://[2001:db8::1]:8443/x").as_deref(),
+            Some("https://[2001:db8::1]:8443")
+        );
+        assert_eq!(
+            copy_origin_value("http://[::1]:8080/x").as_deref(),
+            Some("http://[::1]:8080")
+        );
+        assert_eq!(
+            copy_origin_value("https://[::1]:443/x").as_deref(),
+            Some("https://[::1]")
+        );
+        // IDN unicode disalin kanonis punycode, bukan
+        // bentuk visualnya (fengbo, sigyn): homograf
+        // Kiril "а" + "pple" tidak menyamar jadi apple.
+        assert_eq!(
+            copy_origin_value("https://m\u{fc}nchen.example/").as_deref(),
+            Some("https://xn--mnchen-3ya.example")
+        );
+        assert_eq!(
+            copy_origin_value("https://\u{430}pple.example/").as_deref(),
+            Some("https://xn--pple-43d.example")
+        );
+        // Punycode sah tetap persis, tidak di-encode
+        // dobel; label ASCII bergaris bawah di host IDN
+        // dipertahankan apa adanya.
+        assert_eq!(
+            copy_origin_value("https://xn--mnchen-3ya.example/").as_deref(),
+            Some("https://xn--mnchen-3ya.example")
+        );
+        assert_eq!(
+            copy_origin_value("https://my_host.m\u{fc}nchen.example/")
+                .as_deref(),
+            Some("https://my_host.xn--mnchen-3ya.example")
+        );
+        // Tanpa origin http/https sah: tidak ada nilai,
+        // baris nonaktif beralasan dua bahasa, origin di
+        // dalam blob: tidak diambil, host angka bertitik
+        // tidak sah dan punycode rusak tidak disalin.
+        for url in [
+            "file:///C:/x.html",
+            "data:text/html,halo",
+            "about:blank",
+            "blob:https://example.com/550e8400-e29b-41d4-a716-446655440000",
+            HOME_URL,
+            "",
+            "ftp://example.com/x",
+            "https://example.com:99999/x",
+            "https:///x",
+            "https://999.1.1.1/x",
+            "https://xn--a.example/",
+        ] {
+            assert_eq!(copy_origin_value(url), None, "{url}");
+        }
+        assert_eq!(
+            copy_origin_row(None, false, false),
+            (
+                "Salin origin".to_string(),
+                "Origin tidak tersedia untuk halaman ini.".to_string()
+            )
+        );
+        assert_eq!(
+            copy_origin_row(None, true, false),
+            (
+                "Copy origin".to_string(),
+                "Origin is not available for this page.".to_string()
+            )
+        );
+        assert_eq!(
+            copy_origin_failure_toast(false),
+            "Gagal menyalin origin"
+        );
+        assert_eq!(
+            copy_origin_failure_toast(true),
+            "Failed to copy origin"
+        );
     }
 
     #[test]

@@ -61,8 +61,13 @@ real host and connection type of the active tab, including local and
 internal pages; an encrypted connection does not prove a site is
 honest, and certificate details are not shown. Its Copy host row
 copies only the parsed host, plus a non-default port when there is
-one — no scheme, userinfo, path, query, or fragment. Copying a host
-is not proof that a site is safe, official, or trusted.
+one — no scheme, userinfo, path, query, or fragment. The Copy
+origin row below it copies only `scheme://host`, plus a
+non-default port when there is one; an internationalized host is
+copied in its canonical punycode form, not its Unicode look-alike
+form, and pages without an HTTP/HTTPS origin show the row disabled
+with the reason. Copying a host or an origin is not proof that a
+site is safe, official, or trusted.
 
 Full feature list, how it works, measurements, and limitations:
 [DOCS.md](DOCS.md).
