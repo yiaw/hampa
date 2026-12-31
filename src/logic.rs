@@ -3902,12 +3902,28 @@ pub fn is_blocked_url(url: &str) -> bool {
     host_of(url).map(|h| is_blocked_host(&h)).unwrap_or(false)
 }
 
-/// Subresource (script/gambar/fetch/iframe/dll) yang harus diblokir
-/// interceptor WebResourceRequested. Dokumen utama tidak di sini:
-/// navigasi main-frame ditangani navigation handler, jadi membuka
-/// situsnya langsung tidak ikut terpotong interceptor.
-pub fn should_block_subresource(url: &str, is_document: bool) -> bool {
-    !is_document && is_blocked_url(url)
+/// Permintaan yang harus diblokir interceptor
+/// WebResourceRequested, termasuk dokumen iframe:
+/// konteks DOCUMENT WebView2 mencakup main-frame dan
+/// iframe, jadi mengecualikannya membuat iframe iklan
+/// lolos. Navigasi main-frame ke domain terblokir
+/// memang sudah ditolak handler navigasi/alamat saat
+/// adblock menyala, jadi tidak ada jalur sah yang
+/// ikut terpotong di sini.
+pub fn should_block_subresource(url: &str, _is_document: bool) -> bool {
+    is_blocked_url(url)
+}
+
+/// Lebar toast chrome dari panjang teks: toast lama
+/// tetap 220px dan terpotong. Dibatasi lebar jendela.
+pub fn toast_width(text_chars: usize, scale: f64, window_w: i32) -> i32 {
+    let want = (220.0 + (text_chars.saturating_sub(28) as f64) * 7.0).min(560.0);
+    ((want * scale).round() as i32).min((window_w - (16.0 * scale).round() as i32).max(0))
+}
+
+/// Durasi toast: teks panjang diberi waktu baca lebih.
+pub fn toast_duration_ms(text_chars: usize) -> u32 {
+    (1600 + text_chars.saturating_sub(28) as u32 * 45).min(4500)
 }
 
 /// Pola filter WebResourceRequested per domain terblokir.
@@ -16547,7 +16563,7 @@ mod tests {
     fn adblock_subresource() {
         assert!(should_block_subresource("https://ads.doubleclick.net/x.js", false));
         assert!(should_block_subresource("https://www.google-analytics.com/collect", false));
-        assert!(!should_block_subresource("https://ads.doubleclick.net/", true));
+        assert!(should_block_subresource("https://ads.doubleclick.net/", true)); // iframe dokumen ikut terblokir
         assert!(!should_block_subresource("https://example.com/app.js", false));
         let f = adblock_filters();
         assert!(f.contains(&"https://*.doubleclick.net/*".to_string()));
@@ -16575,6 +16591,15 @@ mod tests {
         assert!(Settings::default().browser_args().contains("--disable-extensions"));
         let s2 = Settings { extensions: true, ..Default::default() };
         assert!(!s2.browser_args().contains("--disable-extensions"));
+    }
+
+    #[test]
+    fn toast_lebar_dan_durasi() {
+        assert_eq!(toast_width(10, 1.0, 1280), 220);
+        assert!(toast_width(80, 1.0, 1280) > 400);
+        assert_eq!(toast_width(500, 1.0, 400), 384);
+        assert_eq!(toast_duration_ms(10), 1600);
+        assert!(toast_duration_ms(80) > 3000);
     }
 
     #[test]

@@ -107,6 +107,8 @@ mod app {
         /// seperti ini tidak pernah ditidurkan berdasar waktu,
         /// cuma di-suspend, biar tidak ada yang berkurang.
         busy: bool,
+        loading: bool,
+        crashed: bool,
         /// Posisi scroll terakhir, dipulihkan saat tab bangun.
         scroll_y: f64,
         restore_scroll: bool,
@@ -314,11 +316,12 @@ mod app {
         /// tab privat/sekali pakai tetap sejenis walau
         /// tab sumbernya sudah ditutup di antaranya dan
         /// tidak bocor ke riwayat/cookie profil normal.
-        NewWindow(String, Kind, u64, bool),
+        NewWindow(String, Kind, u64, bool, u64),
         /// Proses WebView2 gagal: (id tab, kode jenis
         /// COREWEBVIEW2_PROCESS_FAILED_KIND, exit code).
         /// Tanpa URL/judul, aman masuk log lokal.
         ProcessFailed(u64, i32, i32),
+        ZoomChanged(u64, f64),
         /// (nama, path hasil, url, jenis tab, id tab):
         /// jenis dan id ikut supaya unduhan privat/Sekali
         /// Pakai bisa dihapus dari panel saat selesai dan
@@ -1450,15 +1453,48 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
         }
     }
 
-    /// Handler NewWindowRequested host sendiri:
-    /// handler wry hanya menolak jendela bawaan,
-    /// handler ini yang meneruskan permintaan ke
-    /// App lengkap dengan IsUserInitiated, jadi
-    /// popup otomatis tanpa gestur user bisa
-    /// diblokir dan popunder lintas situs tidak
-    /// mencuri fokus. Jenis anak jenis tertangkap
-    /// tab sumbernya (Eir), ditetapkan sebelum
-    /// navigasi apa pun dimulai.
+    // Handler NewWindowRequested host sendiri:
+    // handler wry hanya menolak jendela bawaan,
+    // handler ini yang meneruskan permintaan ke
+    // App lengkap dengan IsUserInitiated, jadi
+    // popup otomatis tanpa gestur user bisa
+    // diblokir dan popunder lintas situs tidak
+    // mencuri fokus. Jenis anak jenis tertangkap
+    // tab sumbernya (Eir), ditetapkan sebelum
+    // navigasi apa pun dimulai.
+    thread_local! {
+        /// Deferral NewWindowRequested menunggu keputusan
+        /// App: tab anak dibuat dulu (about:blank), lalu
+        /// SetNewWindow memasangnya sebagai jendela anak
+        /// host sehingga window.opener/postMessage/close
+        /// OAuth tetap jalan. Tanpa ini popup kehilangan
+        /// opener dan login SSO menggantung.
+        static PENDING_OPENERS: std::cell::RefCell<Vec<(
+            u64,
+            webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2NewWindowRequestedEventArgs,
+            webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Deferral,
+        )>> = const { std::cell::RefCell::new(Vec::new()) };
+        static NEXT_OPENER_SEQ: std::cell::Cell<u64> = const { std::cell::Cell::new(1) };
+    }
+
+    fn complete_opener(seq: u64, view: Option<&WebView>) -> bool {
+        if seq == 0 { return false; }
+        let pending = PENDING_OPENERS.with(|cell| {
+            let mut v = cell.borrow_mut();
+            v.iter().position(|(s, _, _)| *s == seq).map(|i| v.remove(i))
+        });
+        let Some((_, args, deferral)) = pending else { return false };
+        unsafe {
+            let mut ok = false;
+            if let Some(view) = view {
+                ok = args.SetNewWindow(&view.webview()).is_ok();
+            }
+            let _ = args.SetHandled(true);
+            let _ = deferral.Complete();
+            ok
+        }
+    }
+
     fn install_new_window_watch(
         view: &WebView,
         id: u64,
@@ -1473,19 +1509,35 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
                 let mut uri = PWSTR::null();
                 let mut initiated = windows_core::BOOL(0);
                 let (url, user_initiated) = unsafe {
-                    let _ = args.SetHandled(true);
                     if args.Uri(&mut uri).is_err() {
+                        let _ = args.SetHandled(true);
                         return Ok(());
                     }
                     let _ = args.IsUserInitiated(&mut initiated);
                     (pwstr_take(uri), initiated.as_bool())
                 };
-                let _ = proxy.send_event(UserEvent::NewWindow(
+                // Tahan keputusan host lewat deferral
+                // sampai App memutuskan tab anak/blokir.
+                let seq = match unsafe { args.GetDeferral() } {
+                    Ok(deferral) => {
+                        let seq = NEXT_OPENER_SEQ.with(|c| { let s = c.get(); c.set(s + 1); s });
+                        PENDING_OPENERS.with(|cell| cell.borrow_mut().push((seq, args.clone(), deferral)));
+                        seq
+                    }
+                    Err(_) => {
+                        unsafe { let _ = args.SetHandled(true); }
+                        0
+                    }
+                };
+                if proxy.send_event(UserEvent::NewWindow(
                     url,
                     kind,
                     id,
                     user_initiated,
-                ));
+                    seq,
+                )).is_err() {
+                    complete_opener(seq, None);
+                }
                 Ok(())
             }));
         let mut token: i64 = 0;
@@ -1536,6 +1588,27 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
         let mut token: i64 = 0;
         unsafe {
             let _ = view.webview().add_ProcessFailed(&handler, &mut token);
+        }
+    }
+
+    /// Zoom halaman (Ctrl+plus/minus/wheel bawaan
+    /// WebView2) dilaporkan host supaya tab.zoom dan
+    /// zoom per situs tidak basi lalu dipaksa balik
+    /// saat navigasi berikutnya.
+    fn install_zoom_watch(view: &WebView, id: u64, proxy: EventLoopProxy<UserEvent>) {
+        use webview2_com::ZoomFactorChangedEventHandler;
+        let handler = ZoomFactorChangedEventHandler::create(Box::new(move |sender, _args| {
+            if let Some(controller) = sender {
+                let mut zoom = 0.0f64;
+                if unsafe { controller.ZoomFactor(&mut zoom) }.is_ok() && zoom > 0.0 {
+                    let _ = proxy.send_event(UserEvent::ZoomChanged(id, zoom));
+                }
+            }
+            Ok(())
+        }));
+        let mut token: i64 = 0;
+        unsafe {
+            let _ = view.controller().add_ZoomFactorChanged(&handler, &mut token);
         }
     }
 
@@ -1893,7 +1966,7 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
         }
     }
 
-    fn install_adblock(view: &WebView, on: std::rc::Rc<std::cell::Cell<bool>>) {
+    fn install_adblock(view: &WebView, on: std::rc::Rc<std::cell::Cell<bool>>) -> bool {
         use webview2_com::Microsoft::Web::WebView2::Win32::{
             COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT,
         };
@@ -1901,15 +1974,16 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
         use windows_core::{HSTRING, PWSTR};
         let wv = view.webview();
         let env = view.environment();
+        let mut ok = true;
         unsafe {
             for f in adblock_filters() {
-                let _ = wv.AddWebResourceRequestedFilter(
+                if wv.AddWebResourceRequestedFilter(
                     &HSTRING::from(f.as_str()),
                     COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
-                );
+                ).is_err() { ok = false; }
             }
             let mut token: i64 = 0;
-            let _ = wv.add_WebResourceRequested(
+            if wv.add_WebResourceRequested(
                 &WebResourceRequestedEventHandler::create(Box::new(move |_, args| {
                     let Some(args) = args else { return Ok(()) };
                     let mut ctx = COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL;
@@ -1924,20 +1998,23 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
                             ctx == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT,
                         )
                     {
-                        if let Ok(resp) = env.CreateWebResourceResponse(
-                            None,
-                            403,
-                            &HSTRING::from("Blocked"),
+                        let resp = env.CreateWebResourceResponse(
+                            None, 403, &HSTRING::from("Blocked"),
                             &HSTRING::from("Content-Type: text/plain"),
-                        ) {
+                        ).or_else(|_| env.CreateWebResourceResponse(
+                            None, 204, &HSTRING::from("Blocked"),
+                            &HSTRING::from("Content-Type: text/plain"),
+                        ));
+                        if let Ok(resp) = resp {
                             let _ = args.SetResponse(&resp);
                         }
                     }
                     Ok(())
                 })),
                 &mut token,
-            );
+            ).is_err() { ok = false; }
         }
+        ok
     }
 
     /// Tangkap ICoreWebView2DownloadOperation lewat handler
@@ -2698,12 +2775,16 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
                     // tidak lolos. Handler adblock selalu
                     // terpasang dan membaca sakelar bersama,
                     // jadi toggle berlaku ke tab hidup.
-                    install_adblock(&view, self.adblock_on.clone());
+                    if !install_adblock(&view, self.adblock_on.clone()) {
+                        append_debug_log("adblock gagal dipasang di satu webview");
+                        native::show_toast(self.hwnd, if self.store.settings.lang == "en" { "Adblock failed to install on this tab" } else { "Adblock gagal dipasang di tab ini" });
+                    }
                     install_favicon(&view, id, self.proxy.clone());
                     install_source_watch(&view, id, self.proxy.clone());
                     install_cert_watch(&view, id, self.proxy.clone());
                     install_new_window_watch(&view, id, kind, self.proxy.clone());
                     install_process_failed(&view, id, self.proxy.clone());
+                    install_zoom_watch(&view, id, self.proxy.clone());
                     let _ = view.load_url(url);
                     (Some(view), ctx_owned, data_dir)
                 }
@@ -2774,6 +2855,8 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
                 group: None,
                 muted: false,
                 busy: false,
+                loading: false,
+                crashed: false,
                 scroll_y: 0.0,
                 restore_scroll: false,
                 favicon: None,
@@ -2857,6 +2940,8 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
                 group,
                 muted,
                 busy: false,
+                loading: false,
+                crashed: false,
                 scroll_y: 0.0,
                 restore_scroll: false,
                 favicon: None,
@@ -2904,6 +2989,7 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
             w: f64,
             h: f64,
             activate: bool,
+            opener_seq: u64,
         ) {
             if activate {
                 self.clear_suggestions();
@@ -2923,7 +3009,8 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
             let zoom = self.zoom_for_tab(kind, url, 1.0, true);
             let id = self.next_id;
             self.next_id += 1;
-            let (view, ctx, data_dir) = self.make_view(window, id, kind, url, w, h, None);
+            let initial = if opener_seq != 0 { "about:blank" } else { url };
+            let (view, ctx, data_dir) = self.make_view(window, id, kind, initial, w, h, None);
             if let Some(view) = &view {
                 let _ = view.zoom(zoom);
             }
@@ -2947,6 +3034,8 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
                     group,
                     muted: false,
                     busy: false,
+                loading: false,
+                crashed: false,
                     scroll_y: 0.0,
                     restore_scroll: false,
                     favicon: None,
@@ -2954,6 +3043,14 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
                     favicon_watermark: 0,
                 },
             );
+            if opener_seq != 0 {
+                let linked = complete_opener(opener_seq, self.tabs[at].view.as_ref());
+                if !linked {
+                    if let Some(view) = &self.tabs[at].view {
+                        let _ = view.load_url(url);
+                    }
+                }
+            }
             self.last_new_window_child = Some((source_id, id));
             if activate {
                 self.active = at;
@@ -3042,6 +3139,8 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
                 group: None,
                 muted: false,
                 busy: false,
+                loading: false,
+                crashed: false,
                 scroll_y: 0.0,
                 restore_scroll: false,
                 favicon: None,
@@ -3130,6 +3229,8 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
                 group: None,
                 muted: false,
                 busy: false,
+                loading: false,
+                crashed: false,
                 scroll_y: 0.0,
                 restore_scroll: false,
                 favicon: None,
@@ -3261,6 +3362,10 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
                     self.make_view(window, id, kind, &url, w, h, reuse_dir);
                 let tab = &mut self.tabs[index];
                 tab.view = view;
+                if tab.view.is_some() {
+                    tab.crashed = false;
+                    tab.loading = true;
+                }
                 if tab.ctx.is_none() {
                     tab.ctx = ctx;
                 }
@@ -3406,6 +3511,8 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
                         .count();
                     if !crash_recovery_allowed(recent) {
                         self.tabs[index].view = None;
+                        self.tabs[index].loading = false;
+                        self.tabs[index].crashed = true;
                         self.layout(w, h);
                         if is_active {
                             native::show_toast(
@@ -3418,11 +3525,14 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
                     self.crash_recoveries.push((tab_id, now));
                     self.tabs[index].skip_history_once = true;
                     self.tabs[index].busy = false;
+                    self.tabs[index].loading = true;
                     if action == CrashAction::Reload && !is_active {
                         // Tab latar tidak dibangunkan demi
                         // crash: webview dibuang, bangun
                         // malas saat tab diaktifkan.
                         self.tabs[index].view = None;
+                        self.tabs[index].loading = false;
+                        self.tabs[index].crashed = true;
                         self.layout(w, h);
                         return;
                     }
@@ -3997,6 +4107,8 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
                 group,
                 muted: false,
                 busy: false,
+                loading: false,
+                crashed: false,
                 scroll_y: 0.0,
                 restore_scroll: false,
                 favicon: None,
@@ -4095,6 +4207,8 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
                 group,
                 muted,
                 busy: false,
+                loading: false,
+                crashed: false,
                 scroll_y: 0.0,
                 restore_scroll: false,
                 favicon: None,
@@ -4395,6 +4509,8 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
                     group: Some(name.clone()),
                     muted: member.muted,
                     busy: false,
+                loading: false,
+                crashed: false,
                     scroll_y: 0.0,
                     restore_scroll: false,
                     favicon: None,
@@ -4461,6 +4577,8 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
                 group,
                 muted: closed.muted,
                 busy: false,
+                loading: false,
+                crashed: false,
                 scroll_y: 0.0,
                 restore_scroll: false,
                 favicon: None,
@@ -11165,7 +11283,9 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
                         }),
                         title: tab_display_title(&t.title, &t.url, self.store.settings.always_punycode),
                         kind: t.kind.as_str().to_string(),
-                        sleeping: t.view.is_none() && t.url != HOME_URL,
+                        sleeping: t.view.is_none() && t.url != HOME_URL && !t.crashed,
+                        loading: t.loading,
+                        crashed: t.crashed,
                         left_secs: if t.kind == Kind::SekaliPakai {
                             Some(sekali_pakai_remaining_secs(
                                 t.created,
@@ -11194,10 +11314,12 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
                 lang_en: self.store.settings.lang == "en",
                 bookmarked: active_tab.map(|t| self.store.is_bookmarked(&t.url)).unwrap_or(false),
                 home_active: active_tab.map(|t| t.url == HOME_URL).unwrap_or(true),
+                loading: active_tab.map(|t| t.loading).unwrap_or(false),
+                crashed_active: active_tab.map(|t| t.crashed && t.view.is_none()).unwrap_or(false),
                 sleeping_tabs: self
                     .tabs
                     .iter()
-                    .filter(|t| t.view.is_none() && t.url != HOME_URL)
+                    .filter(|t| t.view.is_none() && t.url != HOME_URL && !t.crashed)
                     .count(),
                 panel: self.panel,
                 panel_title,
@@ -11612,6 +11734,16 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
                 None => append_debug_log("panic tanpa lokasi"),
             }
         }));
+        // Single-instance per profil sebelum menyentuh
+        // store/penanda: instans kedua meneruskan URL
+        // startup ke jendela pertama lalu keluar, tidak
+        // saling menimpa sesi/bookmark/riwayat.
+        let profile = profile_name();
+        if !native::acquire_single_instance(&profile) {
+            let url = startup_url(std::env::args()).unwrap_or_default();
+            native::forward_to_existing(&profile, &url);
+            return;
+        }
         // Folder yatim tab sekali pakai dibersihkan sebelum
         // sesi dipulihkan dan sebelum tab apa pun dibuat.
         sweep_orphan_disposable_folders();
@@ -11641,6 +11773,7 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
         // UI native dipasang sebelum tab apa pun: tidak ada WebView2
         // yang dibuat sampai situs pertama dibuka.
         let wake_proxy = proxy.clone();
+        native::install_single_instance_window(&profile);
         native::install(
             hwnd,
             scale,
@@ -11769,84 +11902,47 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
             scale,
         };
 
-        let restored: Vec<SessionTab> =
-            app.store.session.tabs.iter().take(20).cloned().collect();
-        if let Some(url) = startup_url(std::env::args()) {
-            // Dibuka dari tautan luar: tab tautan itu aktif,
-            // sesi lama tetap dipulihkan di belakangnya.
-            app.new_tab(&window, Kind::Normal, &url, win_w, win_h, false);
-            for t in restored.iter().take(19) {
-                app.new_tab(&window, Kind::Normal, &canonical_url(&t.url), win_w, win_h, false);
-            }
-            app.active = 0;
-        } else if restored.is_empty() {
+        let restored: Vec<SessionTab> = app.store.session.tabs.clone();
+        // Semua tab sesi dipulihkan, tanpa batas 20:
+        // tab latar tidak membuat WebView sampai
+        // diaktifkan, jadi tidak ada alasan RAM buat
+        // memotong dan menghilangkan tab permanen.
+        let startup = startup_url(std::env::args());
+        let active_want = if restored.is_empty() { 0 } else { app.store.session.active.min(restored.len() - 1) };
+        let pinned: Vec<bool> = restored.iter().map(|t| t.pinned).collect();
+        let order = pinned_partition_order(&pinned);
+        let active_new = order.iter().position(|i| *i == active_want).unwrap_or(active_want);
+        if restored.is_empty() && startup.is_none() {
             app.new_tab(&window, Kind::Normal, HOME_URL, win_w, win_h, true);
-        } else {
-            let active_want = app.store.session.active.min(restored.len() - 1);
-            // Tab ter-pin kembali jadi grup di kiri (partisi
-            // stabil), tab aktif yang sama tetap aktif sesudah
-            // urutannya berubah.
-            let pinned: Vec<bool> = restored.iter().map(|t| t.pinned).collect();
-            let order = pinned_partition_order(&pinned);
-            let active_new = order
-                .iter()
-                .position(|i| *i == active_want)
-                .unwrap_or(active_want);
-            for orig in order.iter() {
-                let t = &restored[*orig];
-                app.new_tab(
-                    &window,
-                    Kind::Normal,
-                    &canonical_url(&t.url),
-                    win_w,
-                    win_h,
-                    false,
-                );
-                // Grup sesi dibersihkan; nilai rusak jadi tab
-                // biasa, grup ke-21 dan seterusnya dilewati
-                // (Fenrir batas 20 grup).
-                let grup_pulih = sanitize_group_name(t.group.as_deref()).filter(|g| {
-                    let mut unik: Vec<&str> = Vec::new();
-                    for x in app.tabs.iter().filter_map(|x| x.group.as_deref()) {
-                        if !unik.contains(&x) {
-                            unik.push(x);
-                        }
-                    }
-                    unik.contains(&g.as_str()) || unik.len() < MAX_TAB_GROUPS
-                });
-                if let Some(tab) = app.tabs.last_mut() {
-                    if !t.title.is_empty() {
-                        tab.title = t.title.clone();
-                    }
-                    tab.pinned = t.pinned;
-                    tab.muted = t.muted && t.url != HOME_URL;
-                    tab.group = if can_group_tab("normal", &tab.url, tab.pinned) {
-                        grup_pulih
-                    } else {
-                        None
-                    };
+        }
+        for orig in order.iter() {
+            let t = &restored[*orig];
+            app.new_tab(&window, Kind::Normal, &canonical_url(&t.url), win_w, win_h, false);
+            let idx = app.tabs.len() - 1;
+            app.tabs[idx].title = if t.title.is_empty() { app.tabs[idx].title.clone() } else { t.title.clone() };
+            app.tabs[idx].pinned = t.pinned;
+            app.tabs[idx].muted = t.muted && t.url != HOME_URL;
+            let grup_pulih = sanitize_group_name(t.group.as_deref()).filter(|g| {
+                let mut unik: Vec<&str> = Vec::new();
+                for x in app.tabs.iter().filter_map(|x| x.group.as_deref()) {
+                    if !unik.contains(&x) { unik.push(x); }
                 }
+                unik.contains(&g.as_str()) || unik.len() < MAX_TAB_GROUPS
+            });
+            if can_group_tab(Kind::Normal.as_str(), &app.tabs[idx].url.clone(), t.pinned) {
+                app.tabs[idx].group = grup_pulih;
             }
+        }
+        let groups_pulih: Vec<Option<String>> = app.tabs.iter().map(|t| t.group.clone()).collect();
+        app.collapsed_groups = sanitize_collapsed_groups(&app.store.session.collapsed_groups.clone(), &groups_pulih);
+        if let Some(url) = startup {
+            app.new_tab(&window, Kind::Normal, &url, win_w, win_h, true);
+        } else if !restored.is_empty() {
             app.active = active_new;
-            // Keadaan lipat dipulihkan; nilai rusak jadi grup
-            // terbuka. Grup terlipat yang berisi tab aktif
-            // dibuka, tab aktif tidak boleh tersembunyi (Frigg).
-            let groups_pulih: Vec<Option<String>> =
-                app.tabs.iter().map(|t| t.group.clone()).collect();
-            app.collapsed_groups = sanitize_collapsed_groups(
-                &app.store.session.collapsed_groups.clone(),
-                &groups_pulih,
-            );
-            if let Some(g) = app
-                .tabs
-                .get(app.active)
-                .and_then(|t| t.group.clone())
-            {
+            if let Some(g) = app.tabs.get(app.active).and_then(|t| t.group.clone()) {
                 app.collapsed_groups.retain(|c| c != &g);
             }
         }
-        // Restore selesai: simpan sesi sekali dalam keadaan
-        // utuh (tab latar tetap tidur, tidak dibangunkan).
         app.restoring = false;
         app.save_session();
         // WebView situs pertama dibuat sesudah event loop jalan:
@@ -11886,8 +11982,23 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
                     ..
                 } => {
                     let scale = window.scale_factor();
+                    app.scale = scale;
                     win_w = size.width as f64 / scale;
                     win_h = size.height as f64 / scale;
+                    app.layout(win_w, win_h);
+                    app.sync();
+                }
+                Event::WindowEvent {
+                    event: WindowEvent::ScaleFactorChanged { scale_factor, new_inner_size },
+                    ..
+                } => {
+                    // DPI ganti saat jalan (pindah monitor /
+                    // ubah scaling): scale native, layout
+                    // webview, dan geometri logis mengikuti
+                    // tanpa restart.
+                    app.scale = scale_factor;
+                    win_w = new_inner_size.width as f64 / scale_factor;
+                    win_h = new_inner_size.height as f64 / scale_factor;
                     app.layout(win_w, win_h);
                     app.sync();
                 }
@@ -12043,6 +12154,8 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
                     // sama, busy-nya masih sah.
                     if new_document {
                         tab.busy = false;
+                        tab.loading = true;
+                        tab.crashed = false;
                     }
                     // Zoom per situs diterapkan saat navigasi
                     // mulai (event ini), bukan sesudah tampil:
@@ -12307,6 +12420,7 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
                 // Tab yang bangun dari tidur kembali ke posisi
                 // scroll terakhirnya.
                 if let Some(tab) = app.tabs.iter_mut().find(|t| t.id == id) {
+                    tab.loading = false;
                     if tab.restore_scroll {
                         tab.restore_scroll = false;
                         if let Some(view) = &tab.view {
@@ -12389,7 +12503,7 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
                     }
                 }
             }
-            UserEvent::NewWindow(url, kind, source_id, user_initiated) => {
+            UserEvent::NewWindow(url, kind, source_id, user_initiated, opener_seq) => {
                 // Daftar izin dulu sebelum tab dibuat:
                 // skema berbahaya tidak membuka tab, tidak
                 // jadi pencarian (query-nya bisa memuat
@@ -12444,7 +12558,7 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
                         match decision {
                             NewWindowDecision::OpenActive => {
                                 app.open_new_window_tab(
-                                    window, kind, source_id, &url, w, h, true,
+                                    window, kind, source_id, &url, w, h, true, opener_seq,
                                 );
                             }
                             NewWindowDecision::OpenBackground => {
@@ -12452,7 +12566,7 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
                                     .push((source_id, Instant::now()));
                                 let host = host_of(&url);
                                 app.open_new_window_tab(
-                                    window, kind, source_id, &url, w, h, false,
+                                    window, kind, source_id, &url, w, h, false, opener_seq,
                                 );
                                 native::show_toast(
                                     app.hwnd,
@@ -12464,6 +12578,7 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
                                 );
                             }
                             blocked => {
+                                complete_opener(opener_seq, None);
                                 native::show_toast(
                                     app.hwnd,
                                     &new_window_decision_label(
@@ -12474,8 +12589,22 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
                         }
                     }
                     NewWindowTarget::Blocked => {
+                        complete_opener(opener_seq, None);
                         let en = app.store.settings.lang == "en";
                         native::show_toast(app.hwnd, new_window_blocked_label(en));
+                    }
+                }
+            }
+            UserEvent::ZoomChanged(tab_id, zoom) => {
+                let zoom = zoom.clamp(ZOOM_MIN, ZOOM_MAX);
+                if let Some(tab) = app.tabs.iter_mut().find(|t| t.id == tab_id) {
+                    if (tab.zoom - zoom).abs() > 0.001 {
+                        tab.zoom = zoom;
+                        if tab.kind == Kind::Normal
+                            && app.store.settings.set_site_zoom(&tab.url.clone(), zoom)
+                        {
+                            app.store.save_settings();
+                        }
                     }
                 }
             }
@@ -12938,12 +13067,20 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
             }
         }
         match action {
+            Action::OpenExternal(url) => {
+                native::bring_to_front(app.hwnd);
+                if !url.is_empty() && url.len() <= 8192 {
+                    if (url.starts_with("http://") || url.starts_with("https://")) && nav_allowed(&url) {
+                        app.new_tab(window, Kind::Normal, &url, w, h, true);
+                    }
+                }
+            }
             Action::Activate(i) => app.activate(window, i, w, h),
             Action::Close(i) => app.close_tab(window, i, w, h),
             Action::NewTab => app.new_tab_inherited(window, w, h),
             Action::Back => app.history_nav_active(true),
             Action::Forward => app.history_nav_active(false),
-            Action::Reload => app.reload_active(window, false, w, h),
+            Action::Reload => if app.tabs.get(app.active).is_some_and(|t| t.loading) { app.stop_active(); if let Some(t)=app.tabs.get_mut(app.active){t.loading=false;} } else { app.reload_active(window, false, w, h) },
             Action::Home => app.navigate_active(window, HOME_URL, w, h),
             Action::Star => app.toggle_bookmark_active(),
             Action::SleepOthers => app.sleep_others(),
@@ -13300,9 +13437,16 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
             // Menu saja, sengaja tanpa shortcut keyboard.
             "saveScreenshot" => app.save_screenshot_active(),
             "translate" => {
-                let url = app.tabs.get(app.active).map(|t| t.url.clone()).unwrap_or_default();
-                if let Some(t) = translate_url(&url, &app.store.settings.lang) {
-                    app.navigate_active(window, &t, w, h);
+                // Tab privat/sekali pakai tidak pernah
+                // mengirim alamatnya ke Google Translate.
+                let tab = app.tabs.get(app.active);
+                if tab.is_some_and(|t| t.kind != Kind::Normal) {
+                    native::show_toast(app.hwnd, if app.store.settings.lang == "en" { "Translate is off in private tabs" } else { "Terjemahan mati di tab privat" });
+                } else {
+                    let url = tab.map(|t| t.url.clone()).unwrap_or_default();
+                    if let Some(t) = translate_url(&url, &app.store.settings.lang) {
+                        app.navigate_active(window, &t, w, h);
+                    }
                 }
             }
             "find" => {

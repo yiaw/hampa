@@ -11,7 +11,7 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable,
+    CloseClipboard, COPYDATASTRUCT, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable,
     OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -151,6 +151,8 @@ pub enum Action {
     /// tempel, potong): main menghitung saran alamat lokal.
     /// Perubahan programatis tidak pernah mengirim ini.
     AddressEdited(String),
+    /// URL dari instans kedua profil sama (single-instance).
+    OpenExternal(String),
 }
 
 #[derive(Clone, Default)]
@@ -158,6 +160,8 @@ pub struct TabSnap {
     pub title: String,
     pub kind: String,
     pub sleeping: bool,
+    pub loading: bool,
+    pub crashed: bool,
     pub left_secs: Option<u64>,
     pub pinned: bool,
     pub muted: bool,
@@ -229,6 +233,8 @@ pub struct Snap {
     pub lang_en: bool,
     pub bookmarked: bool,
     pub home_active: bool,
+    pub loading: bool,
+    pub crashed_active: bool,
     pub sleeping_tabs: usize,
     pub panel: Panel,
     pub panel_title: String,
@@ -364,6 +370,8 @@ impl Default for Snap {
             lang_en: false,
             bookmarked: false,
             home_active: true,
+            loading: false,
+            crashed_active: false,
             sleeping_tabs: 0,
             panel: Panel::None,
             panel_title: String::new(),
@@ -487,6 +495,10 @@ struct Shared {
     /// tersalin"), hilang sendiri lewat timer, tanpa dialog
     /// dan tanpa WebView2 baru.
     toast: Option<String>,
+    /// Cache double-buffer (HDC, HBITMAP, w, h):
+    /// bitmap sebesar jendela tidak dialokasi ulang
+    /// tiap paint/hover.
+    paint_cache: std::cell::Cell<(isize, isize, i32, i32)>,
 }
 
 /// Id timer toast; WM_TIMER lain diteruskan ke proc lama.
@@ -936,13 +948,31 @@ unsafe fn paint(hwnd: HWND, sh: &Shared) {
     let mut client: RECT = std::mem::zeroed();
     GetClientRect(hwnd, &mut client);
     let (w, h) = (client.right, client.bottom);
-    // double buffer
-    let mem = CreateCompatibleDC(hdc);
-    let bmp = CreateCompatibleBitmap(hdc, w.max(1), h.max(1));
-    let old_bmp = SelectObject(mem, bmp as _);
+    // Double buffer dari cache: bitmap/DC dipakai
+    // ulang selama ukuran jendela sama.
+    let (cached_dc, cached_bmp, cached_w, cached_h) = sh.paint_cache.get();
+    let (mem, bmp) = if cached_dc != 0 && cached_w == w.max(1) && cached_h == h.max(1) {
+        (cached_dc as HDC, cached_bmp as HBITMAP)
+    } else {
+        if cached_dc != 0 {
+            DeleteObject(cached_bmp as _);
+            DeleteDC(cached_dc as HDC);
+        }
+        let mem = CreateCompatibleDC(hdc);
+        let bmp = CreateCompatibleBitmap(hdc, w.max(1), h.max(1));
+        SelectObject(mem, bmp as _);
+        sh.paint_cache.set((mem as isize, bmp as isize, w.max(1), h.max(1)));
+        (mem, bmp)
+    };
+    let _ = bmp;
+    SelectClipRgn(mem, std::ptr::null_mut());
     let snap = &sh.snap;
     let p = palette(snap.dark);
     let scale = snap.scale;
+    // Paint clip: lukisan dibatasi rcPaint, strip chrome
+    // tidak menggambar ulang beranda/panel dan sebaliknya.
+    let paint_rect = ps.rcPaint;
+    IntersectClipRect(mem, paint_rect.left, paint_rect.top, paint_rect.right, paint_rect.bottom);
     fill(mem, &client, p.bg);
     SelectObject(mem, sh.font as _);
 
@@ -988,7 +1018,11 @@ unsafe fn paint(hwnd: HWND, sh: &Shared) {
         if tab.collapsed_count.is_none() && tab.muted {
             label.push_str(if snap.lang_en { " · muted" } else { " · bisu" });
         }
-        if tab.collapsed_count.is_none() && tab.sleeping {
+        if tab.collapsed_count.is_none() && tab.crashed {
+            label.push_str(" · crash");
+        } else if tab.collapsed_count.is_none() && tab.loading {
+            label.push_str(if snap.lang_en { " · loading" } else { " · memuat" });
+        } else if tab.collapsed_count.is_none() && tab.sleeping {
             label.push_str(if snap.lang_en { " · asleep" } else { " · tidur" });
         }
         if tab.collapsed_count.is_none() && tab.kind == "private" {
@@ -1054,7 +1088,7 @@ unsafe fn paint(hwnd: HWND, sh: &Shared) {
     // Ikon toolbar pakai font 18px: glyph 14px terbaca
     // mungil di area klik 38px dan kalah dari chip RAM.
     SelectObject(mem, sh.font_reader as _);
-    let glyphs = ["←", "→", "↻", "⌂"];
+    let glyphs = ["←", "→", if snap.loading { "✕" } else { "↻" }, "⌂"];
     for (i, g) in glyphs.iter().enumerate() {
         if in_rect(&rects[i], sh.hover.0, sh.hover.1) {
             round_card(mem, &rects[i], p.field, p.line);
@@ -1132,31 +1166,57 @@ unsafe fn paint(hwnd: HWND, sh: &Shared) {
     text(mem, &rects[7], "⋮", p.fg, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
     SelectObject(mem, sh.font as _);
 
-    if snap.panel != Panel::None {
-        paint_panel(mem, w, h, sh, &p);
-    } else if snap.home_active {
-        paint_home(mem, w, h, sh, &p);
+    if paint_rect.bottom > s(scale, CHROME_H) {
+        if snap.panel != Panel::None {
+            paint_panel(mem, w, h, sh, &p);
+        } else if snap.home_active {
+            paint_home(mem, w, h, sh, &p);
+        }
+    }
+
+    if snap.loading {
+        // Indikator muat: garis aksen di bawah toolbar,
+        // segmen bergerak dari waktu sistem (tick sync
+        // 1 detik + repaint hover menggerakkannya).
+        let mut lt: windows_sys::Win32::Foundation::SYSTEMTIME = std::mem::zeroed();
+        GetLocalTime(&mut lt);
+        let phase = ((lt.wSecond as i32 * 1000 + lt.wMilliseconds as i32) % 1200) as f64 / 1200.0;
+        let seg = (w as f64 * 0.28) as i32;
+        let x = ((w + seg) as f64 * phase) as i32 - seg;
+        let bar = RECT { left: x.max(0), top: s(scale, CHROME_H) - s(scale, 3), right: (x + seg).min(w), bottom: s(scale, CHROME_H) };
+        if bar.right > bar.left { fill(mem, &bar, p.accent); }
+    }
+    if snap.crashed_active && snap.panel == Panel::None && !snap.home_active {
+        // Layar crash native: tab tanpa webview karena
+        // pemulihan otomatis berhenti tidak lagi kosong
+        // berlabel tidur.
+        let top = s(scale, CHROME_H);
+        fill(mem, &RECT { left: 0, top, right: w, bottom: h }, p.bg);
+        SelectObject(mem, sh.font_reader_title as _);
+        let title = if snap.lang_en { "This tab crashed" } else { "Tab ini crash" };
+        text(mem, &RECT { left: s(scale, 40), top: top + s(scale, 70), right: w - s(scale, 40), bottom: top + s(scale, 120) }, title, p.fg, DT_SINGLELINE | DT_CENTER);
+        SelectObject(mem, sh.font_reader as _);
+        let body = if snap.lang_en { "Automatic recovery stopped. Press Ctrl+R to reload this tab." } else { "Pemulihan otomatis berhenti. Tekan Ctrl+R buat memuat ulang tab ini." };
+        text(mem, &RECT { left: s(scale, 40), top: top + s(scale, 130), right: w - s(scale, 40), bottom: top + s(scale, 190) }, body, p.muted, DT_WORDBREAK | DT_CENTER);
+        SelectObject(mem, sh.font as _);
     }
 
     // Toast di strip tab bar chrome native: di bawah chrome
     // ada WebView2 anak yang menutupi lukisan jendela induk,
     // jadi umpan balik harus tinggal di strip chrome ini.
     if let Some(toast) = &sh.toast {
-        let tw = s(scale, 220).min((w - s(scale, 16)).max(0));
-        let tr = RECT {
-            left: (w - tw) / 2,
-            top: s(scale, 8),
-            right: (w - tw) / 2 + tw,
-            bottom: s(scale, 38),
-        };
+        let tr = toast_rect(w, scale, toast);
         round_card(mem, &tr, p.field, p.accent);
-        text(mem, &tr, toast, p.fg, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
+        let inner = RECT { left: tr.left + s(scale, 10), right: tr.right - s(scale, 10), ..tr };
+        text(mem, &inner, toast, p.fg, DT_WORDBREAK | DT_VCENTER | DT_CENTER);
     }
 
-    BitBlt(hdc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
-    SelectObject(mem, old_bmp);
-    DeleteObject(bmp as _);
-    DeleteDC(mem);
+    BitBlt(
+        hdc, paint_rect.left, paint_rect.top,
+        paint_rect.right - paint_rect.left,
+        paint_rect.bottom - paint_rect.top,
+        mem, paint_rect.left, paint_rect.top, SRCCOPY,
+    );
     EndPaint(hwnd, &ps);
 }
 
@@ -2572,6 +2632,17 @@ unsafe fn show_menu(hwnd: HWND, x: i32, y: i32, lang_en: bool, close_others: usi
     }
 }
 
+fn toast_rect(w: i32, scale: f64, toast: &str) -> RECT {
+    let tw = hampa::logic::toast_width(toast.chars().count(), scale, w);
+    let lines = if toast.chars().count() > 72 { 2 } else { 1 };
+    RECT {
+        left: (w - tw) / 2,
+        top: s(scale, 8),
+        right: (w - tw) / 2 + tw,
+        bottom: s(scale, 8 + 30 * lines),
+    }
+}
+
 unsafe fn on_click(hwnd: HWND, x: i32, y: i32) {
     let (snap, edit) = SHARED.with(|cell| {
         let borrow = cell.borrow();
@@ -2582,6 +2653,14 @@ unsafe fn on_click(hwnd: HWND, x: i32, y: i32) {
     let mut client: RECT = std::mem::zeroed();
     GetClientRect(hwnd, &mut client);
     let (w, h) = (client.right, client.bottom);
+    // Klik di atas toast ditelan toast, tidak tembus
+    // ke tab di bawahnya.
+    let toast_hit = SHARED.with(|cell| {
+        cell.borrow().as_ref().and_then(|sh| sh.toast.as_ref().map(|t| toast_rect(w, scale, t)))
+    });
+    if let Some(tr) = toast_hit {
+        if in_rect(&tr, x, y) { return; }
+    }
 
     if y < s(scale, 40) {
         let tabs = tab_rects(w, snap.tabs.len(), scale);
@@ -3845,9 +3924,110 @@ pub fn install(hwnd_isize: isize, scale: f64, wake: Box<dyn Fn()>) {
                 panel_scroll: 0,
                 hover: (-1, -1),
                 toast: None,
+                paint_cache: std::cell::Cell::new((0, 0, 0, 0)),
             });
         });
         SetFocus(edit);
+    }
+}
+
+
+fn instance_slug(profile: &str) -> String {
+    profile.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' }).collect()
+}
+
+thread_local! {
+    static INSTANCE_MUTEX: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+}
+
+/// Single-instance per profil: true = instans pertama
+/// (mutex dipegang sampai proses berakhir, OS melepas
+/// saat crash). Profil lain tetap boleh jalan.
+pub fn acquire_single_instance(profile: &str) -> bool {
+    use windows_sys::Win32::Foundation::GetLastError;
+    use windows_sys::Win32::System::Threading::CreateMutexW;
+    unsafe {
+        let name = wide(&format!("Local\\Hampa-{}", instance_slug(profile)));
+        let handle = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
+        if handle.is_null() {
+            return true; // gagal buat mutex jangan blokir launch
+        }
+        INSTANCE_MUTEX.with(|c| c.set(handle as isize));
+        GetLastError() != 183 // ERROR_ALREADY_EXISTS
+    }
+}
+
+const COPYDATA_MAGIC: usize = 0x4841_4D50;
+
+unsafe extern "system" fn single_instance_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if msg == WM_COPYDATA {
+        let cds = &*(lparam as *const COPYDATASTRUCT);
+        if cds.dwData == COPYDATA_MAGIC && cds.cbData <= 8192 && !cds.lpData.is_null() {
+            let bytes = std::slice::from_raw_parts(cds.lpData as *const u8, cds.cbData as usize);
+            if let Ok(url) = std::str::from_utf8(bytes) {
+                push_action(Action::OpenExternal(url.to_string()));
+                return 1;
+            }
+        }
+        return 0;
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+/// Jendela pesan tersembunyi penerima URL instans kedua.
+pub fn install_single_instance_window(profile: &str) {
+    unsafe {
+        let class = wide(&format!("HampaSingle-{}", instance_slug(profile)));
+        let wc = WNDCLASSW {
+            style: 0,
+            lpfnWndProc: Some(single_instance_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: GetModuleHandleW(std::ptr::null()),
+            hIcon: std::ptr::null_mut(),
+            hCursor: std::ptr::null_mut(),
+            hbrBackground: std::ptr::null_mut(),
+            lpszMenuName: std::ptr::null(),
+            lpszClassName: class.as_ptr(),
+        };
+        RegisterClassW(&wc);
+        CreateWindowExW(
+            0, class.as_ptr(), wide("Hampa").as_ptr(), 0, 0, 0, 0, 0,
+            HWND_MESSAGE, std::ptr::null_mut(),
+            GetModuleHandleW(std::ptr::null()), std::ptr::null(),
+        );
+    }
+}
+
+/// Teruskan URL (atau kosong = fokus saja) ke instans
+/// pertama; retry sebentar buat jendela mutex-sudah-
+/// diambil tapi jendela pesan belum dibuat.
+pub fn forward_to_existing(profile: &str, url: &str) -> bool {
+    unsafe {
+        let class = wide(&format!("HampaSingle-{}", instance_slug(profile)));
+        for _ in 0..20 {
+            let hwnd = FindWindowW(class.as_ptr(), std::ptr::null());
+            if !hwnd.is_null() {
+                let cds = COPYDATASTRUCT {
+                    dwData: COPYDATA_MAGIC,
+                    cbData: url.len() as u32,
+                    lpData: url.as_ptr() as *mut core::ffi::c_void,
+                };
+                return SendMessageW(hwnd, WM_COPYDATA, 0, &cds as *const _ as LPARAM) == 1;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        false
+    }
+}
+
+pub fn bring_to_front(hwnd_isize: isize) {
+    unsafe {
+        let hwnd = hwnd_isize as HWND;
+        if IsIconic(hwnd) != 0 {
+            ShowWindow(hwnd, SW_RESTORE);
+        }
+        SetForegroundWindow(hwnd);
     }
 }
 
@@ -4572,7 +4752,7 @@ pub fn show_toast(hwnd_isize: isize, text: &str) {
         }
     });
     unsafe {
-        SetTimer(hwnd, TOAST_TIMER_ID, 1600, None);
+        SetTimer(hwnd, TOAST_TIMER_ID, hampa::logic::toast_duration_ms(text.chars().count()), None);
         InvalidateRect(hwnd, std::ptr::null(), 0);
     }
 }

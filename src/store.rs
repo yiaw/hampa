@@ -396,6 +396,10 @@ pub struct StartupInfo {
     /// menemukan kata sandi lagi, dan jalur simpan
     /// baru tidak memasukkannya kembali.
     pub passwords_cleaned: bool,
+    /// Karantina berkas rusak gagal: berkas itu tidak
+    /// ditimpa simpan berikutnya (blocked) dan user
+    /// diberitahu, bukan hilang diam-diam.
+    pub quarantine_failed: bool,
 }
 
 /// Penanda berjalan per profil: isinya run id + waktu saja,
@@ -425,6 +429,9 @@ pub struct Store {
     /// sebelumnya tidak ditimpa simpan-simpan awal restore
     /// yang isinya masih parsial; tutup bersih tetap memaksa.
     last_backup_unix: u64,
+    /// Nama berkas yang gagal dikarantina: simpan
+    /// menolak menimpanya.
+    blocked: Vec<String>,
 }
 
 /// Isi penanda lama berarti crash? Tidak ada penanda atau
@@ -457,6 +464,13 @@ fn should_rotate_backup(now: u64, last_backup_unix: u64, changed: bool, force: b
 /// hilang diam-diam.
 pub fn startup_notice(info: StartupInfo, restored_tabs: usize, lang: &str) -> Option<&'static str> {
     let en = lang == "en";
+    if info.quarantine_failed {
+        return Some(if en {
+            "A damaged profile file could not be quarantined and will not be overwritten"
+        } else {
+            "Berkas profil rusak gagal dikarantina dan tidak akan ditimpa"
+        });
+    }
     let cleaned = info.passwords_cleaned;
     if info.corrupt {
         Some(match (en, cleaned) {
@@ -865,6 +879,7 @@ struct LoadedSession {
     /// Semua berkas rusak/karantina yang berubah
     /// berhasil ditulis bersih.
     rewrites_ok: bool,
+    blocked: Vec<String>,
 }
 
 /// Muat sesi: utama sah dipakai; utama rusak memakai
@@ -891,24 +906,32 @@ fn load_session(dir: &Path) -> LoadedSession {
     let backup_plain = backup_read.plain;
     let backup_session = backup_plain.as_deref().and_then(|t| serde_json::from_str::<Session>(t).ok());
     let (mut password_removed, mut rewrites_ok) = clean_existing_quarantine(&quarantine);
-    if backup_read.decrypt_failed {
-        rewrites_ok &= quarantine_corrupt_file(&dir.join(SESSION_BACKUP));
+    let mut blocked: Vec<String> = Vec::new();
+    if backup_read.decrypt_failed && !quarantine_corrupt_file(&dir.join(SESSION_BACKUP)) {
+        rewrites_ok = false;
+        blocked.push(SESSION_BACKUP.to_string());
     }
     let primary_read = read_profile(&primary);
     let (raw, text) = match (primary_read.raw, primary_read.plain) {
         (Some(raw), Some(text)) => (raw, text),
-        (None, _) if !primary.exists() => return LoadedSession { session: Session::default(), from_backup: false, corrupt: false, primary_raw: None, backup_raw, backup_plain, password_removed, rewrites_ok },
+        (None, _) if !primary.exists() => return LoadedSession { session: Session::default(), from_backup: false, corrupt: false, primary_raw: None, backup_raw, backup_plain, password_removed, rewrites_ok, blocked },
         (Some(_), None) => {
-            rewrites_ok &= quarantine_corrupt_file(&primary);
-            return LoadedSession { from_backup: backup_session.is_some(), corrupt: backup_session.is_none(), session: backup_session.unwrap_or_default(), primary_raw: None, backup_raw, backup_plain, password_removed, rewrites_ok };
+            if !quarantine_corrupt_file(&primary) {
+                rewrites_ok = false;
+                blocked.push("session.json".to_string());
+            }
+            return LoadedSession { from_backup: backup_session.is_some(), corrupt: backup_session.is_none(), session: backup_session.unwrap_or_default(), primary_raw: None, backup_raw, backup_plain, password_removed, rewrites_ok, blocked };
         }
         _ => {
-            rewrites_ok &= std::fs::remove_file(&primary).is_ok() || !primary.exists();
-            return LoadedSession { from_backup: backup_session.is_some(), corrupt: backup_session.is_none(), session: backup_session.unwrap_or_default(), primary_raw: None, backup_raw, backup_plain, password_removed, rewrites_ok };
+            if !(std::fs::remove_file(&primary).is_ok() || !primary.exists()) {
+                rewrites_ok = false;
+                blocked.push("session.json".to_string());
+            }
+            return LoadedSession { from_backup: backup_session.is_some(), corrupt: backup_session.is_none(), session: backup_session.unwrap_or_default(), primary_raw: None, backup_raw, backup_plain, password_removed, rewrites_ok, blocked };
         }
     };
     if let Ok(session) = serde_json::from_str::<Session>(&text) {
-        return LoadedSession { session, from_backup: false, corrupt: false, primary_raw: Some(raw), backup_raw, backup_plain, password_removed, rewrites_ok };
+        return LoadedSession { session, from_backup: false, corrupt: false, primary_raw: Some(raw), backup_raw, backup_plain, password_removed, rewrites_ok, blocked };
     }
     let (cleaned, removed) = clean_damaged_text(&text, true);
     password_removed |= removed;
@@ -917,9 +940,15 @@ fn load_session(dir: &Path) -> LoadedSession {
     } else {
         rewrites_ok &= quarantine_corrupt_primary(&primary, &quarantine, &raw, &text, &cleaned);
     }
+    if primary.exists() {
+        // Berkas utama rusak masih di tempat (slot
+        // karantina terisi / tulis gagal): simpan sesi
+        // berikutnya tidak boleh menimpanya.
+        blocked.push("session.json".to_string());
+    }
     match backup_session {
-        Some(session) => LoadedSession { session, from_backup: true, corrupt: false, primary_raw: None, backup_raw, backup_plain, password_removed, rewrites_ok },
-        None => LoadedSession { session: Session::default(), from_backup: false, corrupt: true, primary_raw: None, backup_raw, backup_plain, password_removed, rewrites_ok },
+        Some(session) => LoadedSession { session, from_backup: true, corrupt: false, primary_raw: None, backup_raw, backup_plain, password_removed, rewrites_ok, blocked },
+        None => LoadedSession { session: Session::default(), from_backup: false, corrupt: true, primary_raw: None, backup_raw, backup_plain, password_removed, rewrites_ok, blocked },
     }
 }
 
@@ -1246,6 +1275,7 @@ impl Store {
         // Karantina sesi rusak dan berkas utama rusak
         // sudah disanitasi load_session di atas; hasil
         // dan kegagalannya ikut akuntansi yang sama.
+        let mut blocked = loaded.blocked.clone();
         let mut passwords_removed = loaded.password_removed;
         let mut rewrites_ok = loaded.rewrites_ok;
         let (session_changed, session_removed) = clean_session_passwords(&mut session);
@@ -1295,10 +1325,15 @@ impl Store {
         let bookmarks_parsed = bookmarks_text
             .as_deref()
             .and_then(|t| serde_json::from_str(t).ok());
-        if bookmarks_parsed.is_none()
-            && bookmarks_text.as_deref().is_some_and(|t| !t.trim().is_empty())
+        if bookmarks_read.decrypt_failed
+            || (bookmarks_parsed.is_none()
+                && (bookmarks_text.as_deref().is_some_and(|t| !t.trim().is_empty())
+                    || (bookmarks_raw.is_none() && dir.join("bookmarks.json").exists())))
         {
-            quarantine_corrupt_file(&dir.join("bookmarks.json"));
+            // Envelope DPAPI gagal dibuka / berkas tidak
+            // terbaca wajib dikarantina: tanpa ini simpan
+            // berikutnya menimpa data lama permanen.
+            if !quarantine_corrupt_file(&dir.join("bookmarks.json")) { blocked.push("bookmarks.json".to_string()); }
         }
         let mut bookmarks =
             canonicalize_loaded_bookmarks(bookmarks_parsed.unwrap_or_default());
@@ -1318,10 +1353,12 @@ impl Store {
         let history_parsed = history_text
             .as_deref()
             .and_then(|t| serde_json::from_str(t).ok());
-        if history_parsed.is_none()
-            && history_text.as_deref().is_some_and(|t| !t.trim().is_empty())
+        if history_read.decrypt_failed
+            || (history_parsed.is_none()
+                && (history_text.as_deref().is_some_and(|t| !t.trim().is_empty())
+                    || (history_raw.is_none() && dir.join("history.json").exists())))
         {
-            quarantine_corrupt_file(&dir.join("history.json"));
+            if !quarantine_corrupt_file(&dir.join("history.json")) { blocked.push("history.json".to_string()); }
         }
         let mut history = canonicalize_loaded_history(history_parsed.unwrap_or_default());
         let (history_changed, history_removed) = clean_history_passwords(&mut history);
@@ -1349,7 +1386,7 @@ impl Store {
         passwords_removed |= loaded_reading.password_removed;
         if loaded_reading.blocked {
             rewrites_ok = false;
-            if reading_path.exists() { quarantine_corrupt_file(&reading_path); }
+            if reading_path.exists() && !quarantine_corrupt_file(&reading_path) { blocked.push("reading-list.json".to_string()); }
         }
         if let Some(rewrite) = &loaded_reading.rewrite {
             rewrites_ok &= rewrite_text_if_unchanged(
@@ -1363,15 +1400,17 @@ impl Store {
         // parse_settings toleran per entri site_zoom rusak
         // (termasuk token NaN/Infinity), bukan default se-file.
         let settings_read = read_profile(&dir.join("settings.json"));
-        if settings_read.decrypt_failed { quarantine_corrupt_file(&dir.join("settings.json")); }
+        if settings_read.decrypt_failed && !quarantine_corrupt_file(&dir.join("settings.json")) { blocked.push("settings.json".to_string()); }
         let settings = settings_read.plain.map(|t| parse_settings(&t)).unwrap_or_default();
         for name in ["settings.json","bookmarks.json","history.json","reading-list.json","session.json",SESSION_BACKUP,SESSION_CORRUPT] {
-            let _ = migrate_profile_file(&dir.join(name));
+            if dir.join(name).exists() && !migrate_profile_file(&dir.join(name)) {
+                rewrites_ok = false;
+            }
         }
         if let Ok(entries) = std::fs::read_dir(&dir) {
             for entry in entries.flatten() {
                 let name = entry.file_name(); let name = name.to_string_lossy();
-                if name.contains(".corrupt-") && name.ends_with(".json") { let _ = migrate_profile_file(&entry.path()); }
+                if name.contains(".corrupt-") && name.ends_with(".json") && !migrate_profile_file(&entry.path()) { rewrites_ok = false; }
             }
         }
         Self {
@@ -1385,22 +1424,28 @@ impl Store {
                 from_backup,
                 corrupt,
                 passwords_cleaned: passwords_removed && rewrites_ok,
+                quarantine_failed: !blocked.is_empty(),
             },
             last_backup_unix,
+            blocked,
             dir,
         }
     }
 
     pub fn save_settings(&self) -> bool {
+        if self.blocked.iter().any(|b| b == "settings.json") { return false; }
         write_json(&self.dir.join("settings.json"), &self.settings)
     }
     pub fn save_bookmarks(&self) -> bool {
+        if self.blocked.iter().any(|b| b == "bookmarks.json") { return false; }
         write_json(&self.dir.join("bookmarks.json"), &self.bookmarks)
     }
     pub fn save_history(&self) -> bool {
+        if self.blocked.iter().any(|b| b == "history.json") { return false; }
         write_json(&self.dir.join("history.json"), &self.history)
     }
     pub fn save_reading_list(&self) -> bool {
+        if self.blocked.iter().any(|b| b == "reading-list.json") { return false; }
         write_json(&self.dir.join("reading-list.json"), &self.reading_list)
     }
     pub fn save_session(&mut self) -> bool {
@@ -1435,6 +1480,9 @@ impl Store {
         if self.dir.as_os_str().is_empty() {
             return true;
         }
+        if self.blocked.iter().any(|b| b == "session.json") {
+            return false;
+        }
         // Salinan sesi yang disimpan dibersihkan kata
         // sandinya (hermod): alamat tab yang sedang
         // dibuka tidak diubah, tetapi session.json dan
@@ -1456,7 +1504,8 @@ impl Store {
         }
         let backup = self.dir.join(SESSION_BACKUP);
         let changed = read_profile(&backup).plain.as_deref() != Some(text.as_str());
-        if should_rotate_backup(now, self.last_backup_unix, changed, force_backup)
+        if !self.blocked.iter().any(|b| b == SESSION_BACKUP)
+            && should_rotate_backup(now, self.last_backup_unix, changed, force_backup)
             && write_profile_text_atomic(&backup, &text)
         {
             self.last_backup_unix = now;
@@ -3274,6 +3323,37 @@ mod tests {
         // penanda run baru sudah menggantikan tanda clean lama
         let penanda = std::fs::read_to_string(dir.join(RUNNING_MARKER)).unwrap();
         assert!(penanda.starts_with("run "));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn envelope_rusak_dikarantina_dan_sesi_25_tab_utuh() {
+        let dir = dir_tes("envelope-rusak");
+        let rusak = r#"{"hampa_dpapi_v1":"!!!bukan-base64"}"#;
+        std::fs::write(dir.join("bookmarks.json"), rusak).unwrap();
+        std::fs::write(dir.join("history.json"), rusak).unwrap();
+        let mut s = Store::load(dir.clone());
+        assert!(s.bookmarks.is_empty() && s.history.is_empty());
+        let karantina: Vec<String> = std::fs::read_dir(&dir).unwrap().flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".corrupt-")).collect();
+        assert_eq!(karantina.len(), 2, "{karantina:?}");
+        for nama in &karantina {
+            assert_eq!(isi_berkas(&dir.join(nama)), rusak);
+        }
+        assert!(s.save_bookmarks());
+        for nama in &karantina {
+            assert_eq!(isi_berkas(&dir.join(nama)), rusak, "karantina tidak ditimpa simpan");
+        }
+        s.session.tabs = (0..25).map(|i| SessionTab {
+            url: format!("https://tab{i}.example/"), title: format!("Tab {i}"),
+            pinned: i == 0, muted: false, group: None,
+        }).collect();
+        s.session.active = 24;
+        assert!(s.save_session());
+        let s2 = Store::load(dir.clone());
+        assert_eq!(s2.session.tabs.len(), 25);
+        assert_eq!(s2.session.active, 24);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
