@@ -15340,6 +15340,137 @@ pub fn copy_origin_failure_toast(en: bool) -> &'static str {
     }
 }
 
+/// Nilai persis baris "Salin alamat lengkap" panel Info
+/// situs: alamat tab pemilik panel apa adanya, termasuk
+/// skema, host, port (bawaan pun), path, query, dan
+/// fragment, kecuali userinfo di authority yang dibuang
+/// seluruhnya (nama pengguna dan kata sandi, bukan kata
+/// sandi saja), jadi kredensial mirip domain tidak ikut
+/// tersalin dan tidak menyamar jadi host. Selain
+/// userinfo tidak ada yang dinormalkan: huruf besar
+/// skema/host, host IDN unicode, port bawaan, dan isi
+/// path/query/fragment dipertahankan persis seperti
+/// alamat tabnya. Query/fragment memang ikut apa adanya
+/// atas klik eksplisit ini, jadi barisnya wajib
+/// memperingatkan itu sebelum klik (query bisa berisi
+/// token); judul baris dan toast sengaja tidak
+/// menampilkan nilainya supaya token itu tidak ikut
+/// tampil di panel/toast. Hanya http/https berhost sah
+/// (gerbang yang sama dengan Salin origin: host angka
+/// bertitik tidak sah, punycode rusak, port tidak sah
+/// ditolak); file/data/about/blob/beranda/skema lain
+/// None, barisnya nonaktif beralasan dan clipboard
+/// tidak diubah. Spasi/karakter kontrol di mana pun
+/// menolak alamatnya, jadi salinan tidak bisa
+/// menyisipkan baris baru. Murni membaca URL di memori:
+/// nol proses, renderer, atau fetch baru.
+pub fn copy_full_address_value(url: &str) -> Option<String> {
+    if url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+    // Gerbang kesahihan yang sama dengan Salin origin;
+    // nilainya sendiri tidak dipakai supaya alamatnya
+    // tetap persis, bukan bentuk kanonis origin.
+    copy_origin_value(url)?;
+    let (scheme, rest) = url.split_once("://")?;
+    let authority_end = rest
+        .find(['/', '\\', '?', '#'])
+        .unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let hostport = match authority.rfind('@') {
+        // Userinfo sampai '@' terakhir di authority saja;
+        // '@' di path/query/fragment bukan userinfo dan
+        // ikut apa adanya.
+        Some(at) => &authority[at + 1..],
+        None => authority,
+    };
+    Some(format!(
+        "{scheme}://{hostport}{}",
+        &rest[authority_end..]
+    ))
+}
+
+/// Judul + rincian baris "Salin alamat lengkap": judul
+/// tidak menampilkan nilainya (alamat lengkap bisa
+/// memuat token di query, tidak perlu tampil di panel),
+/// jadi rincian sebelum klik yang wajib menyebut persis
+/// isinya: alamat apa adanya termasuk path, query, dan
+/// fragment, hanya userinfo yang dibuang, dan query
+/// bisa berisi token (fengbo, sigyn, bixia, eir: toast
+/// sesudah klik saja tidak cukup). Di tab privat/sekali
+/// pakai rincian juga menyebut clipboard sistem tetap
+/// bisa dibaca aplikasi lain walau penyalinannya
+/// in-process. Tanpa alamat sah baris tetap tampil
+/// nonaktif beralasan, bukan hilang diam-diam atau
+/// menyalin alamat basi. Menyalin alamat bukan bukti
+/// situs aman/resmi/tepercaya, jadi label tidak pernah
+/// mengklaim itu.
+pub fn copy_full_address_row(
+    value: Option<&str>,
+    en: bool,
+    private: bool,
+) -> (String, String) {
+    match value {
+        Some(_) => {
+            let mut detail = if en {
+                "Exact address including path, query, and fragment \u{2014} only userinfo removed; the query can contain tokens."
+                    .to_string()
+            } else {
+                "Alamat persis termasuk path, query, dan fragment \u{2014} hanya userinfo dibuang; query bisa berisi token."
+                    .to_string()
+            };
+            if private {
+                detail.push_str(if en {
+                    " Other apps can still read the current clipboard."
+                } else {
+                    " Aplikasi lain tetap dapat membaca clipboard saat ini."
+                });
+            }
+            (
+                if en {
+                    "Copy full address".into()
+                } else {
+                    "Salin alamat lengkap".into()
+                },
+                detail,
+            )
+        }
+        None => (
+            if en {
+                "Copy full address".into()
+            } else {
+                "Salin alamat lengkap".into()
+            },
+            if en {
+                "Full address is not available for this page.".into()
+            } else {
+                "Alamat lengkap tidak tersedia untuk halaman ini.".into()
+            },
+        ),
+    }
+}
+
+/// Toast sesudah alamat lengkap benar-benar masuk
+/// clipboard: menyebut alamat lengkap tersalin, tanpa
+/// menampilkan nilainya (query bisa berisi token) dan
+/// tanpa klaim situs aman/tepercaya.
+pub fn copy_full_address_toast(en: bool) -> &'static str {
+    if en {
+        "Full address copied"
+    } else {
+        "Alamat lengkap tersalin"
+    }
+}
+
+/// Toast gagal salin alamat lengkap, tanpa memuat alamat.
+pub fn copy_full_address_failure_toast(en: bool) -> &'static str {
+    if en {
+        "Failed to copy full address"
+    } else {
+        "Gagal menyalin alamat lengkap"
+    }
+}
+
 /// Keadaan ikon keamanan bilah alamat dari klasifikasi
 /// yang sama dengan panel Info situs: gembok hanya buat
 /// HTTPS tanpa error sertifikat host, peringatan buat
@@ -26314,6 +26445,133 @@ mod tests {
         assert_eq!(
             copy_origin_failure_toast(true),
             "Failed to copy origin"
+        );
+    }
+
+    #[test]
+    fn salin_alamat_lengkap_panel_info_situs() {
+        // Persis apa adanya kecuali userinfo dibuang
+        // seluruhnya: path, query (token ikut atas klik
+        // eksplisit), dan fragment dipertahankan persis,
+        // port nonbawaan ikut.
+        let value = copy_full_address_value(
+            "https://user:sandi@contoh.id:8443/a/b?token=x&y=1#frag",
+        )
+        .unwrap();
+        assert_eq!(value, "https://contoh.id:8443/a/b?token=x&y=1#frag");
+        // Nama pengguna saja dan userinfo menipu mirip
+        // domain ikut dibuang, bukan cuma kata sandinya;
+        // '@' di path/query/fragment bukan userinfo.
+        assert_eq!(
+            copy_full_address_value(
+                "https://bank.example:443@evil.example/login?next=a@b#c@d"
+            )
+            .as_deref(),
+            Some("https://evil.example/login?next=a@b#c@d")
+        );
+        assert_eq!(
+            copy_full_address_value("https://@contoh.id/@pengguna")
+                .as_deref(),
+            Some("https://contoh.id/@pengguna")
+        );
+        // Tanpa userinfo alamatnya utuh persis: huruf
+        // besar, port bawaan, host IDN unicode, dan
+        // query/fragment tidak dinormalkan diam-diam.
+        for url in [
+            "HTTPS://Example.COM:443/A?B=1#C",
+            "http://example.com:80/x",
+            "https://m\u{fc}nchen.example/p?q=1#f",
+            "https://[2001:db8::1]:8443/x?y=1#z",
+            "http://localhost:8080/x",
+            "https://contoh.id",
+            "https://contoh.id?hanya=query",
+            "https://contoh.id#hanya-fragment",
+        ] {
+            assert_eq!(
+                copy_full_address_value(url).as_deref(),
+                Some(url),
+                "{url}"
+            );
+        }
+        // Keterangan SEBELUM klik wajib menyebut termasuk
+        // path/query/fragment, hanya userinfo dibuang,
+        // dan query bisa berisi token; judul dan toast
+        // tidak menampilkan nilainya supaya token query
+        // tidak tampil di panel/toast.
+        let (title, detail) =
+            copy_full_address_row(Some(&value), false, false);
+        assert_eq!(title, "Salin alamat lengkap");
+        assert!(!title.contains("token"), "{title}");
+        assert!(
+            detail.contains(
+                "termasuk path, query, dan fragment \u{2014} hanya userinfo dibuang"
+            ),
+            "{detail}"
+        );
+        assert!(detail.contains("query bisa berisi token"), "{detail}");
+        assert!(!detail.contains("clipboard"), "{detail}");
+        assert_eq!(copy_full_address_toast(false), "Alamat lengkap tersalin");
+        assert_eq!(copy_full_address_toast(true), "Full address copied");
+        let (title, detail) =
+            copy_full_address_row(Some(&value), true, false);
+        assert_eq!(title, "Copy full address");
+        assert!(
+            detail.contains(
+                "including path, query, and fragment \u{2014} only userinfo removed"
+            ),
+            "{detail}"
+        );
+        assert!(
+            detail.contains("the query can contain tokens"),
+            "{detail}"
+        );
+        // Tab privat: rincian jujur clipboard sistem bisa
+        // dibaca aplikasi lain.
+        let (_, detail) = copy_full_address_row(Some(&value), false, true);
+        assert!(detail.contains("dapat membaca clipboard"), "{detail}");
+        // Tanpa host/alamat sah: tidak ada nilai, baris
+        // nonaktif beralasan dua bahasa, alamat di dalam
+        // blob: tidak diambil, spasi/karakter kontrol
+        // ditolak supaya salinan tidak menyisipkan baris.
+        for url in [
+            "file:///C:/x.html",
+            "data:text/html,halo",
+            "about:blank",
+            "blob:https://example.com/550e8400-e29b-41d4-a716-446655440000",
+            HOME_URL,
+            "",
+            "ftp://example.com/x",
+            "https://example.com:99999/x",
+            "https:///x",
+            "https://999.1.1.1/x",
+            "https://xn--a.example/",
+            "https://contoh.id/a b?x=1",
+            "https://contoh.id/a\nhttps://jahat.example/",
+        ] {
+            assert_eq!(copy_full_address_value(url), None, "{url}");
+        }
+        assert_eq!(
+            copy_full_address_row(None, false, false),
+            (
+                "Salin alamat lengkap".to_string(),
+                "Alamat lengkap tidak tersedia untuk halaman ini."
+                    .to_string()
+            )
+        );
+        assert_eq!(
+            copy_full_address_row(None, true, false),
+            (
+                "Copy full address".to_string(),
+                "Full address is not available for this page.".to_string()
+            )
+        );
+        assert_eq!(
+            copy_full_address_failure_toast(false),
+            "Gagal menyalin alamat lengkap"
+        );
+        assert_eq!(
+            copy_full_address_failure_toast(true),
+            "Failed to copy full address"
         );
     }
 

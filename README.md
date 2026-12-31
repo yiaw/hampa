@@ -66,8 +66,12 @@ origin row below it copies only `scheme://host`, plus a
 non-default port when there is one; an internationalized host is
 copied in its canonical punycode form, not its Unicode look-alike
 form, and pages without an HTTP/HTTPS origin show the row disabled
-with the reason. Copying a host or an origin is not proof that a
-site is safe, official, or trusted.
+with the reason. The Copy full address row below it copies the
+tab's address exactly as it is, including path, query, and
+fragment — only userinfo is removed, and its label warns before
+the click that the query can contain tokens. Copying a host, an
+origin, or a full address is not proof that a site is safe,
+official, or trusted.
 
 Full feature list, how it works, measurements, and limitations:
 [DOCS.md](DOCS.md).
