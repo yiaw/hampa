@@ -25,7 +25,7 @@ jobs:
           Compress-Archive -Path hampa.exe, LICENSE, README.md, DOCS.md -DestinationPath hampa-windows-x64.zip
           (Get-FileHash hampa-windows-x64.zip -Algorithm SHA256).Hash | Out-File hampa-windows-x64.zip.sha256
           "$((Get-FileHash hampa.exe -Algorithm SHA256).Hash.ToLower())  hampa.exe" | Out-File hampa.exe.sha256 -Encoding ascii
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@v3
         with:
           files: |
             hampa.exe
