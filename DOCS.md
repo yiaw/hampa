@@ -1,7 +1,7 @@
 # Hampa documentation
 
 Detail moved out of the README so the front page stays short. This
-describes the current `main` branch and the v0.19.43 release.
+describes the current `main` branch and the v0.19.44 release.
 
 ## Install detail
 
@@ -57,6 +57,13 @@ design, not a current benchmark.
   the strip keeps the active tab visible and puts the rest behind
   an overflow button that opens the open-tabs search; narrow tabs
   show their favicon only.
+- Narrow windows: the toolbar folds in stages based on the client
+  width in logical pixels, keeping the address bar at least 240
+  logical pixels wide while any stage allows it. The RAM meter
+  folds first, then downloads, home, the bookmark star, and
+  forward; back, reload, the address bar, and the menu always
+  stay, and folded actions remain in that same menu with full
+  labels. No extra process or renderer is involved.
 - Private tabs (Ctrl+Shift+N, no history) and disposable tabs
   (Ctrl+Shift+E: isolated data folder deleted on close, auto-close
   timer). Links opened from a private or disposable tab stay in that

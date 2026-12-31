@@ -1,6 +1,6 @@
 [package]
 name = "hampa"
-version = "0.19.43"
+version = "0.19.44"
 edition = "2021"
 description = "Hampa: a lightweight Windows browser in Rust"
 license = "MIT"

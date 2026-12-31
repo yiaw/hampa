@@ -7014,6 +7014,110 @@ pub fn tab_strip_window(count: usize, active: usize, capacity: usize) -> (usize,
     (start, start + capacity)
 }
 
+/// Lebar minimum kolom alamat dalam DIP (piksel logis,
+/// mengikuti skala DPI jendela) yang dijaga selama masih
+/// bisa: cukup buat ikon keamanan, bantalan, kursor, dan
+/// sekitar 28-32 karakter sehingga host tetap terbaca.
+/// Di bawah ini font tidak diperkecil; tombol sekunder
+/// yang dilipat ke menu yang sudah ada.
+pub const ADDRESS_MIN_DIP: i32 = 240;
+
+/// Tombol toolbar mana yang masih tampil pada lebar
+/// jendela tertentu. Kembali, muat ulang, kolom alamat,
+/// dan menu selalu tampil; yang di sini dilipat bertahap
+/// ke menu yang sama (unduhan, tidurkan tab lain,
+/// riwayat, mode baca, info situs, dan pengaturan memang
+/// sudah ada di menu itu; maju, beranda, dan tambah
+/// bookmark ditambahkan menu hanya saat tombolnya
+/// terlipat). Nol proses, renderer, atau kontrol baru:
+/// ini murni keputusan tata letak.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ToolbarFold {
+    pub show_forward: bool,
+    pub show_home: bool,
+    pub show_star: bool,
+    pub show_ram: bool,
+    pub show_downloads: bool,
+}
+
+impl ToolbarFold {
+    pub const FULL: Self = Self {
+        show_forward: true,
+        show_home: true,
+        show_star: true,
+        show_ram: true,
+        show_downloads: true,
+    };
+    /// Tahap paling sempit: hanya kembali, muat ulang,
+    /// alamat, dan menu.
+    pub const CORE: Self = Self {
+        show_forward: false,
+        show_home: false,
+        show_star: false,
+        show_ram: false,
+        show_downloads: false,
+    };
+}
+
+/// Lebar kolom alamat dalam DIP pada lebar area klien
+/// `client_dip` dan tahap lipat `fold`. Angkanya harus
+/// sama dengan geometri toolbar native: margin kiri 6,
+/// tombol 38 dengan celah 2, alamat mulai 8 sesudah
+/// tombol kiri terakhir dan berhenti 4 sebelum tombol
+/// kanan pertama, meter RAM 118, unduhan 44, menu 38,
+/// margin kanan 6.
+pub fn toolbar_address_dip(client_dip: i32, fold: ToolbarFold) -> i32 {
+    let left_buttons = 2 + fold.show_forward as i32 + fold.show_home as i32;
+    let edit_left = 6 + left_buttons * 38 + (left_buttons - 1) * 2 + 8;
+    let right_buttons = 38
+        + if fold.show_star { 38 } else { 0 }
+        + if fold.show_ram { 118 } else { 0 }
+        + if fold.show_downloads { 44 } else { 0 };
+    let edit_right = client_dip - 6 - right_buttons - 4;
+    edit_right - edit_left
+}
+
+/// Tahap lipat toolbar buat lebar area klien dalam DIP
+/// (lebar fisik klien dibagi skala DPI jendela, bukan
+/// lebar monitor: pada 150% ruang logis menyusut walau
+/// piksel fisik terlihat banyak). Urutan menyusut: meter
+/// RAM (label informasi) hilang dulu, lalu tombol
+/// sekunder unduhan, beranda, bintang, dan terakhir
+/// maju; kolom alamat menyusut terakhir dan dijaga
+/// minimal ADDRESS_MIN_DIP selama tahap mana pun masih
+/// bisa. Di bawah tahap inti alamat ikut menyusut tapi
+/// tidak pernah tumpang tindih tombol: lebarnya tetap
+/// positif sampai jendela sekitar 140 DIP.
+pub fn toolbar_fold(client_dip: i32) -> ToolbarFold {
+    // Tiap tahap mematikan satu tombol lagi dari tahap
+    // sebelumnya, urutan di atas.
+    const STAGES: [ToolbarFold; 6] = [
+        ToolbarFold::FULL,
+        ToolbarFold { show_ram: false, ..ToolbarFold::FULL },
+        ToolbarFold { show_ram: false, show_downloads: false, ..ToolbarFold::FULL },
+        ToolbarFold {
+            show_ram: false,
+            show_downloads: false,
+            show_home: false,
+            ..ToolbarFold::FULL
+        },
+        ToolbarFold {
+            show_ram: false,
+            show_downloads: false,
+            show_home: false,
+            show_star: false,
+            ..ToolbarFold::FULL
+        },
+        ToolbarFold::CORE,
+    ];
+    for stage in STAGES {
+        if toolbar_address_dip(client_dip, stage) >= ADDRESS_MIN_DIP {
+            return stage;
+        }
+    }
+    ToolbarFold::CORE
+}
+
 /// Jumlah anggota grup bernama itu, buat label grup terlipat.
 pub fn group_member_count(groups: &[Option<String>], nama: &str) -> usize {
     groups.iter().filter(|g| g.as_deref() == Some(nama)).count()
@@ -18816,6 +18920,64 @@ mod tests {
         assert_eq!(tab_strip_window(50, 999, 40), (10, 50));
         // kapasitas satu: yang tampil tab aktif saja
         assert_eq!(tab_strip_window(50, 17, 1), (17, 18));
+    }
+
+    #[test]
+    fn toolbar_sempit_melipat_bertahap_alamat_dijaga() {
+        // jendela lebar: semua tombol tampil
+        assert_eq!(toolbar_fold(1280), ToolbarFold::FULL);
+        assert_eq!(toolbar_address_dip(1280, ToolbarFold::FULL), 860);
+        // ambang tiap tahap persis saat alamat menyentuh
+        // minimum 240 DIP: penuh 660, tanpa meter RAM 542,
+        // tanpa unduhan 498, tanpa beranda 458, tanpa
+        // bintang 420, inti saja 380
+        for (dip, ram, dl, home, star, fwd) in [
+            (660, true, true, true, true, true),
+            (659, false, true, true, true, true),
+            (542, false, true, true, true, true),
+            (541, false, false, true, true, true),
+            (498, false, false, true, true, true),
+            (497, false, false, false, true, true),
+            (458, false, false, false, true, true),
+            (457, false, false, false, false, true),
+            (420, false, false, false, false, true),
+            (419, false, false, false, false, false),
+            (380, false, false, false, false, false),
+        ] {
+            let fold = toolbar_fold(dip);
+            assert_eq!(
+                (fold.show_ram, fold.show_downloads, fold.show_home, fold.show_star, fold.show_forward),
+                (ram, dl, home, star, fwd),
+                "lebar {dip} DIP"
+            );
+            assert!(
+                toolbar_address_dip(dip, fold) >= ADDRESS_MIN_DIP,
+                "alamat di bawah minimum pada {dip} DIP"
+            );
+        }
+        // urutan menyusut tidak pernah mundur: tombol yang
+        // sudah terlipat tidak muncul lagi di lebar lebih
+        // sempit, dan alamat tidak pernah negatif/tumpang
+        // tindih sampai jendela ekstrem 200 DIP
+        let mut prev = ToolbarFold::FULL;
+        for dip in (200..=1280).rev() {
+            let fold = toolbar_fold(dip);
+            assert!(!fold.show_ram || prev.show_ram, "meter RAM balik di {dip}");
+            assert!(!fold.show_downloads || prev.show_downloads, "unduhan balik di {dip}");
+            assert!(!fold.show_home || prev.show_home, "beranda balik di {dip}");
+            assert!(!fold.show_star || prev.show_star, "bintang balik di {dip}");
+            assert!(!fold.show_forward || prev.show_forward, "maju balik di {dip}");
+            assert!(toolbar_address_dip(dip, fold) > 0, "alamat habis di {dip}");
+            prev = fold;
+        }
+        // di bawah 380 DIP alamat ikut menyusut apa adanya
+        // (bisa diketik, host masih terbaca sebagian),
+        // bukan tombol yang menimpanya
+        assert_eq!(toolbar_fold(320), ToolbarFold::CORE);
+        assert_eq!(toolbar_address_dip(320, ToolbarFold::CORE), 180);
+        assert_eq!(toolbar_address_dip(200, ToolbarFold::CORE), 60);
+        assert_eq!(toolbar_fold(0), ToolbarFold::CORE);
+        assert_eq!(toolbar_fold(-50), ToolbarFold::CORE);
     }
 
     #[test]

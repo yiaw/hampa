@@ -13372,6 +13372,11 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
             "viewSource" => app.view_source_active(window, w, h),
             "reload" => app.reload_active(window, false, w, h),
             "hardReload" => app.reload_active(window, true, w, h),
+            // Menu saja saat tombol beranda terlipat di
+            // jendela sempit, tanpa shortcut keyboard baru:
+            // jalur yang sama persis dengan klik tombolnya.
+            // Maju terlipat memakai arm "forward" di atas.
+            "home" => app.navigate_active(window, HOME_URL, w, h),
             "close" => {
                 let i = app.active;
                 app.close_tab(window, i, w, h);

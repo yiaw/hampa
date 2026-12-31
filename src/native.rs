@@ -554,27 +554,53 @@ fn s(scale: f64, v: i32) -> i32 {
     (v as f64 * scale).round() as i32
 }
 
-/// Rect tombol toolbar: [back, fwd, reload, home, star, ram, dl, menu]
-fn toolbar_rects(w: i32, scale: f64) -> [RECT; 8] {
+/// Tata letak toolbar satu sumber buat lukisan, klik,
+/// dan kolom alamat. Rect tombol: [back, fwd, reload,
+/// home, star, ram, dl, menu]; None berarti tombol itu
+/// terlipat ke menu pada lebar jendela ini (keputusan
+/// logic::toolbar_fold dari lebar area klien dalam DIP),
+/// jadi tidak digambar dan tidak bisa diklik, dan kolom
+/// alamat memakai ruangnya. Kembali, muat ulang, dan
+/// menu selalu ada; tidak ada kontrol/proses baru.
+struct ToolbarLayout {
+    rects: [Option<RECT>; 8],
+    fold: hampa::logic::ToolbarFold,
+}
+
+fn toolbar_layout(w: i32, scale: f64) -> ToolbarLayout {
+    let scale = if scale > 0.0 { scale } else { 1.0 };
+    let fold = hampa::logic::toolbar_fold((w as f64 / scale).round() as i32);
     let y = s(scale, 46);
     let h = s(scale, 36);
     let bw = s(scale, 38);
+    let mut rects: [Option<RECT>; 8] = [None; 8];
+    // Kiri: kembali, maju, muat ulang, beranda yang masih
+    // tampil berurutan rapat dari margin kiri.
     let mut x = s(scale, 6);
-    let mut rects = [RECT { left: 0, top: 0, right: 0, bottom: 0 }; 8];
-    for i in 0..4 {
-        rects[i] = RECT { left: x, top: y, right: x + bw, bottom: y + h };
-        x += bw + s(scale, 2);
+    for (i, shown) in [true, fold.show_forward, true, fold.show_home].iter().enumerate() {
+        if *shown {
+            rects[i] = Some(RECT { left: x, top: y, right: x + bw, bottom: y + h });
+            x += bw + s(scale, 2);
+        }
     }
-    let menu_w = s(scale, 38);
-    let dl_w = s(scale, 44);
-    let ram_w = s(scale, 118);
-    let star_w = s(scale, 38);
-    let right = w - s(scale, 6);
-    rects[7] = RECT { left: right - menu_w, top: y, right, bottom: y + h };
-    rects[6] = RECT { left: rects[7].left - dl_w, top: y, right: rects[7].left, bottom: y + h };
-    rects[5] = RECT { left: rects[6].left - ram_w, top: y, right: rects[6].left, bottom: y + h };
-    rects[4] = RECT { left: rects[5].left - star_w, top: y, right: rects[5].left, bottom: y + h };
-    rects
+    // Kanan: menu selalu di ujung, lalu unduhan, meter
+    // RAM, bintang yang masih tampil menempel ke kirinya,
+    // jadi urutan kiri-ke-kanan bintang, RAM, unduhan,
+    // menu tidak berubah saat sebagian terlipat.
+    let mut right = w - s(scale, 6);
+    for (i, shown, width) in [
+        (7usize, true, 38),
+        (6, fold.show_downloads, 44),
+        (5, fold.show_ram, 118),
+        (4, fold.show_star, 38),
+    ] {
+        if shown {
+            let bw = s(scale, width);
+            rects[i] = Some(RECT { left: right - bw, top: y, right, bottom: y + h });
+            right -= bw;
+        }
+    }
+    ToolbarLayout { rects, fold }
 }
 
 /// Lebar chip penanda nama pengguna mirip domain di
@@ -601,11 +627,27 @@ fn address_warning_width(w: i32, scale: f64, warning: &str) -> i32 {
 }
 
 fn base_edit_rect(w: i32, scale: f64) -> RECT {
-    let rects = toolbar_rects(w, scale);
+    let layout = toolbar_layout(w, scale);
+    // Alamat di antara tombol kiri terakhir yang tampil
+    // dan tombol kanan pertama yang tampil (menu selalu
+    // ada), jadi tombol terlipat mengembalikan ruangnya
+    // ke alamat dan tidak ada yang tumpang tindih.
+    let left_end = layout.rects[..4]
+        .iter()
+        .flatten()
+        .map(|r| r.right)
+        .max()
+        .unwrap_or(s(scale, 6));
+    let right_start = layout.rects[4..]
+        .iter()
+        .flatten()
+        .map(|r| r.left)
+        .min()
+        .unwrap_or(w - s(scale, 6));
     RECT {
-        left: rects[3].right + s(scale, 8),
+        left: left_end + s(scale, 8),
         top: s(scale, 49),
-        right: rects[4].left - s(scale, 4),
+        right: right_start - s(scale, 4),
         bottom: s(scale, 79),
     }
 }
@@ -1178,16 +1220,20 @@ unsafe fn paint(hwnd: HWND, sh: &Shared) {
     // toolbar
     let bar = RECT { left: 0, top: s(scale, 40), right: w, bottom: s(scale, CHROME_H) };
     fill(mem, &bar, p.bg2);
-    let rects = toolbar_rects(w, scale);
+    let rects = toolbar_layout(w, scale).rects;
     // Ikon toolbar pakai font 18px: glyph 14px terbaca
     // mungil di area klik 38px dan kalah dari chip RAM.
+    // Tombol terlipat (None) tidak digambar; aksinya ada
+    // di menu tiga titik yang selalu tampil.
     SelectObject(mem, sh.font_reader as _);
     let glyphs = ["←", "→", if snap.loading { "✕" } else { "↻" }, "⌂"];
     for (i, g) in glyphs.iter().enumerate() {
-        if in_rect(&rects[i], sh.hover.0, sh.hover.1) {
-            round_card(mem, &rects[i], p.field, p.line);
+        if let Some(r) = &rects[i] {
+            if in_rect(r, sh.hover.0, sh.hover.1) {
+                round_card(mem, r, p.field, p.line);
+            }
+            text(mem, r, g, p.fg, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
         }
-        text(mem, &rects[i], g, p.fg, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
     }
     SelectObject(mem, sh.font as _);
     let er = base_edit_rect(w, scale);
@@ -1231,33 +1277,43 @@ unsafe fn paint(hwnd: HWND, sh: &Shared) {
             DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
         );
     }
+    if let Some(r) = &rects[4] {
+        SelectObject(mem, sh.font_reader as _);
+        text(
+            mem,
+            r,
+            if snap.bookmarked { "★" } else { "☆" },
+            if snap.bookmarked { p.accent } else { p.fg },
+            DT_SINGLELINE | DT_VCENTER | DT_CENTER,
+        );
+    }
+    if let Some(r) = &rects[5] {
+        SelectObject(mem, sh.font as _);
+        round_card(mem, r, p.bg2, p.line);
+        // Meter RAM informasi latar, bukan aksi: teks redup
+        // supaya tidak jadi elemen paling mencolok di toolbar.
+        // Meter ini yang pertama hilang saat jendela sempit;
+        // klik tidurkan tab lain tetap ada di menu.
+        text(
+            mem,
+            r,
+            &format!("RAM {} MB", snap.ram_mb),
+            p.muted,
+            DT_SINGLELINE | DT_VCENTER | DT_CENTER,
+        );
+    }
     SelectObject(mem, sh.font_reader as _);
-    text(
-        mem,
-        &rects[4],
-        if snap.bookmarked { "★" } else { "☆" },
-        if snap.bookmarked { p.accent } else { p.fg },
-        DT_SINGLELINE | DT_VCENTER | DT_CENTER,
-    );
-    SelectObject(mem, sh.font as _);
-    round_card(mem, &rects[5], p.bg2, p.line);
-    // Meter RAM informasi latar, bukan aksi: teks redup
-    // supaya tidak jadi elemen paling mencolok di toolbar.
-    text(
-        mem,
-        &rects[5],
-        &format!("RAM {} MB", snap.ram_mb),
-        p.muted,
-        DT_SINGLELINE | DT_VCENTER | DT_CENTER,
-    );
-    let dl = if snap.downloads_active > 0 {
-        format!("↓ {}", snap.downloads_active)
-    } else {
-        "↓".to_string()
-    };
-    SelectObject(mem, sh.font_reader as _);
-    text(mem, &rects[6], &dl, p.fg, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
-    text(mem, &rects[7], "⋮", p.fg, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
+    if let Some(r) = &rects[6] {
+        let dl = if snap.downloads_active > 0 {
+            format!("↓ {}", snap.downloads_active)
+        } else {
+            "↓".to_string()
+        };
+        text(mem, r, &dl, p.fg, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
+    }
+    if let Some(r) = &rects[7] {
+        text(mem, r, "⋮", p.fg, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
+    }
     SelectObject(mem, sh.font as _);
 
     if paint_rect.bottom > s(scale, CHROME_H) {
@@ -2562,7 +2618,7 @@ fn reader_label(lang_en: bool, state: &str) -> String {
     }
 }
 
-unsafe fn show_menu(hwnd: HWND, x: i32, y: i32, lang_en: bool, close_others: usize, close_right: usize, group_items: Vec<(String, String)>, reading_add: &str, pdf_save: &str, screenshot_save: &str, open_private: &str, open_disposable: &str, closed_group: &str, copy_title_address: &str, copy_clean_address: &str, reader_menu: &str, pip_menu: &str, site_info_menu: &str, qr_menu: &str, copy_markdown_link: &str, copy_all_markdown_links: &str) {
+unsafe fn show_menu(hwnd: HWND, x: i32, y: i32, lang_en: bool, close_others: usize, close_right: usize, group_items: Vec<(String, String)>, reading_add: &str, pdf_save: &str, screenshot_save: &str, open_private: &str, open_disposable: &str, closed_group: &str, copy_title_address: &str, copy_clean_address: &str, reader_menu: &str, pip_menu: &str, site_info_menu: &str, qr_menu: &str, copy_markdown_link: &str, copy_all_markdown_links: &str, fold: hampa::logic::ToolbarFold, bookmarked: bool, downloads_active: usize) {
     let menu = CreatePopupMenu();
     // Label tutup massal menyebut jumlah persis yang akan
     // tertutup (Baldur); nol target itemnya tidak ditampilkan.
@@ -2681,6 +2737,57 @@ unsafe fn show_menu(hwnd: HWND, x: i32, y: i32, lang_en: bool, close_others: usi
             ("Pengaturan".into(), "settings".into(), 12, true),
         ]
     };
+    // Tombol toolbar yang terlipat karena jendela sempit
+    // masuk menu ini dengan label utuh, hanya saat
+    // terlipat: maju, beranda, tambah/hapus bookmark.
+    // Unduhan dan tidurkan tab lain (klik meter RAM)
+    // sudah jadi item tetap di atas, jadi tidak dobel.
+    // Id 216-218, di atas item tetap terakhir 215.
+    let mut folded_items: Vec<(String, String, u32, bool)> = Vec::new();
+    if !fold.show_forward {
+        folded_items.push((
+            if lang_en { "Forward".into() } else { "Maju".into() },
+            "forward".into(),
+            216,
+            true,
+        ));
+    }
+    if !fold.show_home {
+        folded_items.push((
+            if lang_en { "Home".into() } else { "Beranda".into() },
+            "home".into(),
+            217,
+            true,
+        ));
+    }
+    if !fold.show_star {
+        folded_items.push((
+            match (lang_en, bookmarked) {
+                (true, true) => "Remove bookmark".into(),
+                (true, false) => "Add bookmark".into(),
+                (false, true) => "Hapus bookmark".into(),
+                (false, false) => "Tambah bookmark".into(),
+            },
+            "bookmark".into(),
+            218,
+            true,
+        ));
+    }
+    for (i, item) in folded_items.into_iter().enumerate() {
+        items.insert(i, item);
+    }
+    // Tombol unduhan terlipat membawa jumlah unduhan
+    // aktifnya ke label menu, jadi unduhan jalan tidak
+    // hilang diam-diam di jendela sempit.
+    if !fold.show_downloads && downloads_active > 0 {
+        if let Some(item) = items.iter_mut().find(|(_, action, _, _)| action == "downloads") {
+            item.0 = if lang_en {
+                format!("Downloads ({downloads_active} active)\tCtrl+J")
+            } else {
+                format!("Unduhan ({downloads_active} aktif)\tCtrl+J")
+            };
+        }
+    }
     // Item grup tab dinamis sesudah item tetap: buat grup,
     // masuk grup yang ada, keluar, bubarkan. Id mulai 31
     // (1-29 item tetap lama, 30 cari tab terbuka, 200 mode
@@ -2803,8 +2910,12 @@ unsafe fn on_click(hwnd: HWND, x: i32, y: i32) {
             push_action(Action::Shortcut("siteInfo".into()));
             return;
         }
-        let rects = toolbar_rects(w, scale);
+        let layout = toolbar_layout(w, scale);
+        let rects = layout.rects;
         for (i, r) in rects.iter().enumerate() {
+            // Tombol terlipat tidak punya target klik
+            // tersembunyi di bawah kolom alamat.
+            if let Some(r) = r {
             if in_rect(r, x, y) {
                 match i {
                     0 => push_action(Action::Back),
@@ -2908,12 +3019,13 @@ unsafe fn on_click(hwnd: HWND, x: i32, y: i32) {
                                     ));
                                 }
                             }
-                            show_menu(hwnd, r.left, r.bottom, snap.lang_en, count(false), count(true), group_items, &snap.reading_add, &snap.pdf_save, &snap.screenshot_save, &snap.open_private, &snap.open_disposable, &snap.closed_group, &snap.copy_title_address, &snap.copy_clean_address, &snap.reader_menu, &snap.pip_menu, &snap.site_info_menu, &snap.qr_menu, &snap.copy_markdown_link, &snap.copy_all_markdown_links)
+                            show_menu(hwnd, r.left, r.bottom, snap.lang_en, count(false), count(true), group_items, &snap.reading_add, &snap.pdf_save, &snap.screenshot_save, &snap.open_private, &snap.open_disposable, &snap.closed_group, &snap.copy_title_address, &snap.copy_clean_address, &snap.reader_menu, &snap.pip_menu, &snap.site_info_menu, &snap.qr_menu, &snap.copy_markdown_link, &snap.copy_all_markdown_links, layout.fold, snap.bookmarked, snap.downloads_active)
                         }
                     }
                     _ => {}
                 }
                 return;
+            }
             }
         }
         return;
@@ -3915,7 +4027,11 @@ unsafe fn layout_edit(hwnd: HWND) {
         let mut client: RECT = std::mem::zeroed();
         GetClientRect(hwnd, &mut client);
         let r = edit_rect(client.right, scale, &warning, &security);
-        MoveWindow(edit, r.left, r.top, (r.right - r.left).max(40), r.bottom - r.top, 1);
+        // Lebar persis rect-nya: lantai 40px lama membuat
+        // kolom alamat menimpa tombol menu di jendela
+        // sangat sempit, padahal rect sudah dijamin tidak
+        // tumpang tindih oleh lipatan toolbar.
+        MoveWindow(edit, r.left, r.top, (r.right - r.left).max(1), r.bottom - r.top, 1);
         // Daftar saran yang lagi tampil ikut kolom alamat
         // saat jendela berubah ukuran.
         layout_suggestions(hwnd, false);
