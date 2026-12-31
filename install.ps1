@@ -21,7 +21,10 @@ $tmp = Join-Path $dir "hampa.exe.new"
 $base = "https://github.com/yiaw/hampa/releases/latest/download"
 Invoke-WebRequest -Uri "$base/hampa.exe" -OutFile $tmp
 try {
-    $sum = (Invoke-WebRequest -Uri "$base/hampa.exe.sha256" -UseBasicParsing).Content
+    $raw = (Invoke-WebRequest -Uri "$base/hampa.exe.sha256" -UseBasicParsing).Content
+    # Windows PowerShell 5.1 can return byte[] for a .sha256 file;
+    # splitting that directly yields byte numbers, not the hash.
+    if ($raw -is [byte[]]) { $sum = [System.Text.Encoding]::UTF8.GetString($raw) } else { $sum = [string]$raw }
 } catch {
     Remove-Item $tmp -Force -ErrorAction SilentlyContinue
     throw "Release checksum could not be downloaded; refusing to install unverified. Nothing was installed."
