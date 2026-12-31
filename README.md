@@ -59,7 +59,10 @@ mode can save the article as a plain-text file for offline reading,
 or copy it to the clipboard. Site information in the menu shows the
 real host and connection type of the active tab, including local and
 internal pages; an encrypted connection does not prove a site is
-honest, and certificate details are not shown.
+honest, and certificate details are not shown. Its Copy host row
+copies only the parsed host, plus a non-default port when there is
+one — no scheme, userinfo, path, query, or fragment. Copying a host
+is not proof that a site is safe, official, or trusted.
 
 Full feature list, how it works, measurements, and limitations:
 [DOCS.md](DOCS.md).

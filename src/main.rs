@@ -2316,6 +2316,11 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
         site_info_kind: Kind,
         site_info_perm_rows: Vec<(usize, SitePermissionKind)>,
         site_info_revoke_all_row: Option<usize>,
+        /// Baris "Salin host" render terakhir panel Info
+        /// situs, hanya terisi bila halaman punya host;
+        /// tanpa host barisnya tampil nonaktif dan tidak
+        /// masuk peta klik ini.
+        site_info_copy_host_row: Option<usize>,
         /// Jenis izin yang baru dicabut dari panel Info
         /// situs ini: barisnya tetap tampil berlabel
         /// "Tanya dulu" di panel yang sama, urutan jenis
@@ -5199,6 +5204,7 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
             self.site_info_kind = Kind::Normal;
             self.site_info_perm_rows.clear();
             self.site_info_revoke_all_row = None;
+            self.site_info_copy_host_row = None;
             self.site_info_revoked.clear();
         }
 
@@ -5290,9 +5296,49 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
         /// (klik pertama meminta konfirmasi menyebut
         /// logout, klik kedua menghapus lewat
         /// CookieManager host lalu memuat ulang daftar).
+        /// Baris "Salin host" menyalin host asli hasil
+        /// parse saja (logic::copy_host_value, port
+        /// nonbawaan ikut) lewat jalur clipboard
+        /// in-process yang sama dengan salin alamat,
+        /// termasuk tab privat/sekali pakai atas klik
+        /// eksplisit ini; nilai dihitung dari URL panel
+        /// yang sama dengan yang tampil, dan baris basi
+        /// (tab/URL/jenis sudah berubah) tidak menyalin
+        /// host lama. Toast menyebut host persis yang
+        /// tersalin, kegagalan dilaporkan jujur. Nol
+        /// proses/renderer baru, tanpa shortcut tab baru.
         /// Baris lain tidak navigasi dan tidak menyalin
         /// apa pun.
         fn click_site_info_row(&mut self, row: usize) {
+            if self.site_info_copy_host_row == Some(row) {
+                let en = self.store.settings.lang == "en";
+                let current = self
+                    .site_info_tab
+                    .and_then(|id| self.tabs.iter().find(|t| t.id == id));
+                let Some(tab) = current else { return };
+                if tab.kind != self.site_info_kind
+                    || tab.url != self.site_info_url
+                {
+                    return;
+                }
+                let Some(value) = copy_host_value(&self.site_info_url)
+                else {
+                    return;
+                };
+                let private = self.site_info_kind != Kind::Normal;
+                if native::copy_to_clipboard(self.hwnd, &value, private) {
+                    native::show_toast(
+                        self.hwnd,
+                        &copy_host_toast(&value, en),
+                    );
+                } else {
+                    native::show_toast(
+                        self.hwnd,
+                        copy_host_failure_toast(en),
+                    );
+                }
+                return;
+            }
             let perm_kind = self
                 .site_info_perm_rows
                 .iter()
@@ -10394,6 +10440,7 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
                     self.site_info_delete_row = None;
                     self.site_info_perm_rows.clear();
                     self.site_info_revoke_all_row = None;
+                    self.site_info_copy_host_row = None;
                     let url = self.site_info_url.clone();
                     let cert_error = self
                         .site_info_tab
@@ -10462,6 +10509,22 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
                             deceptive_username_detail_label(&host, en),
                         ));
                     }
+                    // Baris "Salin host": judul menyebut
+                    // persis nilai yang disalin (host asli
+                    // hasil parse + port nonbawaan, tanpa
+                    // skema/userinfo/path/query/fragment);
+                    // halaman tanpa host barisnya tampil
+                    // nonaktif beralasan dan tidak masuk
+                    // peta klik.
+                    let copy_host = copy_host_value(&url);
+                    if copy_host.is_some() {
+                        self.site_info_copy_host_row = Some(rows.len());
+                    }
+                    rows.push(copy_host_row(
+                        copy_host.as_deref(),
+                        en,
+                        self.site_info_kind != Kind::Normal,
+                    ));
                     match security {
                         SiteSecurity::Encrypted | SiteSecurity::LocalHttps => rows.push((
                             if en {
@@ -12047,6 +12110,7 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
             site_info_kind: Kind::Normal,
             site_info_perm_rows: Vec::new(),
             site_info_revoke_all_row: None,
+            site_info_copy_host_row: None,
             site_info_revoked: Vec::new(),
             qr_tab: None,
             qr_address: String::new(),

@@ -15113,6 +15113,101 @@ pub fn site_security_headline(info: &SiteSecurityInfo, en: bool) -> String {
     }
 }
 
+/// Nilai persis baris "Salin host" panel Info situs:
+/// host asli hasil parse saja, tanpa skema, userinfo,
+/// path, query, atau fragment, jadi nama pengguna mirip
+/// domain dan token di URL tidak pernah ikut tersalin
+/// (sigyn). Port nonbawaan dipertahankan dan tampil
+/// persis seperti yang disalin (bixia), port bawaan
+/// skema dibuang; IPv6 tetap berkurung siku. Host IDN
+/// unicode dan punycode xn-- disalin apa adanya hasil
+/// parse, tidak dikonversi diam-diam ke bentuk lain
+/// (fengbo). Halaman tanpa host (file/data/about,
+/// beranda, skema lain, host/port tidak sah) None:
+/// barisnya nonaktif jujur dan clipboard tidak diubah.
+/// Murni membaca URL yang sudah ada di memori: nol
+/// proses, renderer, atau fetch baru.
+pub fn copy_host_value(url: &str) -> Option<String> {
+    let info = site_security_info(url, None);
+    let host = info.host?;
+    Some(match info.port {
+        Some(p) if host.contains(':') => format!("[{host}]:{p}"),
+        Some(p) => format!("{host}:{p}"),
+        None if host.contains(':') => format!("[{host}]"),
+        None => host,
+    })
+}
+
+/// Judul + rincian baris "Salin host": judul menyebut
+/// persis nilai yang akan disalin (bixia), rincian
+/// menyebut yang tidak ikut dan, di tab privat/sekali
+/// pakai, bahwa clipboard sistem tetap bisa dibaca
+/// aplikasi lain walau penyalinannya in-process.
+/// Tanpa host baris tetap tampil nonaktif beralasan,
+/// bukan hilang diam-diam atau menyalin host basi.
+/// Menyalin host bukan bukti situs aman/resmi/
+/// tepercaya, jadi label tidak pernah mengklaim itu.
+pub fn copy_host_row(
+    value: Option<&str>,
+    en: bool,
+    private: bool,
+) -> (String, String) {
+    match value {
+        Some(value) => {
+            let mut detail = if en {
+                "Only the host and a non-default port are copied \u{2014} no scheme, userinfo, path, query, or fragment. Click to copy."
+                    .to_string()
+            } else {
+                "Hanya host dan port nonbawaan yang disalin \u{2014} tanpa skema, userinfo, path, query, atau fragment. Klik untuk menyalin."
+                    .to_string()
+            };
+            if private {
+                detail.push_str(if en {
+                    " Other apps can still read the current clipboard."
+                } else {
+                    " Aplikasi lain tetap dapat membaca clipboard saat ini."
+                });
+            }
+            (
+                if en {
+                    format!("Copy host: {value}")
+                } else {
+                    format!("Salin host: {value}")
+                },
+                detail,
+            )
+        }
+        None => (
+            if en { "Copy host".into() } else { "Salin host".into() },
+            if en {
+                "No host is available for this page.".into()
+            } else {
+                "Host tidak tersedia untuk halaman ini.".into()
+            },
+        ),
+    }
+}
+
+/// Toast sesudah host benar-benar masuk clipboard:
+/// menyebut host persis yang tersalin (eir), tanpa
+/// klaim situs aman/tepercaya.
+pub fn copy_host_toast(value: &str, en: bool) -> String {
+    if en {
+        format!("Host copied: {value}")
+    } else {
+        format!("Host tersalin: {value}")
+    }
+}
+
+/// Toast gagal salin host, tanpa memuat host/alamat.
+pub fn copy_host_failure_toast(en: bool) -> &'static str {
+    if en {
+        "Failed to copy host"
+    } else {
+        "Gagal menyalin host"
+    }
+}
+
 /// Keadaan ikon keamanan bilah alamat dari klasifikasi
 /// yang sama dengan panel Info situs: gembok hanya buat
 /// HTTPS tanpa error sertifikat host, peringatan buat
@@ -25857,6 +25952,101 @@ mod tests {
         let detail = site_security_detail_label(SiteSecurity::Encrypted, false);
         assert!(detail.contains("tidak menjamin situsnya jujur"));
         assert!(detail.contains("status verifikasi sertifikat tidak tersedia"));
+    }
+
+    #[test]
+    fn salin_host_panel_info_situs() {
+        // Userinfo menipu + port bawaan + token: yang
+        // tersalin host asli saja, persis (sigyn).
+        assert_eq!(
+            copy_host_value(
+                "https://bank.example:443@evil.example/login?token=x"
+            )
+            .as_deref(),
+            Some("evil.example")
+        );
+        // Port nonbawaan dipertahankan; judul baris dan
+        // toast menyebut persis nilai yang disalin
+        // (bixia, eir), rincian menyebut yang tidak ikut.
+        let value =
+            copy_host_value("https://user:sandi@contoh.id:8443/a?b=1#c")
+                .unwrap();
+        assert_eq!(value, "contoh.id:8443");
+        let (title, detail) = copy_host_row(Some(&value), false, false);
+        assert_eq!(title, "Salin host: contoh.id:8443");
+        assert!(detail.contains("tanpa skema, userinfo, path, query, atau fragment"), "{detail}");
+        assert!(!detail.contains("clipboard"), "{detail}");
+        assert_eq!(
+            copy_host_toast(&value, false),
+            "Host tersalin: contoh.id:8443"
+        );
+        assert_eq!(
+            copy_host_toast(&value, true),
+            "Host copied: contoh.id:8443"
+        );
+        // Tab privat: rincian jujur clipboard sistem bisa
+        // dibaca aplikasi lain.
+        let (_, detail) = copy_host_row(Some(&value), false, true);
+        assert!(detail.contains("dapat membaca clipboard"), "{detail}");
+        // Port bawaan dibuang, port yang bukan bawaan
+        // skemanya dipertahankan.
+        assert_eq!(
+            copy_host_value("http://example.com:80/x").as_deref(),
+            Some("example.com")
+        );
+        assert_eq!(
+            copy_host_value("https://example.com:443/x").as_deref(),
+            Some("example.com")
+        );
+        assert_eq!(
+            copy_host_value("http://example.com:443/x").as_deref(),
+            Some("example.com:443")
+        );
+        // IPv6 berkurung, dengan dan tanpa port nonbawaan.
+        assert_eq!(
+            copy_host_value("https://[2001:db8::1]:8443/x").as_deref(),
+            Some("[2001:db8::1]:8443")
+        );
+        assert_eq!(
+            copy_host_value("https://[::1]:443/x").as_deref(),
+            Some("[::1]")
+        );
+        // IDN unicode dan punycode apa adanya, tidak
+        // dikonversi diam-diam (fengbo).
+        assert_eq!(
+            copy_host_value("https://m\u{fc}nchen.example/").as_deref(),
+            Some("m\u{fc}nchen.example")
+        );
+        assert_eq!(
+            copy_host_value("https://xn--mnchen-3ya.example/").as_deref(),
+            Some("xn--mnchen-3ya.example")
+        );
+        // Tanpa host: tidak ada nilai, baris nonaktif
+        // beralasan dua bahasa, tidak menyalin host basi.
+        for url in [
+            "file:///C:/x.html",
+            "data:text/html,halo",
+            "about:blank",
+            HOME_URL,
+            "",
+            "ftp://example.com/x",
+            "https://example.com:99999/x",
+            "https:///x",
+        ] {
+            assert_eq!(copy_host_value(url), None, "{url}");
+        }
+        assert_eq!(
+            copy_host_row(None, false, false),
+            (
+                "Salin host".to_string(),
+                "Host tidak tersedia untuk halaman ini.".to_string()
+            )
+        );
+        assert_eq!(
+            copy_host_row(None, true, false).1,
+            "No host is available for this page."
+        );
+        assert_eq!(copy_host_failure_toast(false), "Gagal menyalin host");
     }
 
     #[test]
