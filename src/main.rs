@@ -25,7 +25,7 @@ fn main() {
         if what == "version" {
             println!("hampa {}", env!("CARGO_PKG_VERSION"));
         } else {
-            println!("Hampa {} — browser Windows ringan (Rust + WebView2)", env!("CARGO_PKG_VERSION"));
+            println!("Hampa {} — browser Windows ringan (Rust)", env!("CARGO_PKG_VERSION"));
             println!("Pakai: hampa [https://alamat]  |  hampa --version  |  hampa --help");
         }
         return;

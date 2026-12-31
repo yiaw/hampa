@@ -2,7 +2,7 @@
 name = "hampa"
 version = "0.19.40"
 edition = "2021"
-description = "Hampa: a lightweight Windows browser in Rust with WebView2"
+description = "Hampa: a lightweight Windows browser in Rust"
 license = "MIT"
 
 [lib]

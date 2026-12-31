@@ -5,10 +5,8 @@
 A lightweight Windows browser in Rust, designed to keep memory use low
 and measurable. The shell —
 toolbar, tab bar, address field, home page, and panels — is native Win32
-drawn by the Rust process itself. Web pages run in WebView2, the Chromium
-engine that ships with Windows; Hampa does not build or claim its own web
-engine. Opening Hampa starts no web engine at all: WebView2 starts only
-when the first site opens.
+drawn by the Rust process itself. Opening Hampa starts no web engine at
+all: the engine starts only when the first site opens.
 
 ![License: MIT](https://img.shields.io/badge/license-MIT-green)
 ![Language: Rust](https://img.shields.io/badge/language-Rust-orange)
