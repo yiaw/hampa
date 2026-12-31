@@ -2,7 +2,8 @@
 
 # Hampa
 
-A lightweight Windows browser in Rust, built for 8 GB laptops. The shell —
+A lightweight Windows browser in Rust, designed to keep memory use low
+and measurable. The shell —
 toolbar, tab bar, address field, home page, and panels — is native Win32
 drawn by the Rust process itself. Web pages run in WebView2, the Chromium
 engine that ships with Windows; Hampa does not build or claim its own web
@@ -60,7 +61,7 @@ cargo xwin build --release --target x86_64-pc-windows-msvc   # cross-compile fro
   own process tree only — not every WebView2 process on the system.
   Clicking the meter sleeps the other tabs.
 
-Measured on an i5-8265U laptop with 8 GB RAM on 26 December 2026
+Measured on 26 December 2026
 (v0.3.0, private memory of the process tree, the same number the meter
 shows; home page plus Wikipedia, GitHub, and Mozilla tabs clicked awake
 in turn):
