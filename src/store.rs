@@ -3060,7 +3060,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&tujuan).unwrap(), "lama");
         assert!(!rewrite_text_if_unchanged(&tujuan, None, "baru"));
         assert!(rewrite_text_if_unchanged(&tujuan, Some("lama"), "baru"));
-        assert_eq!(std::fs::read_to_string(&tujuan).unwrap(), "baru");
+        assert_eq!(isi_berkas(&tujuan), "baru");
         // Gagal rename meninggalkan tujuan lama utuh dan
         // tanpa sisa berkas sementara.
         let folder_tujuan = dir.join("folder-tujuan");
