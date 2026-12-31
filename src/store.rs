@@ -2634,7 +2634,7 @@ mod tests {
         assert_eq!(s.reading_list[2].added_unix, 0);
         assert!(!s.reading_list[2].read);
         assert!(s.startup.passwords_cleaned);
-        let berkas = std::fs::read_to_string(dir.join("reading-list.json")).unwrap();
+        let berkas = isi_berkas(&dir.join("reading-list.json"));
         assert!(!berkas.contains("u:p@"), "{berkas}");
         assert!(!berkas.contains("javascript:"), "{berkas}");
         // Berkas bukan daftar sama sekali: kosong, tidak crash.
@@ -2720,10 +2720,7 @@ mod tests {
         std::fs::write(dir.join("reading-list.json"), ringkas).unwrap();
         let s = Store::load(dir.clone());
         assert!(!s.startup.passwords_cleaned);
-        assert_eq!(
-            std::fs::read_to_string(dir.join("reading-list.json")).unwrap(),
-            ringkas
-        );
+        assert_eq!(isi_berkas(&dir.join("reading-list.json")), ringkas);
         // Nama pengguna saja: userinfo dibuang dan
         // berkas ditulis ulang, tetapi bukan
         // pemberitahuan kata sandi.
@@ -2736,9 +2733,7 @@ mod tests {
         assert!(!s.startup.passwords_cleaned);
         assert_eq!(s.reading_list[0].url, "https://contoh.id/");
         assert!(
-            !std::fs::read_to_string(dir.join("reading-list.json"))
-                .unwrap()
-                .contains("nama@")
+            !isi_berkas(&dir.join("reading-list.json")).contains("nama@")
         );
         // Berkas rusak bukan daftar: pola kredensial
         // dibersihkan di tempat, tanpa entri karangan.
@@ -2750,7 +2745,7 @@ mod tests {
         let s = Store::load(dir.clone());
         assert!(s.reading_list.is_empty());
         assert!(s.startup.passwords_cleaned);
-        let berkas = std::fs::read_to_string(dir.join("reading-list.json")).unwrap();
+        let berkas = isi_berkas(&dir.join("reading-list.json"));
         assert!(!berkas.contains("sandi-rusak"), "{berkas}");
         assert!(berkas.contains("https://rusak.id/x"), "{berkas}");
         let _ = std::fs::remove_dir_all(&dir);
@@ -2830,6 +2825,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// Isi berkas profil sesudah envelope DPAPI dibuka;
+    /// di luar Windows envelope tidak ada, isi apa adanya.
+    fn isi_berkas(path: &std::path::Path) -> String {
+        let raw = std::fs::read_to_string(path).unwrap();
+        decode_profile_text(&raw).unwrap_or(raw)
     }
 
     #[test]
@@ -2991,7 +2993,7 @@ mod tests {
         // termasuk cadangan sesi, dan saran alamat
         // turunan ikut bersih.
         for berkas in ["bookmarks.json", "history.json", "session.json", SESSION_BACKUP] {
-            let isi = std::fs::read_to_string(dir.join(berkas)).unwrap();
+            let isi = isi_berkas(&dir.join(berkas));
             assert!(!isi.contains("sandi-"), "{berkas}: {isi}");
         }
         let bookmark_refs: Vec<(&str, &str)> =
@@ -3042,14 +3044,12 @@ mod tests {
         let s = Store::load(dir.clone());
         assert!(!s.startup.passwords_cleaned);
         assert_eq!(
-            std::fs::read_to_string(dir.join("bookmarks.json")).unwrap(),
+            isi_berkas(&dir.join("bookmarks.json")),
             bookmark_ringkas
         );
         assert_eq!(s.history[0].url, "https://nama@kosong.id/");
         assert!(
-            !std::fs::read_to_string(dir.join("history.json"))
-                .unwrap()
-                .contains("nama:@")
+            !isi_berkas(&dir.join("history.json")).contains("nama:@")
         );
         // Tulis ulang bersyarat: isi berubah oleh pihak
         // lain atau berkas tidak ada saat muat berarti
@@ -3117,7 +3117,7 @@ mod tests {
         s.save_session_clean();
         assert_eq!(s.session.tabs[0].url, "https://nama:sandi@contoh.id/");
         for berkas in ["history.json", "bookmarks.json", "session.json", SESSION_BACKUP] {
-            let isi = std::fs::read_to_string(dir.join(berkas)).unwrap();
+            let isi = isi_berkas(&dir.join(berkas));
             assert!(!isi.contains("sandi"), "{berkas}: {isi}");
             assert!(isi.contains("nama@"), "{berkas}: {isi}");
         }
@@ -3137,13 +3137,13 @@ mod tests {
         assert!(s.startup.from_backup);
         assert!(s.startup.passwords_cleaned);
         assert_eq!(s.session.tabs[0].url, "https://nama@cadangan.id/");
-        let cadangan = std::fs::read_to_string(dir.join(SESSION_BACKUP)).unwrap();
+        let cadangan = isi_berkas(&dir.join(SESSION_BACKUP));
         assert!(!cadangan.contains("sandi"), "{cadangan}");
         // Berkas utama rusak dikarantina sesudah
         // disanitasi; isinya tanpa kredensial tetap
         // persis buat pemulihan.
         assert_eq!(
-            std::fs::read_to_string(dir.join(SESSION_CORRUPT)).unwrap(),
+            isi_berkas(&dir.join(SESSION_CORRUPT)),
             "{rusak"
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -3177,7 +3177,7 @@ mod tests {
             Some("Sesi cadangan; sandi dibersihkan")
         );
         assert!(!dir.join("session.json").exists());
-        let karantina = std::fs::read_to_string(dir.join(SESSION_CORRUPT)).unwrap();
+        let karantina = isi_berkas(&dir.join(SESSION_CORRUPT));
         assert!(!karantina.contains("sandi-karantina"), "{karantina}");
         assert!(karantina.contains("https://nama@contoh.id/a"), "{karantina}");
         assert!(karantina.contains("https://nama@lain.id/b"), "{karantina}");
@@ -3187,7 +3187,7 @@ mod tests {
         let lagi = Store::load(dir.clone());
         assert!(!lagi.startup.passwords_cleaned);
         assert_eq!(
-            std::fs::read_to_string(dir.join(SESSION_CORRUPT)).unwrap(),
+            isi_berkas(&dir.join(SESSION_CORRUPT)),
             karantina
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -3212,7 +3212,7 @@ mod tests {
         let s = Store::load(dir.clone());
         assert!(s.startup.passwords_cleaned);
         assert_eq!(s.session.tabs[0].url, "https://utama.id/");
-        let karantina = std::fs::read_to_string(dir.join(SESSION_CORRUPT)).unwrap();
+        let karantina = isi_berkas(&dir.join(SESSION_CORRUPT));
         assert!(!karantina.contains("sandi-lama"), "{karantina}");
         assert!(karantina.contains("https://nama@lama.id/"), "{karantina}");
         // Rusak lagi saat slot terisi: karantina lama
@@ -3228,10 +3228,10 @@ mod tests {
         assert!(s2.startup.corrupt);
         assert!(s2.startup.passwords_cleaned);
         assert_eq!(
-            std::fs::read_to_string(dir.join(SESSION_CORRUPT)).unwrap(),
+            isi_berkas(&dir.join(SESSION_CORRUPT)),
             karantina
         );
-        let utama = std::fs::read_to_string(dir.join("session.json")).unwrap();
+        let utama = isi_berkas(&dir.join("session.json"));
         assert!(!utama.contains("sandi-baru"), "{utama}");
         assert!(utama.contains("https://nama@baru.id/"), "{utama}");
         let _ = std::fs::remove_dir_all(&dir);
@@ -3292,7 +3292,7 @@ mod tests {
         assert_eq!(s.session.tabs[0].url, "https://cadangan.example");
         // berkas rusak dikarantina, tidak dihapus diam-diam
         assert_eq!(
-            std::fs::read_to_string(dir.join(SESSION_CORRUPT)).unwrap(),
+            isi_berkas(&dir.join(SESSION_CORRUPT)),
             "{rusak"
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -3307,7 +3307,7 @@ mod tests {
         assert!(s.startup.corrupt);
         assert!(s.session.tabs.is_empty());
         assert_eq!(
-            std::fs::read_to_string(dir.join(SESSION_CORRUPT)).unwrap(),
+            isi_berkas(&dir.join(SESSION_CORRUPT)),
             "{rusak-1"
         );
         // rusak lagi saat slot karantina terisi: salinan lama
@@ -3316,7 +3316,7 @@ mod tests {
         let s2 = Store::load(dir.clone());
         assert!(s2.startup.corrupt);
         assert_eq!(
-            std::fs::read_to_string(dir.join(SESSION_CORRUPT)).unwrap(),
+            isi_berkas(&dir.join(SESSION_CORRUPT)),
             "{rusak-1"
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -3330,7 +3330,7 @@ mod tests {
         s.last_backup_unix = 0;
         s.session = sesi_satu_tab("https://a.example");
         s.save_session_at(10_000, false);
-        let cadangan = || std::fs::read_to_string(dir.join(SESSION_BACKUP)).unwrap();
+        let cadangan = || isi_berkas(&dir.join(SESSION_BACKUP));
         assert!(cadangan().contains("a.example"));
         // berubah dalam jeda 5 menit: cadangan tidak diputar
         s.session = sesi_satu_tab("https://b.example");
@@ -3362,16 +3362,12 @@ mod tests {
         s.session = sesi_satu_tab("https://parsial.example");
         s.save_session();
         assert!(
-            std::fs::read_to_string(dir.join(SESSION_BACKUP))
-                .unwrap()
-                .contains("lama.example")
+            isi_berkas(&dir.join(SESSION_BACKUP)).contains("lama.example")
         );
         // tutup bersih tetap memutar ke isi final
         s.save_session_clean();
         assert!(
-            std::fs::read_to_string(dir.join(SESSION_BACKUP))
-                .unwrap()
-                .contains("parsial.example")
+            isi_berkas(&dir.join(SESSION_BACKUP)).contains("parsial.example")
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
