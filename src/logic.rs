@@ -8277,24 +8277,129 @@ fn download_name_parts(name: &str) -> (&str, &str) {
     }
 }
 
-/// Nama berkas unduhan yang tidak menimpa apa pun:
-/// nama dasar bebas dipakai apa adanya, nama yang
-/// sudah dipakai (berkas selesai, parsial lama, atau
-/// unduhan aktif lain menurut `taken`) diberi ` (1)`,
-/// ` (2)`, dan seterusnya sebelum ekstensi. Nama
-/// kosong, `.`, atau `..` jadi `unduhan`. Berkas lama
-/// tidak pernah ditimpa, dipakai ulang, atau dihapus
-/// oleh penamaan ini.
-pub fn download_unique_name(name: &str, taken: impl Fn(&str) -> bool) -> String {
-    let base = if name.is_empty() || name == "." || name == ".." {
-        "unduhan"
-    } else {
-        name
-    };
-    if !taken(base) {
-        return base.to_string();
+/// Batas panjang nama berkas unduhan dalam unit
+/// UTF-16: di bawah batas komponen NTFS 255 supaya
+/// akhiran unik ` (n)` masih muat.
+pub const DOWNLOAD_MAX_NAME_UNITS: usize = 200;
+
+/// Nama berkas unduhan yang aman ditulis di Windows:
+/// hanya segmen terakhir (path traversal `../` dan
+/// `..\` tidak pernah keluar folder unduhan),
+/// karakter terlarang `<>:"/\|?*`, karakter kontrol,
+/// dan override arah teks jadi `_` (titik dua ikut
+/// dibuang, jadi nama tidak bisa jadi alternate data
+/// stream `berkas.txt:sembunyi`), spasi di awal dan
+/// titik/spasi di akhir dibuang (Windows membuangnya
+/// diam-diam, nama panel bisa beda dari nama disk),
+/// nama cadangan perangkat (CON, PRN, AUX, NUL,
+/// COM1-9, LPT1-9, CONIN$, CONOUT$, juga dengan
+/// ekstensi apa pun) diberi `_` sesudah komponen
+/// pertamanya, dan panjang dibatasi
+/// DOWNLOAD_MAX_NAME_UNITS unit UTF-16 dengan
+/// ekstensi dipertahankan. Persen-encoding tidak
+/// diuraikan: `%2e%2e%5c` tetap teks biasa, bukan
+/// traversal. Nama yang habis dibersihkan (kosong,
+/// `.`, `..`, `...`, spasi saja) jadi `unduhan`.
+pub fn sanitize_download_name(name: &str) -> String {
+    let segment = name
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .trim_start_matches(' ');
+    let mut cleaned: String = segment
+        .chars()
+        .map(|c| {
+            if c.is_control()
+                || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+                || matches!(
+                    c,
+                    '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}'
+                )
+            {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    while cleaned.ends_with([' ', '.']) {
+        cleaned.pop();
     }
-    let (stem, ext) = download_name_parts(base);
+    if cleaned.is_empty() {
+        return "unduhan".to_string();
+    }
+    // Nama cadangan: komponen sebelum titik pertama,
+    // tanpa titik/spasi ekor, huruf apa pun.
+    let first_end = cleaned.find('.').unwrap_or(cleaned.len());
+    let first = cleaned[..first_end].trim_end_matches([' ', '.']);
+    if matches!(
+        first.to_ascii_uppercase().as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+            | "COM1" | "COM2" | "COM3" | "COM4" | "COM5"
+            | "COM6" | "COM7" | "COM8" | "COM9"
+            | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5"
+            | "LPT6" | "LPT7" | "LPT8" | "LPT9"
+    ) {
+        cleaned = format!("{first}_{}", &cleaned[first_end..]);
+    }
+    if cleaned.chars().map(char::len_utf16).sum::<usize>() > DOWNLOAD_MAX_NAME_UNITS {
+        let (stem, ext) = download_name_parts(&cleaned);
+        let ext_units: usize = ext.chars().map(char::len_utf16).sum();
+        let stem_budget = DOWNLOAD_MAX_NAME_UNITS.saturating_sub(ext_units);
+        let mut kept = String::new();
+        let mut units = 0usize;
+        for c in stem.chars() {
+            if units + c.len_utf16() > stem_budget {
+                break;
+            }
+            units += c.len_utf16();
+            kept.push(c);
+        }
+        while kept.ends_with([' ', '.']) {
+            kept.pop();
+        }
+        if kept.is_empty() {
+            // Ekstensi sendiri yang kepanjangan: potong
+            // keras seluruh nama, tetap tanpa titik/
+            // spasi ekor.
+            let mut hard = String::new();
+            let mut units = 0usize;
+            for c in cleaned.chars() {
+                if units + c.len_utf16() > DOWNLOAD_MAX_NAME_UNITS {
+                    break;
+                }
+                units += c.len_utf16();
+                hard.push(c);
+            }
+            while hard.ends_with([' ', '.']) {
+                hard.pop();
+            }
+            cleaned = if hard.is_empty() {
+                "unduhan".to_string()
+            } else {
+                hard
+            };
+        } else {
+            cleaned = format!("{kept}{ext}");
+        }
+    }
+    cleaned
+}
+
+/// Nama berkas unduhan yang tidak menimpa apa pun:
+/// nama dasar disanitasi dulu (sanitize_download_name),
+/// lalu nama yang sudah dipakai (berkas selesai,
+/// parsial lama, atau unduhan aktif lain menurut
+/// `taken`) diberi ` (1)`, ` (2)`, dan seterusnya
+/// sebelum ekstensi. Berkas lama tidak pernah
+/// ditimpa, dipakai ulang, atau dihapus oleh
+/// penamaan ini.
+pub fn download_unique_name(name: &str, taken: impl Fn(&str) -> bool) -> String {
+    let base = sanitize_download_name(name);
+    if !taken(&base) {
+        return base;
+    }
+    let (stem, ext) = download_name_parts(&base);
     let mut n = 1u32;
     loop {
         let candidate = format!("{stem} ({n}){ext}");
@@ -20733,6 +20838,92 @@ mod tests {
         assert_eq!(download_retry_claim(&satu, "https://y/baru", "b (2).zip"), Some(0));
         assert_eq!(download_retry_claim(&satu, "https://y/baru", "lain.zip"), None);
         assert_eq!(download_retry_claim(&[], "https://x/1", "a.zip"), None);
+    }
+
+    #[test]
+    fn unduhan_nama_disanitasi_windows() {
+        // karakter terlarang + kontrol jadi garis bawah;
+        // titik dua dibuang jadi tidak bisa alternate
+        // data stream
+        assert_eq!(
+            sanitize_download_name("a<b>c:d\"e|f?g*h.zip"),
+            "a_b_c_d_e_f_g_h.zip"
+        );
+        assert_eq!(
+            sanitize_download_name("berkas.txt:sembunyi"),
+            "berkas.txt_sembunyi"
+        );
+        assert_eq!(sanitize_download_name("a\u{0}b\u{1f}c\u{7f}.zip"), "a_b_c_.zip");
+        assert_eq!(
+            sanitize_download_name("laporan\u{202e}fdp.exe"),
+            "laporan_fdp.exe"
+        );
+        // traversal: hanya segmen terakhir yang dipakai
+        assert_eq!(sanitize_download_name("../../evil.exe"), "evil.exe");
+        assert_eq!(sanitize_download_name("..\\..\\evil.exe"), "evil.exe");
+        assert_eq!(sanitize_download_name("C:\\Windows\\evil.exe"), "evil.exe");
+        assert_eq!(sanitize_download_name("folder/"), "unduhan");
+        // persen-encoding tidak diuraikan jadi traversal
+        assert_eq!(
+            sanitize_download_name("%2e%2e%5cevil.exe"),
+            "%2e%2e%5cevil.exe"
+        );
+        // nama cadangan perangkat, huruf apa pun,
+        // ekstensi apa pun
+        for (raw, want) in [
+            ("CON", "CON_"),
+            ("con.txt", "con_.txt"),
+            ("PRN.zip", "PRN_.zip"),
+            ("AUX", "AUX_"),
+            ("Nul.tar.gz", "Nul_.tar.gz"),
+            ("COM1", "COM1_"),
+            ("com9.txt", "com9_.txt"),
+            ("LPT1.txt", "LPT1_.txt"),
+            ("lpt9", "lpt9_"),
+            ("CONIN$", "CONIN$_"),
+            ("conout$.txt", "conout$_.txt"),
+            // bukan cadangan: awalan/akhiran mirip saja
+            ("CONSOLE.txt", "CONSOLE.txt"),
+            ("COM10.txt", "COM10.txt"),
+            ("com0.txt", "com0.txt"),
+            ("xCON.txt", "xCON.txt"),
+        ] {
+            assert_eq!(sanitize_download_name(raw), want, "{raw}");
+        }
+        // titik/spasi ekor dibuang, spasi awal dibuang,
+        // nama tersembunyi berawalan titik dipertahankan
+        assert_eq!(sanitize_download_name("laporan.pdf.  "), "laporan.pdf");
+        assert_eq!(sanitize_download_name("laporan..."), "laporan");
+        assert_eq!(sanitize_download_name("  laporan.pdf"), "laporan.pdf");
+        assert_eq!(sanitize_download_name(".gitignore"), ".gitignore");
+        assert_eq!(sanitize_download_name("nama biasa (1).zip"), "nama biasa (1).zip");
+        // habis dibersihkan jadi unduhan
+        for raw in ["", ".", "..", "...", "   ", ". . ."] {
+            assert_eq!(sanitize_download_name(raw), "unduhan", "{raw:?}");
+        }
+        // kepanjangan: ekstensi dipertahankan, total
+        // tidak lewat batas unit UTF-16
+        let panjang = format!("{}.zip", "a".repeat(300));
+        let hasil = sanitize_download_name(&panjang);
+        assert!(hasil.ends_with(".zip"), "{hasil}");
+        assert_eq!(hasil.chars().map(char::len_utf16).sum::<usize>(), 200);
+        // karakter astral dihitung 2 unit, tidak terpotong
+        // di tengah pasangan surrogate
+        let astral = format!("{}.zip", "😀".repeat(150));
+        let hasil = sanitize_download_name(&astral);
+        assert!(hasil.ends_with(".zip"), "{hasil}");
+        assert!(hasil.chars().map(char::len_utf16).sum::<usize>() <= 200);
+        // gerbang nama unik ikut menyanitasi sebelum cek
+        // tabrakan: CON.txt yang sudah ada sebagai
+        // con_.txt tidak ditimpa
+        assert_eq!(
+            download_unique_name("CON.txt", |n| n.eq_ignore_ascii_case("con_.txt")),
+            "CON_ (1).txt"
+        );
+        assert_eq!(
+            download_unique_name("../../a<b>.zip", |_| false),
+            "a_b_.zip"
+        );
     }
 
     #[test]
