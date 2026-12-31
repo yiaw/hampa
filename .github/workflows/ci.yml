@@ -1,0 +1,23 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+      - name: Smoke test exe
+        shell: pwsh
+        run: |
+          $exe = "target/release/hampa.exe"
+          if (-not (Test-Path $exe)) { throw "hampa.exe tidak ada" }
+          $p = Start-Process $exe -ArgumentList "--version" -Wait -PassThru -NoNewWindow
+          if ($p.ExitCode -ne 0) { throw "hampa --version keluar dengan kode $($p.ExitCode)" }
+          Write-Host "smoke ok, ukuran exe $((Get-Item $exe).Length) byte"

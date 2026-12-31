@@ -12,7 +12,7 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable,
-    OpenClipboard, SetClipboardData,
+    OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Memory::{
@@ -1673,7 +1673,10 @@ fn push_action(action: Action) {
 /// Teks EDIT saat ini. Borrow SHARED tidak boleh dipegang
 /// pemanggil: GetWindowTextW mengirim WM_GETTEXT ke edit_proc.
 unsafe fn edit_text(edit: HWND) -> String {
-    let mut buf = [0u16; 4096];
+    // Ukuran ikut panjang teks sebenarnya: alamat panjang
+    // (>4.095 karakter) tidak terpotong diam-diam.
+    let len = GetWindowTextLengthW(edit).max(0) as usize;
+    let mut buf = vec![0u16; len + 1];
     let n = GetWindowTextW(edit, buf.as_mut_ptr(), buf.len() as i32);
     String::from_utf16_lossy(&buf[..n.max(0) as usize])
 }
@@ -2853,9 +2856,7 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
         // Alt+Shift diteruskan ke proc lama apa adanya.
         if alt_down() && !ctrl_down() && !shift_down() && !meta_down() {
             let forward = wparam as u32 == 0x27;
-            let mut buf = [0u16; 4096];
-            let n = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
-            let text = String::from_utf16_lossy(&buf[..n.max(0) as usize]);
+            let text = edit_text(hwnd);
             let chars: Vec<char> = text.chars().collect();
             let (sel_start, sel_end) = edit_selection(hwnd);
             let caret_utf16 = if forward { sel_end } else { sel_start } as usize;
@@ -3171,6 +3172,22 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
                                         SendMessageW(hwnd, 0x0301, 0, 0);
                                         return 0;
                                     }
+                                }
+                                // Mode editor khusus (ganti nama
+                                // grup, edit bookmark, kolom cari,
+                                // cari di halaman): shortcut browser
+                                // ditelan supaya tidak membuang teks
+                                // editor yang belum disimpan, mis.
+                                // Ctrl+F saat ganti nama grup.
+                                let editor_khusus = SHARED.with(|cell| {
+                                    cell.borrow().as_ref().map(|sh| {
+                                        sh.rename_mode.is_some() || sh.bookmark_edit
+                                            || sh.bookmark_search || sh.history_search
+                                            || sh.reading_search || sh.find_mode
+                                    }).unwrap_or(false)
+                                });
+                                if editor_khusus && action != "addr" {
+                                    return 0;
                                 }
                                 // Editor fokus (kolom alamat,
                                 // ganti nama grup, kolom cari):
@@ -3934,7 +3951,11 @@ pub fn end_reading_search() {
 /// jadi kegagalan alokasi tidak mengosongkan clipboard lama.
 /// Sesudah SetClipboardData berhasil kepemilikan blok pindah
 /// ke sistem dan tidak boleh dibebaskan di sini.
-pub fn copy_to_clipboard(hwnd_isize: isize, text: &str) -> bool {
+/// private=true: tambahkan format penanda Windows supaya
+/// isi tidak masuk riwayat clipboard (Win+V) dan tidak
+/// diunggah ke cloud clipboard. Teks tetap bisa ditempel
+/// biasa; yang dicegah hanya pencatatannya.
+pub fn copy_to_clipboard(hwnd_isize: isize, text: &str, private: bool) -> bool {
     unsafe {
         let wide_text = wide(text);
         let bytes = wide_text.len() * 2;
@@ -3959,6 +3980,37 @@ pub fn copy_to_clipboard(hwnd_isize: isize, text: &str) -> bool {
             GlobalFree(hmem);
             CloseClipboard();
             return false;
+        }
+        if private {
+            // Format terdaftar penanda privat Windows:
+            // ExcludeClipboardContentFromMonitorProcessing
+            // (kehadiran saja cukup) dan DWORD 0 buat
+            // CanIncludeInClipboardHistory +
+            // CanUploadToCloudClipboard.
+            for name in [
+                "ExcludeClipboardContentFromMonitorProcessing",
+                "CanIncludeInClipboardHistory",
+                "CanUploadToCloudClipboard",
+            ] {
+                let fmt = RegisterClipboardFormatW(wide(name).as_ptr());
+                if fmt == 0 {
+                    continue;
+                }
+                let block = GlobalAlloc(GMEM_MOVEABLE, 4);
+                if block.is_null() {
+                    continue;
+                }
+                let ptr = GlobalLock(block) as *mut u32;
+                if ptr.is_null() {
+                    GlobalFree(block);
+                    continue;
+                }
+                *ptr = 0;
+                GlobalUnlock(block);
+                if SetClipboardData(fmt, block as HANDLE).is_null() {
+                    GlobalFree(block);
+                }
+            }
         }
         CloseClipboard();
         true

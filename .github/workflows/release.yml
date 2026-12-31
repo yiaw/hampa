@@ -10,8 +10,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo test
-      - run: cargo build --release
+      - name: Tag cocok versi Cargo
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}".TrimStart("v")
+          $ver = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          if ($tag -ne $ver) { throw "tag $tag tidak cocok versi Cargo $ver" }
+      - run: cargo test --locked
+      - run: cargo build --release --locked
       - name: Package
         shell: pwsh
         run: |

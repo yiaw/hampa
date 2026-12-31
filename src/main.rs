@@ -13,6 +13,23 @@ fn main() {
 
 #[cfg(windows)]
 fn main() {
+    if let Some(what) = hampa::logic::cli_exit(std::env::args()) {
+        // Subsistem GUI tidak punya konsol: tempel ke
+        // konsol pemanggil supaya --version terlihat di
+        // terminal/CI, lalu keluar tanpa membuat jendela.
+        unsafe {
+            windows_sys::Win32::System::Console::AttachConsole(
+                windows_sys::Win32::System::Console::ATTACH_PARENT_PROCESS,
+            );
+        }
+        if what == "version" {
+            println!("hampa {}", env!("CARGO_PKG_VERSION"));
+        } else {
+            println!("Hampa {} — browser Windows ringan (Rust + WebView2)", env!("CARGO_PKG_VERSION"));
+            println!("Pakai: hampa [https://alamat]  |  hampa --version  |  hampa --help");
+        }
+        return;
+    }
     app::run();
 }
 
@@ -260,7 +277,9 @@ mod app {
 
     enum UserEvent {
         Wake,
-        Ipc(String),
+        /// (id tab pengirim dari closure host, badan pesan).
+        /// Id di dalam payload tidak pernah dipercaya.
+        Ipc(u64, String),
         Nav(u64, String),
         Title(u64, String),
         Loaded(u64, String),
@@ -275,7 +294,11 @@ mod app {
         /// tab privat/sekali pakai tetap sejenis walau
         /// tab sumbernya sudah ditutup di antaranya dan
         /// tidak bocor ke riwayat/cookie profil normal.
-        NewWindow(String, Kind, u64),
+        NewWindow(String, Kind, u64, bool),
+        /// Proses WebView2 gagal: (id tab, kode jenis
+        /// COREWEBVIEW2_PROCESS_FAILED_KIND, exit code).
+        /// Tanpa URL/judul, aman masuk log lokal.
+        ProcessFailed(u64, i32, i32),
         /// (nama, path hasil, url, jenis tab, id tab):
         /// jenis dan id ikut supaya unduhan privat/Sekali
         /// Pakai bisa dihapus dari panel saat selesai dan
@@ -701,7 +724,7 @@ mod app {
     }
 
     /// RAM privat proses sendiri + turunan WebView2-nya saja, MB.
-    fn ram_mb() -> u64 {
+    fn ram_mb() -> Option<u64> {
         use windows_sys::Win32::Foundation::CloseHandle;
         use windows_sys::Win32::System::Diagnostics::ToolHelp::*;
         use windows_sys::Win32::System::ProcessStatus::{
@@ -714,7 +737,10 @@ mod app {
             let me = GetCurrentProcessId();
             let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
             if snap.is_null() || snap == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
-                return 0;
+                // Snapshot gagal: tidak tahu, bukan nol.
+                // Pemanggil mempertahankan angka terakhir
+                // supaya tekanan RAM tidak hilang diam-diam.
+                return None;
             }
             let mut procs: Vec<(u32, u32)> = Vec::new();
             let mut entry: PROCESSENTRY32W = std::mem::zeroed();
@@ -746,14 +772,33 @@ mod app {
                     CloseHandle(h);
                 }
             }
-            total / (1024 * 1024)
+            Some(total / (1024 * 1024))
         }
     }
 
-    fn shortcut_script(id: u64) -> String {
+    /// Token acak 64-bit dari kunci RandomState proses
+    /// (diambil dari OS) dicampur waktu, pid, dan nomor
+    /// urut pemanggil. Tidak pernah nol, tidak bisa
+    /// ditebak halaman dari token sebelumnya.
+    fn ipc_random_token(seq: u64) -> u64 {
+        use std::collections::hash_map::RandomState;
+        use std::hash::{BuildHasher, Hasher};
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        let mut h = RandomState::new().build_hasher();
+        h.write_u64(seq);
+        h.write_u64(nanos);
+        h.write_u32(std::process::id());
+        let v = h.finish();
+        if v == 0 { 1 } else { v }
+    }
+
+    fn shortcut_script(id: u64, token: u64) -> String {
         format!(
             r#"(function(){{if(window.__hampaKeys)return;window.__hampaKeys=1;
-document.addEventListener('keydown',function(e){{var k=(e.key||'').toLowerCase();var c=null;var t=e.target;var ed=t&&(t.tagName==='INPUT'||t.tagName==='TEXTAREA'||t.tagName==='SELECT'||t.isContentEditable);
+document.addEventListener('keydown',function(e){{if(!e.isTrusted)return;var k=(e.key||'').toLowerCase();var c=null;var t=e.target;var ed=t&&(t.tagName==='INPUT'||t.tagName==='TEXTAREA'||t.tagName==='SELECT'||t.isContentEditable);
 var sel=false;try{{if(ed){{if(typeof t.selectionStart==='number'&&typeof t.selectionEnd==='number')sel=t.selectionStart!==t.selectionEnd;else{{var gs=window.getSelection&&window.getSelection();sel=!!(gs&&gs.toString());}}}}}}catch(_){{sel=false;}}
 if(e.altKey&&!e.ctrlKey&&!e.shiftKey&&!e.metaKey&&!(e.getModifierState&&e.getModifierState('AltGraph'))&&!ed&&(k==='arrowleft'||k==='arrowright'))c=k==='arrowleft'?'back':'forward';
 else if(e.ctrlKey&&e.shiftKey&&k==='e')c='newSekaliPakai';else if(e.ctrlKey&&e.shiftKey&&k==='n')c='newPriv';
@@ -769,20 +814,29 @@ else if(e.ctrlKey&&!e.shiftKey&&!e.altKey&&!e.metaKey&&k>='1'&&k<='9')c='jump'+k
 else if(e.key==='Escape'&&document.readyState!=='complete'&&!document.fullscreenElement)c='stop';
 else if(e.key==='F11')c='fullscreen';
 if(c){{e.preventDefault();e.stopPropagation();
-window.ipc.postMessage(JSON.stringify({{src:'tab',id:{id},cmd:'shortcut',action:c}}));}}
+window.ipc.postMessage(JSON.stringify({{src:'tab',id:{id},tok:'{token}',cmd:'shortcut',action:c}}));}}
 else if(e.ctrlKey&&e.shiftKey&&k==='c'&&sel){{try{{document.execCommand('copy');}}catch(_){{}}e.preventDefault();e.stopPropagation();}}}},true);
 // Probe keutuhan tab: lapor form kotor/media main + posisi
 // scroll, biar tab yang lagi bekerja tidak ditidurkan dan tab
 // tidur bangun di posisi yang sama. Tidak mengubah halaman.
 var busy=false,lastY=-1,timer=0;
 function report(){{var y=window.scrollY||0;if(busy===report.b&&Math.abs(y-lastY)<2)return;report.b=busy;lastY=y;
-window.ipc.postMessage(JSON.stringify({{src:'tab',id:{id},cmd:'state',busy:busy,scroll:y}}));}}
+window.ipc.postMessage(JSON.stringify({{src:'tab',id:{id},tok:'{token}',cmd:'state',busy:busy,scroll:y}}));}}
 function setBusy(v){{if(busy!==v){{busy=v;report();}}}}
 document.addEventListener('input',function(e){{var t=e.target;if(t&&(t.tagName==='INPUT'||t.tagName==='TEXTAREA'||t.isContentEditable))setBusy(true);}},true);
 document.addEventListener('submit',function(){{setBusy(false);}},true);
 document.addEventListener('play',function(){{setBusy(true);}},true);
 document.addEventListener('pause',function(){{var m=document.querySelectorAll('video,audio'),any=false;for(var i=0;i<m.length;i++)if(!m[i].paused&&!m[i].ended)any=true;if(!any&&!document.querySelector('input:focus,textarea:focus'))setBusy(false);}},true);
 window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(function(){{timer=0;report();}},400);}},{{passive:true}});
+// Gestur terakhir: klik/Enter di tautan asli atau bukan.
+// Host memakainya buat membedakan klik tautan dari klik
+// pemutar yang membuka popunder lintas situs. Hanya
+// boolean, tanpa alamat/teks apa pun.
+function gesture(e){{if(!e.isTrusted)return;var t=e.target;var link=false;
+try{{link=!!(t&&t.closest&&t.closest('a[href]'));}}catch(_){{link=false;}}
+window.ipc.postMessage(JSON.stringify({{src:'tab',id:{id},tok:'{token}',cmd:'gesture',link:link}}));}}
+document.addEventListener('pointerdown',gesture,true);
+document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}},true);
 }})();"#
         )
     }
@@ -794,9 +848,19 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
         if let Ok(wv3) = view.webview().cast::<ICoreWebView2_3>() {
             unsafe {
                 if suspend {
-                    let _ = wv3.TrySuspend(&TrySuspendCompletedHandler::create(Box::new(
-                        |_hr, _ok| Ok(()),
-                    )));
+                    let started = wv3.TrySuspend(&TrySuspendCompletedHandler::create(
+                        Box::new(|_hr, _ok| Ok(())),
+                    ));
+                    if started.is_err() {
+                        use std::io::Write;
+                        if let Ok(mut f) = std::fs::OpenOptions::new()
+                            .create(true)
+                            .append(true)
+                            .open(local_dir().join("debug.log"))
+                        {
+                            let _ = writeln!(f, "TrySuspend ditolak host");
+                        }
+                    }
                 } else {
                     let _ = wv3.Resume();
                 }
@@ -1185,6 +1249,20 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
     /// Daftarkan FaviconChanged satu webview. Origin diambil
     /// dari Source sender saat event, bukan dari URL tab yang
     /// bisa sudah bergeser.
+    /// Ambil string PWSTR dari WebView2 lalu bebaskan
+    /// alokasi CoTaskMem-nya. Semua string keluar COM
+    /// WebView2 wajib lewat sini; tanpa bebas, tiap
+    /// event membocorkan satu alokasi di proses shell.
+    unsafe fn pwstr_take(value: windows_core::PWSTR) -> String {
+        let out = value.to_string().unwrap_or_default();
+        if !value.is_null() {
+            windows_sys::Win32::System::Com::CoTaskMemFree(
+                value.as_ptr() as *const core::ffi::c_void,
+            );
+        }
+        out
+    }
+
     fn install_favicon(view: &WebView, id: u64, proxy: EventLoopProxy<UserEvent>) {
         use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_15;
         use webview2_com::FaviconChangedEventHandler;
@@ -1199,7 +1277,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 if sender.Source(&mut uri).is_err() {
                     return Ok(());
                 }
-                uri.to_string().unwrap_or_default()
+                pwstr_take(uri)
             };
             if let Some(origin) = site_origin(&url) {
                 // Sender adalah webview tab ini; bungkus ulang
@@ -1264,7 +1342,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                     {
                         return Ok(());
                     }
-                    (status.0, uri.to_string().unwrap_or_default())
+                    (status.0, pwstr_take(uri))
                 };
                 if !url.is_empty() {
                     let _ = proxy.send_event(UserEvent::CertError(id, url, code));
@@ -1274,6 +1352,95 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
         let mut token: i64 = 0;
         unsafe {
             let _ = wv14.add_ServerCertificateErrorDetected(&handler, &mut token);
+        }
+    }
+
+    /// Handler NewWindowRequested host sendiri:
+    /// handler wry hanya menolak jendela bawaan,
+    /// handler ini yang meneruskan permintaan ke
+    /// App lengkap dengan IsUserInitiated, jadi
+    /// popup otomatis tanpa gestur user bisa
+    /// diblokir dan popunder lintas situs tidak
+    /// mencuri fokus. Jenis anak jenis tertangkap
+    /// tab sumbernya (Eir), ditetapkan sebelum
+    /// navigasi apa pun dimulai.
+    fn install_new_window_watch(
+        view: &WebView,
+        id: u64,
+        kind: Kind,
+        proxy: EventLoopProxy<UserEvent>,
+    ) {
+        use webview2_com::NewWindowRequestedEventHandler;
+        use windows_core::PWSTR;
+        let handler =
+            NewWindowRequestedEventHandler::create(Box::new(move |_sender, args| {
+                let Some(args) = args else { return Ok(()) };
+                let mut uri = PWSTR::null();
+                let mut initiated = windows_core::BOOL(0);
+                let (url, user_initiated) = unsafe {
+                    let _ = args.SetHandled(true);
+                    if args.Uri(&mut uri).is_err() {
+                        return Ok(());
+                    }
+                    let _ = args.IsUserInitiated(&mut initiated);
+                    (pwstr_take(uri), initiated.as_bool())
+                };
+                let _ = proxy.send_event(UserEvent::NewWindow(
+                    url,
+                    kind,
+                    id,
+                    user_initiated,
+                ));
+                Ok(())
+            }));
+        let mut token: i64 = 0;
+        unsafe {
+            let _ = view
+                .webview()
+                .add_NewWindowRequested(&handler, &mut token);
+        }
+    }
+
+    /// Handler ProcessFailed host: tanpa ini proses
+    /// browser/renderer yang mati meninggalkan tab
+    /// hitam tanpa pesan dan refresh tidak
+    /// memulihkan. Event diteruskan ke App yang
+    /// memutuskan bangun ulang/muat ulang/beri tahu
+    /// lewat process_failed_action. Exit code dibaca
+    /// dari args2 bila runtime menyediakannya.
+    fn install_process_failed(
+        view: &WebView,
+        id: u64,
+        proxy: EventLoopProxy<UserEvent>,
+    ) {
+        use webview2_com::Microsoft::Web::WebView2::Win32::{
+            COREWEBVIEW2_PROCESS_FAILED_KIND, ICoreWebView2ProcessFailedEventArgs2,
+        };
+        use webview2_com::ProcessFailedEventHandler;
+        use windows_core::Interface;
+        let handler =
+            ProcessFailedEventHandler::create(Box::new(move |_sender, args| {
+                let Some(args) = args else { return Ok(()) };
+                let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND(9);
+                let mut exit_code: i32 = 0;
+                unsafe {
+                    let _ = args.ProcessFailedKind(&mut kind);
+                    if let Ok(args2) =
+                        args.cast::<ICoreWebView2ProcessFailedEventArgs2>()
+                    {
+                        let _ = args2.ExitCode(&mut exit_code);
+                    }
+                }
+                let _ = proxy.send_event(UserEvent::ProcessFailed(
+                    id,
+                    kind.0,
+                    exit_code,
+                ));
+                Ok(())
+            }));
+        let mut token: i64 = 0;
+        unsafe {
+            let _ = view.webview().add_ProcessFailed(&handler, &mut token);
         }
     }
 
@@ -1326,7 +1493,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                         let _ = args.SetState(COREWEBVIEW2_PERMISSION_STATE_DENY);
                         return Ok(());
                     }
-                    (uri.to_string().unwrap_or_default(), code.0)
+                    (pwstr_take(uri), code.0)
                 };
                 if !saves_off {
                     unsafe {
@@ -1475,7 +1642,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                             let mut value = PWSTR::null();
                             unsafe {
                                 if get(&mut value).is_ok() {
-                                    value.to_string().unwrap_or_default()
+                                    pwstr_take(value)
                                 } else {
                                     String::new()
                                 }
@@ -1612,7 +1779,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                         let id = ext
                             .and_then(|e| {
                                 let mut id = windows_core::PWSTR::null();
-                                e.Id(&mut id).ok().map(|_| id.to_string().unwrap_or_default())
+                                e.Id(&mut id).ok().map(|_| pwstr_take(id))
                             })
                             .unwrap_or_default();
                         use std::io::Write;
@@ -1637,7 +1804,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
         }
     }
 
-    fn install_adblock(view: &WebView) {
+    fn install_adblock(view: &WebView, on: std::rc::Rc<std::cell::Cell<bool>>) {
         use webview2_com::Microsoft::Web::WebView2::Win32::{
             COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT,
         };
@@ -1661,11 +1828,13 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                     let req = args.Request()?;
                     let mut uri = PWSTR::null();
                     req.Uri(&mut uri)?;
-                    let url = uri.to_string().unwrap_or_default();
-                    if should_block_subresource(
-                        &url,
-                        ctx == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT,
-                    ) {
+                    let url = pwstr_take(uri);
+                    if on.get()
+                        && should_block_subresource(
+                            &url,
+                            ctx == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT,
+                        )
+                    {
                         if let Ok(resp) = env.CreateWebResourceResponse(
                             None,
                             403,
@@ -1706,7 +1875,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             let mut path = PWSTR::null();
             let key = unsafe {
                 if args.ResultFilePath(&mut path).is_ok() {
-                    path.to_string().unwrap_or_default()
+                    pwstr_take(path)
                 } else {
                     String::new()
                 }
@@ -1782,6 +1951,18 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
         next_id: u64,
         panel: Panel,
         confirm_clear_history: bool,
+        /// Toast gagal simpan sesi sudah ditampilkan buat
+        /// rentetan gagal yang sama; reset saat simpan lolos.
+        save_fail_notified: bool,
+        /// Sakelar adblock bersama semua webview: toggle
+        /// pengaturan langsung berlaku ke tab hidup.
+        adblock_on: std::rc::Rc<std::cell::Cell<bool>>,
+        /// Argumen browser + ekstensi dibekukan saat
+        /// webview pertama: environment yang sama menolak
+        /// argumen berbeda, jadi ganti DNS/ekstensi di
+        /// tengah sesi berlaku sesudah dibuka ulang dan
+        /// tidak mematahkan pembuatan tab baru.
+        session_browser: Option<(String, bool)>,
         confirm_clear_site_data: bool,
         extensions_loaded: bool,
         ram: u64,
@@ -1842,6 +2023,22 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
         /// ketemu, halaman masuk, atau isi iframe).
         reader_reason: ReaderUnavailable,
         reader_seq: u64,
+        /// Token IPC per tab hidup: (id tab, token acak
+        /// webview-nya). Diganti tiap webview dibuat ulang
+        /// (bangun dari tidur), jadi token lama mati.
+        ipc_tokens: Vec<(u64, u64)>,
+        /// Gestur terakhir halaman: (id tab, waktu,
+        /// klik di tautan?). Buat membedakan klik
+        /// tautan asli dari klik pemutar yang membuka
+        /// popunder lintas situs. Memori saja.
+        last_gesture: Option<(u64, Instant, bool)>,
+        /// Bukaan tab latar lintas situs per tab
+        /// sumber (id, waktu) buat batas rantai
+        /// popunder. Memori saja, dipangkas berkala.
+        background_opens: Vec<(u64, Instant)>,
+        /// Pemulihan crash otomatis per tab (id,
+        /// waktu) buat batas lingkaran crash.
+        crash_recoveries: Vec<(u64, Instant)>,
         /// Peta baris panel mode baca yang bisa diklik:
         /// (nomor baris lukisan, alamat tautan bersih),
         /// dibangun ulang tiap panel_rows dari dokumen
@@ -2138,6 +2335,10 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
         restoring: bool,
         proxy: EventLoopProxy<UserEvent>,
         shared_ctx: Option<WebContext>,
+        /// Environment privat terpisah: ekstensi yang
+        /// terpasang di profil normal tidak pernah
+        /// ikut jalan di tab privat.
+        private_ctx: Option<WebContext>,
         hwnd: isize,
         scale: f64,
     }
@@ -2164,14 +2365,24 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             if url == HOME_URL {
                 return (None, None, None);
             }
+            let ipc_token = ipc_random_token(id);
+            self.ipc_tokens.retain(|(tid, _)| *tid != id);
+            self.ipc_tokens.push((id, ipc_token));
             let proxy = self.proxy.clone();
             let proxy2 = self.proxy.clone();
             let proxy3 = self.proxy.clone();
             let proxy4 = self.proxy.clone();
-            let proxy5 = self.proxy.clone();
             let proxy6 = self.proxy.clone();
-            let adblock = self.store.settings.adblock;
-            let args = self.store.settings.browser_args();
+            let adblock = self.adblock_on.clone();
+            let (args, extensions_on) = self
+                .session_browser
+                .get_or_insert_with(|| {
+                    (
+                        self.store.settings.browser_args(),
+                        self.store.settings.extensions,
+                    )
+                })
+                .clone();
             // Ekstensi hanya tab normal: privat dan Sekali Pakai
             // tidak menjalankan ekstensi apa pun.
             let ext_dirs: Vec<PathBuf> = if self.store.settings.extensions
@@ -2203,17 +2414,25 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                     (Some(WebContext::new(Some(dir.clone()))), Some(dir))
                 }
             };
-            // Satu environment bersama, dibuat malas saat situs
-            // pertama dibuka: tab normal + privat (incognito folder
-            // sama) berbagi satu grup proses WebView2.
-            if self.shared_ctx.is_none() && kind != Kind::SekaliPakai {
+            // Environment normal dan privat terpisah,
+            // dibuat malas saat situs pertama dibuka.
+            // Privat tidak berbagi profil dengan normal,
+            // jadi ekstensi terpasang tidak ikut jalan
+            // di tab privat.
+            if self.shared_ctx.is_none() && kind == Kind::Normal {
                 let dir = profile_local_dir().join("WebView2");
                 let _ = std::fs::create_dir_all(&dir);
                 self.shared_ctx = Some(WebContext::new(Some(dir)));
             }
+            if self.private_ctx.is_none() && kind == Kind::Private {
+                let dir = profile_local_dir().join("WebView2Private");
+                let _ = std::fs::create_dir_all(&dir);
+                self.private_ctx = Some(WebContext::new(Some(dir)));
+            }
             let rect = self.content_rect(w, h);
             let ctx_ref: &mut WebContext = match kind {
-                Kind::Normal | Kind::Private => self.shared_ctx.as_mut().expect("ctx"),
+                Kind::Normal => self.shared_ctx.as_mut().expect("ctx"),
+                Kind::Private => self.private_ctx.as_mut().expect("ctx"),
                 Kind::SekaliPakai => ctx_owned.as_mut().expect("ctx"),
             };
 
@@ -2223,24 +2442,24 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 .with_clipboard(true)
                 .with_hotkeys_zoom(true)
                 .with_incognito(kind == Kind::Private)
-                .with_initialization_script(shortcut_script(id))
+                .with_initialization_script(shortcut_script(id, ipc_token))
                 .with_ipc_handler(move |req| {
-                    let _ = proxy.send_event(UserEvent::Ipc(req.body().clone()));
+                    let _ = proxy
+                        .send_event(UserEvent::Ipc(id, req.body().clone()));
                 })
                 .with_navigation_handler(move |url| {
+                    // Putuskan dulu: navigasi ditolak tidak
+                    // pernah mengubah alamat tab, jadi bilah
+                    // alamat selalu menunjuk halaman yang
+                    // benar-benar tampil.
+                    if !nav_allowed(&url) {
+                        return false;
+                    }
+                    if adblock.get() && is_blocked_url(&url) {
+                        return false;
+                    }
                     let _ = proxy2.send_event(UserEvent::Nav(id, url.clone()));
-                    if url.starts_with("hampa:") {
-                        return false;
-                    }
-                    if adblock && is_blocked_url(&url) {
-                        return false;
-                    }
-                    url.starts_with("http://")
-                        || url.starts_with("https://")
-                        || is_view_source_url(&url)
-                        || url.starts_with("about:")
-                        || url.starts_with("file:")
-                        || url.starts_with("data:")
+                    true
                 })
                 .with_document_title_changed_handler(move |title| {
                     let _ = proxy3.send_event(UserEvent::Title(id, title));
@@ -2250,12 +2469,12 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                         let _ = proxy4.send_event(UserEvent::Loaded(id, url));
                     }
                 })
-                .with_new_window_req_handler(move |url, _features| {
-                    // kind dan id tab pemilik webview ini
-                    // tertangkap di closure: jenis anak
-                    // ditetapkan di sini, sebelum navigasi
-                    // apa pun dimulai (Eir).
-                    let _ = proxy5.send_event(UserEvent::NewWindow(url, kind, id));
+                .with_new_window_req_handler(move |_url, _features| {
+                    // Jendela bawaan host selalu ditolak;
+                    // keputusan tab dibuat handler COM
+                    // sendiri (install_new_window_watch)
+                    // yang juga membaca IsUserInitiated
+                    // buat melawan popup otomatis/popunder.
                     wry::NewWindowResponse::Deny
                 })
                 .with_download_started_handler(move |url, path| {
@@ -2324,7 +2543,9 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 && self.store.clear_site_data_pending();
             builder = builder
                 .with_additional_browser_args(args)
-                .with_browser_extensions_enabled(self.store.settings.extensions);
+                .with_browser_extensions_enabled(
+                    extensions_on && kind == Kind::Normal,
+                );
             // URL selalu ditunda sampai sesudah build, seperti
             // jalur ekstensi/hapus data: sakelar kata sandi dan
             // autofill diterapkan dulu sebelum navigasi pertama
@@ -2365,12 +2586,18 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                         self.perm_shared.clone(),
                         self.proxy.clone(),
                     );
-                    let _ = view.load_url(url);
-                    if adblock {
-                        install_adblock(&view);
-                    }
+                    // Adblock, favicon, dan pemantau
+                    // sertifikat dipasang sebelum navigasi
+                    // pertama dimulai, supaya request awal
+                    // tidak lolos. Handler adblock selalu
+                    // terpasang dan membaca sakelar bersama,
+                    // jadi toggle berlaku ke tab hidup.
+                    install_adblock(&view, self.adblock_on.clone());
                     install_favicon(&view, id, self.proxy.clone());
                     install_cert_watch(&view, id, self.proxy.clone());
+                    install_new_window_watch(&view, id, kind, self.proxy.clone());
+                    install_process_failed(&view, id, self.proxy.clone());
+                    let _ = view.load_url(url);
                     (Some(view), ctx_owned, data_dir)
                 }
                 Err(e) => {
@@ -2551,8 +2778,11 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             url: &str,
             w: f64,
             h: f64,
+            activate: bool,
         ) {
-            self.clear_suggestions();
+            if activate {
+                self.clear_suggestions();
+            }
             // Jangkar: anak terakhir dari sumber yang sama
             // bila masih hidup, kalau tidak tab sumbernya
             // sendiri; keduanya hilang berarti ujung strip.
@@ -2600,16 +2830,29 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 },
             );
             self.last_new_window_child = Some((source_id, id));
-            self.active = at;
-            // Anak aktif di grup terlipat membuka lipatannya,
-            // hasilnya selalu terlihat (Khonsu).
-            if let Some(g) = self.tabs[at].group.clone() {
-                self.collapsed_groups.retain(|c| c != &g);
-            }
-            self.close_panel();
-            self.layout(w, h);
-            if let Some(view) = &self.tabs[at].view {
-                let _ = view.focus();
+            if activate {
+                self.active = at;
+                // Anak aktif di grup terlipat membuka
+                // lipatannya, hasilnya selalu terlihat
+                // (Khonsu).
+                if let Some(g) = self.tabs[at].group.clone() {
+                    self.collapsed_groups.retain(|c| c != &g);
+                }
+                self.close_panel();
+                self.layout(w, h);
+                if let Some(view) = &self.tabs[at].view {
+                    let _ = view.focus();
+                }
+            } else {
+                // Tab latar (popunder lintas situs):
+                // fokus dan tab aktif tidak berubah,
+                // indeks aktif digeser bila sisipan di
+                // kirinya, layout menyembunyikan dan
+                // men-suspend tab baru ini.
+                if at <= self.active {
+                    self.active += 1;
+                }
+                self.layout(w, h);
             }
             self.save_session();
         }
@@ -2827,7 +3070,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 self.store.settings.site_zoom_peek(url)
             };
             if touch && stored.is_some() {
-                self.store.save_settings();
+                self.save_settings();
             }
             stored.unwrap_or(1.0)
         }
@@ -2960,7 +3203,157 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
         /// Network.clearBrowserCache dilarang karena menghapus
         /// cache semua situs profil (Sigyn). CDP gagal jatuh
         /// ke reload biasa, bukan diam (Athena).
-        fn reload_active(&mut self, hard: bool) {
+        /// Pemulihan crash WebView2 satu tab. Proses
+        /// browser mati: webview dibuang, tab aktif
+        /// dibangun ulang seketika dari URL tersimpan
+        /// (environment baru lahir), tab latar dibangun
+        /// ulang malas saat diaktifkan, jadi tidak ada
+        /// badai proses. Renderer mati: muat ulang di
+        /// webview sama. Lingkaran crash dibatasi
+        /// MAX_AUTO_CRASH_RECOVERIES per 60 detik;
+        /// selebihnya tab ditinggal tanpa webview dan
+        /// Ctrl+R memulihkan manual. Log lokal hanya
+        /// jenis + exit code, tanpa URL/judul.
+        fn handle_process_failed(
+            &mut self,
+            window: &tao::window::Window,
+            tab_id: u64,
+            kind_code: i32,
+            exit_code: i32,
+            w: f64,
+            h: f64,
+        ) {
+            use std::io::Write;
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(local_dir().join("debug.log"))
+            {
+                let _ = writeln!(
+                    f,
+                    "process-failed tab {tab_id} {} exit {exit_code}",
+                    process_failed_name(kind_code)
+                );
+            }
+            let Some(index) = self.tabs.iter().position(|t| t.id == tab_id)
+            else {
+                return;
+            };
+            let en = self.store.settings.lang == "en";
+            let is_active = index == self.active;
+            match process_failed_action(kind_code) {
+                CrashAction::Ignore => {}
+                CrashAction::Notify => {
+                    if is_active {
+                        native::show_toast(
+                            self.hwnd,
+                            crash_unresponsive_label(en),
+                        );
+                    }
+                }
+                action @ (CrashAction::Rebuild | CrashAction::Reload) => {
+                    if self.tabs[index].view.is_none()
+                        || self.tabs[index].url == HOME_URL
+                    {
+                        return;
+                    }
+                    let now = Instant::now();
+                    self.crash_recoveries.retain(|(_, at)| {
+                        now.duration_since(*at) < Duration::from_secs(60)
+                    });
+                    let recent = self
+                        .crash_recoveries
+                        .iter()
+                        .filter(|(tab, _)| *tab == tab_id)
+                        .count();
+                    if !crash_recovery_allowed(recent) {
+                        self.tabs[index].view = None;
+                        self.layout(w, h);
+                        if is_active {
+                            native::show_toast(
+                                self.hwnd,
+                                crash_loop_label(en),
+                            );
+                        }
+                        return;
+                    }
+                    self.crash_recoveries.push((tab_id, now));
+                    self.tabs[index].skip_history_once = true;
+                    self.tabs[index].busy = false;
+                    if action == CrashAction::Reload && !is_active {
+                        // Tab latar tidak dibangunkan demi
+                        // crash: webview dibuang, bangun
+                        // malas saat tab diaktifkan.
+                        self.tabs[index].view = None;
+                        self.layout(w, h);
+                        return;
+                    }
+                    if action == CrashAction::Reload {
+                        let reloaded = self.tabs[index]
+                            .view
+                            .as_ref()
+                            .map(|view| view.reload().is_ok())
+                            .unwrap_or(false);
+                        if reloaded {
+                            if is_active {
+                                native::show_toast(
+                                    self.hwnd,
+                                    crash_recovered_label(en),
+                                );
+                            }
+                            return;
+                        }
+                        // Muat ulang ditolak host: jatuh ke
+                        // bangun ulang, bukan tab hitam.
+                    }
+                    // Bangun ulang: environment lama mati,
+                    // ekstensi harus dipasang lagi di
+                    // environment baru.
+                    self.extensions_loaded = false;
+                    self.tabs[index].view = None;
+                    if is_active {
+                        self.activate(window, index, w, h);
+                        if self.tabs[index].view.is_some() {
+                            native::show_toast(
+                                self.hwnd,
+                                crash_recovered_label(en),
+                            );
+                        } else {
+                            native::show_toast(
+                                self.hwnd,
+                                crash_loop_label(en),
+                            );
+                        }
+                    } else {
+                        self.layout(w, h);
+                    }
+                }
+            }
+        }
+
+        fn reload_active(
+            &mut self,
+            window: &tao::window::Window,
+            hard: bool,
+            w: f64,
+            h: f64,
+        ) {
+            // Tab aktif tanpa webview tapi beralamat
+            // situs = tab crash yang pemulihan
+            // otomatisnya berhenti: Ctrl+R membangun
+            // ulang manual dan mereset batas lingkaran.
+            let crashed = self.tabs.get(self.active).is_some_and(|tab| {
+                tab.view.is_none() && tab.url != HOME_URL && !tab.url.is_empty()
+            });
+            if crashed {
+                let index = self.active;
+                let tab_id = self.tabs[index].id;
+                self.crash_recoveries
+                    .retain(|(tab, _)| *tab != tab_id);
+                self.tabs[index].skip_history_once = true;
+                self.activate(window, index, w, h);
+                return;
+            }
             let Some(tab) = self.tabs.get_mut(self.active) else { return };
             if !can_reload_tab(&tab.url, tab.view.is_some()) {
                 return;
@@ -3019,6 +3412,13 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
         /// internal tidak menyalin apa-apa, clipboard lama
         /// tidak ditimpa. Berhasil: toast singkat chrome
         /// native, hilang sendiri tanpa dialog/WebView2 baru.
+        fn active_is_private(&self) -> bool {
+            self.tabs
+                .get(self.active)
+                .map(|t| t.kind != Kind::Normal)
+                .unwrap_or(false)
+        }
+
         fn copy_address_active(&self) {
             let Some(tab) = self.tabs.get(self.active) else { return };
             let candidate = tab
@@ -3027,7 +3427,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 .and_then(|view| view.url().ok())
                 .unwrap_or_else(|| tab.url.clone());
             let Some(url) = copyable_address(&candidate) else { return };
-            if native::copy_to_clipboard(self.hwnd, &url) {
+            if native::copy_to_clipboard(self.hwnd, &url, self.active_is_private()) {
                 native::show_toast(
                     self.hwnd,
                     if self.store.settings.lang == "en" {
@@ -3085,7 +3485,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 return;
             };
             let title_included = !clean_copy_title(&tab.title).is_empty();
-            if native::copy_to_clipboard(self.hwnd, &text) {
+            if native::copy_to_clipboard(self.hwnd, &text, self.active_is_private()) {
                 native::show_toast(
                     self.hwnd,
                     match (en, title_included) {
@@ -3154,7 +3554,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 );
                 return;
             };
-            if native::copy_to_clipboard(self.hwnd, &clean) {
+            if native::copy_to_clipboard(self.hwnd, &clean, self.active_is_private()) {
                 native::show_toast(self.hwnd, &clean_address_toast(removed, en));
             } else {
                 native::show_toast(
@@ -3212,7 +3612,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 return;
             };
             let title_included = !clean_copy_title(&tab.title).is_empty();
-            if native::copy_to_clipboard(self.hwnd, &text) {
+            if native::copy_to_clipboard(self.hwnd, &text, self.active_is_private()) {
                 native::show_toast(self.hwnd, markdown_link_toast(title_included, en));
             } else {
                 native::show_toast(self.hwnd, markdown_link_failure_toast(en));
@@ -3280,7 +3680,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 .collect();
             match all_tabs_markdown_text(&refs) {
                 Ok(hasil) => {
-                    if native::copy_to_clipboard(self.hwnd, &hasil.text) {
+                    if native::copy_to_clipboard(self.hwnd, &hasil.text, false) {
                         native::show_toast(
                             self.hwnd,
                             &all_tabs_markdown_toast(hasil.copied, hasil.skipped, en),
@@ -4304,7 +4704,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 return;
             }
             self.reader_seq += 1;
-            let token = self.reader_seq;
+            let token = ipc_random_token(self.reader_seq);
             self.reader_pending = Some((token, id, url));
             let script = reader_extract_script(id, token);
             let ok = self
@@ -4660,7 +5060,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                     }
                 };
                 if changed {
-                    self.store.save_settings();
+                    self.save_settings();
                     self.sync_permission_decisions();
                     // Baris yang baru dicabut tetap tampil
                     // di panel yang sama berlabel "Tanya
@@ -4791,7 +5191,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 return;
             };
             if self.store.settings.revoke_site_permission(&origin, kind) {
-                self.store.save_settings();
+                self.save_settings();
                 self.sync_permission_decisions();
             }
         }
@@ -4839,7 +5239,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                     .settings
                     .set_site_permission(&origin, kind, allow)
             {
-                self.store.save_settings();
+                self.save_settings();
                 self.sync_permission_decisions();
             }
             for p in answered {
@@ -5205,7 +5605,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 }
             }
             self.pip_seq += 1;
-            let token = self.pip_seq;
+            let token = ipc_random_token(self.pip_seq);
             self.pip_pending = Some((token, id, url));
             let script = pip_script(id, token);
             let ok = self
@@ -6202,7 +6602,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             if unchanged {
                 self.close_panel();
                 if self.tabs[self.active].view.is_some() {
-                    self.reload_active(false);
+                    self.reload_active(window, false, w, h);
                     if let Some(view) = &self.tabs[self.active].view {
                         let _ = view.focus();
                     }
@@ -6241,6 +6641,35 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             }
             self.layout(w, h);
             self.save_session();
+        }
+
+        /// Simpan gagal harus bunyi, bukan diam: toast
+        /// sekali per rentetan gagal, reset saat lolos.
+        fn note_save(&mut self, ok: bool) {
+            if ok {
+                self.save_fail_notified = false;
+            } else if !self.save_fail_notified {
+                self.save_fail_notified = true;
+                let en = self.store.settings.lang == "en";
+                native::show_toast(
+                    self.hwnd,
+                    if en {
+                        "Could not save to disk. Check free space / folder access."
+                    } else {
+                        "Gagal menyimpan ke disk. Cek ruang kosong / akses folder."
+                    },
+                );
+            }
+        }
+
+        fn save_settings(&mut self) {
+            let ok = self.store.save_settings();
+            self.note_save(ok);
+        }
+
+        fn save_bookmarks(&mut self) {
+            let ok = self.store.save_bookmarks();
+            self.note_save(ok);
         }
 
         fn save_session(&mut self) {
@@ -6288,11 +6717,12 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             // Hanya tab normal yang masuk sesi (saringan di
             // atas), jadi tab privat/sekali pakai tidak
             // pernah ikut sesi pulihan sesudah crash.
-            if clean {
-                self.store.save_session_clean();
+            let ok = if clean {
+                self.store.save_session_clean()
             } else {
-                self.store.save_session();
-            }
+                self.store.save_session()
+            };
+            self.note_save(ok);
         }
 
         /// Bookmark semua tab normal sekaligus (Ctrl+Shift+D):
@@ -6368,13 +6798,13 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 PrivateBookmarkAction::SaveConfirmed => {
                     self.private_bookmark_pending = None;
                     self.store.toggle_bookmark(&title, &url);
-                    self.store.save_bookmarks();
+                    self.save_bookmarks();
                     native::show_toast(self.hwnd, private_bookmark_saved_label(en));
                 }
                 PrivateBookmarkAction::SaveNormal | PrivateBookmarkAction::Remove => {
                     self.private_bookmark_pending = None;
                     self.store.toggle_bookmark(&title, &url);
-                    self.store.save_bookmarks();
+                    self.save_bookmarks();
                 }
             }
         }
@@ -6534,7 +6964,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                     // profil aktif yang ditulis, daftar
                     // bookmark dan saringan tidak disentuh.
                     self.store.settings.bookmark_sort = sort;
-                    self.store.save_settings();
+                    self.save_settings();
                     self.bookmark_sort_open = false;
                 }
                 BookmarkPanelRow::SortNote => {
@@ -8861,9 +9291,9 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                             (if en { "Dark mode" } else { "Mode gelap" }.into(), on(s.dark)),
                             (if en { "Language" } else { "Bahasa" }.into(), s.lang.clone()),
                             (if en { "Memory limit (MB)" } else { "Batas memori (MB)" }.into(), s.memory_limit_mb.to_string()),
-                            (if en { "Sleep idle tabs (minutes)" } else { "Tidurkan tab idle (menit)" }.into(), s.idle_sleep_minutes.to_string()),
+                            (if en { "Sleep idle tabs (minutes, max 3 awake)" } else { "Tidurkan tab idle (menit, maks 3 bangun)" }.into(), s.idle_sleep_minutes.to_string()),
                             (if en { "Single-use tab timer (minutes)" } else { "Timer Tab Sekali Pakai (menit)" }.into(), s.sekali_pakai_minutes.to_string()),
-                            (if en { "Encrypted DNS" } else { "DNS terenkripsi" }.into(), s.dns.clone()),
+                            (if en { "Encrypted DNS (applies on restart)" } else { "DNS terenkripsi (berlaku sesudah dibuka ulang)" }.into(), s.dns.clone()),
                             (if en { "Search engine (private tabs use the same choice)" } else { "Mesin pencari (tab privat ikut pilihan ini)" }.into(), search_engine_label(&s.search_engine).into()),
                             (if en { "Block ads/trackers" } else { "Blokir iklan/tracker" }.into(), on(s.adblock)),
                             (if en { "Profile (applies on restart)" } else { "Profil (berlaku sesudah dibuka ulang)" }.into(), s.profile.clone()),
@@ -10194,9 +10624,9 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                     // lalu pilihan. Tab privat/Sekali
                     // Pakai tanpa pilihan selalu.
                     let head = self.perm_shared.borrow().pending.first().map(|p| {
-                        (p.origin.clone(), p.kind, p.normal)
+                        (p.tab, p.origin.clone(), p.kind, p.normal)
                     });
-                    let Some((origin, kind, normal)) = head else {
+                    let Some((tab_id, origin, kind, normal)) = head else {
                         return (
                             if en { "Site permission".into() } else { "Izin situs".into() },
                             Vec::new(),
@@ -10210,6 +10640,15 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                     }
                     .into();
                     let mut sub = kind.label(en);
+                    // Tab peminta disebut judulnya: panel bisa
+                    // muncul dari tab latar, user harus tahu
+                    // siapa yang meminta.
+                    if let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id) {
+                        let judul: String = tab.title.chars().take(60).collect();
+                        if !judul.is_empty() {
+                            sub.push_str(&format!(" · tab: {judul}"));
+                        }
+                    }
                     if !normal {
                         sub.push_str(if en {
                             " · private tab: nothing is saved"
@@ -10326,7 +10765,10 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                     s.dns = DNS[(i + 1) % DNS.len()].into();
                 }
                 6 => s.search_engine = next_search_engine(&s.search_engine).into(),
-                7 => s.adblock = !s.adblock,
+                7 => {
+                    s.adblock = !s.adblock;
+                    self.adblock_on.set(s.adblock);
+                }
                 8 => {
                     // Ganti profil membatalkan konfirmasi
                     // hapus satu entri riwayat, ekspor
@@ -10358,7 +10800,8 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                     // Riwayat profil aktif saja; bookmark dan sesi
                     // tab tidak disentuh.
                     if self.confirm_clear_history {
-                        self.store.clear_history();
+                        let ok = self.store.clear_history().is_some();
+                        self.note_save(ok);
                         self.confirm_clear_history = false;
                     } else {
                         self.confirm_clear_history = true;
@@ -10405,7 +10848,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             self.confirm_clear_history = false;
             self.confirm_clear_site_data = false;
             self.store.settings = self.store.settings.clone().sanitized();
-            self.store.save_settings();
+            self.save_settings();
             if apply_autofill {
                 // Berlaku langsung ke semua webview hidup tanpa
                 // reload dan tanpa proses baru: tab normal ikut
@@ -10595,7 +11038,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                 return;
             }
             self.store.settings = self.store.settings.clone().sanitized();
-            self.store.save_settings();
+            self.save_settings();
         }
 
         fn install_extension_dialog(&mut self) {
@@ -10900,6 +11343,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
         // sesi dipulihkan dan sebelum tab apa pun dibuat.
         sweep_orphan_disposable_folders();
         let store = Store::load(profile_store_dir());
+        let adblock_awal = store.settings.adblock;
         let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
         let proxy = event_loop.create_proxy();
         let window = match WindowBuilder::new()
@@ -10941,6 +11385,9 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             next_id: 1,
             panel: Panel::None,
             confirm_clear_history: false,
+            save_fail_notified: false,
+            adblock_on: std::rc::Rc::new(std::cell::Cell::new(adblock_awal)),
+            session_browser: None,
             confirm_clear_site_data: false,
             extensions_loaded: false,
             ram: 0,
@@ -10964,6 +11411,10 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             reader_unavailable: false,
             reader_reason: ReaderUnavailable::NoArticle,
             reader_seq: 0,
+            ipc_tokens: Vec::new(),
+            last_gesture: None,
+            background_opens: Vec::new(),
+            crash_recoveries: Vec::new(),
             reader_link_rows: Vec::new(),
             reader_toc_rows: Vec::new(),
             reader_toc_open: None,
@@ -11038,6 +11489,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             restoring: true,
             proxy: proxy.clone(),
             shared_ctx: None,
+            private_ctx: None,
             hwnd,
             scale,
         };
@@ -11127,7 +11579,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
         // dan tab aktif tampil kosong. Tick pertama membangunkan
         // tab aktif; beranda native tidak butuh webview.
         let mut pending_wake = true;
-        app.ram = ram_mb();
+        if let Some(ram) = ram_mb() { app.ram = ram; }
         app.sync();
         // Pemberitahuan crash/cadangan/rusak sekali per launch
         // profil ini, toast chrome native tanpa WebView2.
@@ -11178,7 +11630,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                     }
                     if last_tick.elapsed() >= Duration::from_secs(1) {
                         last_tick = Instant::now();
-                        app.ram = ram_mb();
+                        if let Some(ram) = ram_mb() { app.ram = ram; }
                         let now = now_unix();
                         let expired: Vec<usize> = app
                             .tabs
@@ -11199,26 +11651,19 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                         }
                         let limit = app.store.settings.memory_limit_mb;
                         let idle_limit = app.store.settings.idle_sleep_minutes;
+                        // Setting idle user dihormati: tab latar
+                        // bersih tidur sesudah menit yang dipilih,
+                        // atau lebih cepat kalau RAM melewati batas.
+                        // Tab sibuk (form kotor/media main) hanya
+                        // ditidurkan pada tekanan RAM keras
+                        // (>1,5x batas); tab aktif/PiP/job tidak
+                        // pernah (dijaga sleep_tab).
+                        let hard = ram_pressure_hard(app.ram, limit);
                         for i in 0..app.tabs.len() {
                             let idle = app.tabs[i].last_active.elapsed().as_secs();
                             if app.tabs[i].view.is_some()
-                                && !app.tabs[i].busy
+                                && (!app.tabs[i].busy || hard)
                                 && should_sleep(i == app.active, idle, idle_limit, app.ram, limit)
-                            {
-                                app.sleep_tab(i);
-                            }
-                        }
-                        // Tab latar bersih >25 detik: renderer
-                        // dimatikan (tab tidur), bangun lagi saat
-                        // diklik di posisi scroll yang sama. Tab
-                        // yang lagi bekerja (form kotor/media main)
-                        // tidak ditidurkan berdasar waktu: tetap
-                        // suspend + memory low, state utuh.
-                        for i in 0..app.tabs.len() {
-                            if i != app.active
-                                && app.tabs[i].view.is_some()
-                                && !app.tabs[i].busy
-                                && app.tabs[i].last_active.elapsed() >= Duration::from_secs(25)
                             {
                                 app.sleep_tab(i);
                             }
@@ -11308,9 +11753,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                     app.private_bookmark_pending = None;
                 }
                 if let Some(tab) = app.tabs.iter_mut().find(|t| t.id == id) {
-                    if !url.starts_with("about:") && !url.starts_with("data:") {
-                        tab.url = canonical_url(&url);
-                    }
+                    tab.url = canonical_url(&url);
                     // Zoom per situs diterapkan saat navigasi
                     // mulai (event ini), bukan sesudah tampil:
                     // tab normal ke origin lain memakai zoom
@@ -11549,7 +11992,8 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                             || url.starts_with("file:"))
                     {
                         app.store.add_history(&title, &url, now_unix());
-                        app.store.save_history();
+                        let ok = app.store.save_history();
+                        app.note_save(ok);
                     }
                 }
                 // Jaga-jaga halaman dari cache yang tidak
@@ -11603,22 +12047,93 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                     }
                 }
             }
-            UserEvent::NewWindow(url, kind, source_id) => {
+            UserEvent::NewWindow(url, kind, source_id, user_initiated) => {
                 // Daftar izin dulu sebelum tab dibuat:
                 // skema berbahaya tidak membuka tab, tidak
                 // jadi pencarian (query-nya bisa memuat
                 // token tab privat), dan toast-nya tanpa
                 // URL (Bragi). Jenis anak jenis tertangkap
                 // tab sumbernya, bukan Normal (Freya).
+                // Sesudah itu keputusan popunder: popup
+                // otomatis dan jaringan iklan diblokir,
+                // bukaan lintas situs bukan klik tautan
+                // dibuka di latar tanpa mencuri fokus.
                 match new_window_target(&url) {
                     NewWindowTarget::Open(url) => {
-                        app.open_new_window_tab(window, kind, source_id, &url, w, h);
+                        let en = app.store.settings.lang == "en";
+                        let source_url = app
+                            .tabs
+                            .iter()
+                            .find(|t| t.id == source_id)
+                            .map(|t| t.url.clone())
+                            .unwrap_or_default();
+                        let gesture_on_link = app
+                            .last_gesture
+                            .filter(|(tab, at, _)| {
+                                *tab == source_id
+                                    && at.elapsed() < Duration::from_secs(5)
+                            })
+                            .map(|(_, _, link)| link)
+                            .unwrap_or(false);
+                        let now = Instant::now();
+                        app.background_opens.retain(|(_, at)| {
+                            now.duration_since(*at) < Duration::from_secs(30)
+                        });
+                        let recent = app
+                            .background_opens
+                            .iter()
+                            .filter(|(tab, _)| *tab == source_id)
+                            .count();
+                        let decision = new_window_decision(
+                            &url,
+                            &source_url,
+                            user_initiated,
+                            gesture_on_link,
+                            app.adblock_on.get(),
+                            recent,
+                        );
+                        match decision {
+                            NewWindowDecision::OpenActive => {
+                                app.open_new_window_tab(
+                                    window, kind, source_id, &url, w, h, true,
+                                );
+                            }
+                            NewWindowDecision::OpenBackground => {
+                                app.background_opens
+                                    .push((source_id, Instant::now()));
+                                let host = host_of(&url);
+                                app.open_new_window_tab(
+                                    window, kind, source_id, &url, w, h, false,
+                                );
+                                native::show_toast(
+                                    app.hwnd,
+                                    &new_window_decision_label(
+                                        &decision,
+                                        host.as_deref(),
+                                        en,
+                                    ),
+                                );
+                            }
+                            blocked => {
+                                native::show_toast(
+                                    app.hwnd,
+                                    &new_window_decision_label(
+                                        &blocked, None, en,
+                                    ),
+                                );
+                            }
+                        }
                     }
                     NewWindowTarget::Blocked => {
                         let en = app.store.settings.lang == "en";
                         native::show_toast(app.hwnd, new_window_blocked_label(en));
                     }
                 }
+            }
+            UserEvent::ProcessFailed(tab_id, kind_code, exit_code) => {
+                app.handle_process_failed(
+                    window, tab_id, kind_code, exit_code, w, h,
+                );
             }
             UserEvent::DownloadStarted(name, path, url, kind, tab_id) => {
                 // Unduhan hasil coba lagi mengganti entri
@@ -11671,7 +12186,19 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                             },
                         );
                     }
-                    None => app.downloads.push(Download {
+                    None => {
+                        if kind != Kind::Normal {
+                            let en = app.store.settings.lang == "en";
+                            native::show_toast(
+                                app.hwnd,
+                                if en {
+                                    "Private download: the file stays in your Downloads folder."
+                                } else {
+                                    "Unduhan privat: berkasnya tetap tinggal di folder Unduhan."
+                                },
+                            );
+                        }
+                        app.downloads.push(Download {
                         name,
                         path,
                         url,
@@ -11684,8 +12211,9 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                         missing: false,
                         retries: 0,
                         retry_pending: None,
-                        speed: DownloadSpeed::default(),
-                    }),
+                            speed: DownloadSpeed::default(),
+                        })
+                    }
                 }
             }
             UserEvent::DownloadDone(url, path, ok, kind) => {
@@ -11724,7 +12252,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                     }
                 }
             }
-            UserEvent::Ipc(body) => {
+            UserEvent::Ipc(sender, body) => {
                 // Payload IPC sah (shortcut/state/mode baca/PiP)
                 // semuanya di bawah batas mode baca; yang
                 // lebih besar ditolak sebelum parse apa pun.
@@ -11740,7 +12268,9 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                         // tab aktif. Basi dibuang; token cocok
                         // tapi URL sudah berubah jadi label
                         // tidak tersedia, bukan panel menggantung.
-                        if let Some((id, token, doc)) = parse_reader_payload(&body) {
+                        if let Some((id, token, doc)) = parse_reader_payload(&body)
+                            .filter(|(id, _, _)| *id == sender)
+                        {
                             let pending = app
                                 .reader_pending
                                 .as_ref()
@@ -11784,7 +12314,9 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                         // ditutup user) dicocokkan ke tab pemilik
                         // dan token masuknya. Hasil halaman tidak
                         // dipakai buat keputusan keamanan apa pun.
-                        if let Some((id, token, status)) = parse_pip_payload(&body) {
+                        if let Some((id, token, status)) = parse_pip_payload(&body)
+                            .filter(|(id, _, _)| *id == sender)
+                        {
                             let pending = app
                                 .pip_pending
                                 .as_ref()
@@ -11845,19 +12377,81 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
                                 app.pip_url.clear();
                             }
                         }
+                    } else if v.get("cmd").and_then(|c| c.as_str()) == Some("gesture") {
+                        // Gestur terakhir tab pengirim:
+                        // token wajib cocok, payload hanya
+                        // boolean klik-di-tautan.
+                        let expected = app
+                            .ipc_tokens
+                            .iter()
+                            .find(|(tid, _)| *tid == sender)
+                            .map(|(_, tok)| *tok)
+                            .unwrap_or(0);
+                        if ipc_token_ok(
+                            expected,
+                            v.get("tok").and_then(|x| x.as_str()),
+                        ) {
+                            let link = v
+                                .get("link")
+                                .and_then(|x| x.as_bool())
+                                .unwrap_or(false);
+                            app.last_gesture =
+                                Some((sender, Instant::now(), link));
+                        }
                     } else if v.get("cmd").and_then(|c| c.as_str()) == Some("state") {
-                        let id = v.get("id").and_then(|x| x.as_u64()).unwrap_or(0);
-                        if let Some(tab) = app.tabs.iter_mut().find(|t| t.id == id) {
-                            tab.busy = v.get("busy").and_then(|x| x.as_bool()).unwrap_or(false);
-                            if let Some(y) = v.get("scroll").and_then(|x| x.as_f64()) {
-                                if y.is_finite() && y >= 0.0 {
-                                    tab.scroll_y = y;
+                        // Hanya tab pengirim sendiri, token
+                        // webview-nya wajib cocok; id payload
+                        // diabaikan sepenuhnya.
+                        let expected = app
+                            .ipc_tokens
+                            .iter()
+                            .find(|(tid, _)| *tid == sender)
+                            .map(|(_, tok)| *tok)
+                            .unwrap_or(0);
+                        if ipc_token_ok(
+                            expected,
+                            v.get("tok").and_then(|x| x.as_str()),
+                        ) {
+                            if let Some(tab) =
+                                app.tabs.iter_mut().find(|t| t.id == sender)
+                            {
+                                tab.busy = v.get("busy").and_then(|x| x.as_bool()).unwrap_or(false);
+                                if let Some(y) =
+                                    v.get("scroll").and_then(|x| x.as_f64())
+                                {
+                                    if y.is_finite() && y >= 0.0 {
+                                        tab.scroll_y = y;
+                                    }
                                 }
                             }
                         }
                     } else if v.get("cmd").and_then(|c| c.as_str()) == Some("shortcut") {
-                        let action = v.get("action").and_then(|x| x.as_str()).unwrap_or("");
-                        shortcut_action(app, window, action, w, h);
+                        // Shortcut hanya dari tab aktif, token
+                        // cocok, dan aksi di allowlist keyboard
+                        // host. Aksi menu saja tidak sah lewat
+                        // IPC walau tokennya benar.
+                        let expected = app
+                            .ipc_tokens
+                            .iter()
+                            .find(|(tid, _)| *tid == sender)
+                            .map(|(_, tok)| *tok)
+                            .unwrap_or(0);
+                        let action =
+                            v.get("action").and_then(|x| x.as_str()).unwrap_or("");
+                        let sender_active = app
+                            .tabs
+                            .get(app.active)
+                            .map(|t| t.id == sender)
+                            .unwrap_or(false);
+                        if sender_active
+                            && ipc_token_ok(
+                                expected,
+                                v.get("tok").and_then(|x| x.as_str()),
+                            )
+                            && ipc_shortcut_allowed(action)
+                        {
+                            shortcut_action(app, window, action, w, h);
+                        }
                     }
                 }
             }
@@ -12000,7 +12594,7 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             Action::NewTab => app.new_tab(window, Kind::Normal, HOME_URL, w, h, true),
             Action::Back => app.history_nav_active(true),
             Action::Forward => app.history_nav_active(false),
-            Action::Reload => app.reload_active(false),
+            Action::Reload => app.reload_active(window, false, w, h),
             Action::Home => app.navigate_active(window, HOME_URL, w, h),
             Action::Star => app.toggle_bookmark_active(),
             Action::SleepOthers => app.sleep_others(),
@@ -12290,8 +12884,8 @@ window.addEventListener('scroll',function(){{if(timer)return;timer=setTimeout(fu
             "copyAllMarkdownLinks" => app.copy_all_markdown_links(),
             "pasteGo" => app.paste_go_active(window, w, h),
             "viewSource" => app.view_source_active(window, w, h),
-            "reload" => app.reload_active(false),
-            "hardReload" => app.reload_active(true),
+            "reload" => app.reload_active(window, false, w, h),
+            "hardReload" => app.reload_active(window, true, w, h),
             "close" => {
                 let i = app.active;
                 app.close_tab(window, i, w, h);

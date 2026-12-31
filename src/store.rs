@@ -1,7 +1,7 @@
 //! Penyimpanan JSON lokal: settings, bookmark, riwayat, sesi.
 use crate::logic::{
     bookmark_dedupe_key, canonicalize_stored_url, clean_credential_text,
-    clean_stored_url_password, clean_untrusted_text, strip_url_userinfo,
+    clean_stored_url_password, clean_untrusted_text, strip_sensitive_params, strip_url_userinfo,
     export_bookmarks_html, export_history_html,
     host_of,
     parse_bookmark_import, parse_settings, reading_list_url_ok, resolve_bookmark_index,
@@ -10,6 +10,156 @@ use crate::logic::{
 };
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+
+/// Envelope berkas profil sensitif di Windows: isi JSON
+/// (settings, bookmark, riwayat, daftar bacaan, sesi +
+/// cadangan/karantina) dilindungi DPAPI scope pengguna
+/// saat ini. Plaintext lama terbaca dan dimigrasikan
+/// saat muat; ekspor pilihan pengguna tetap plaintext
+/// dengan peringatan UI. Luar Windows (tes logika saja)
+/// isi apa adanya, tidak diklaim terenkripsi.
+const PROFILE_ENVELOPE_KEY: &str = "hampa_dpapi_v1";
+const PROFILE_ENTROPY: &[u8] = b"Hampa profile v1";
+
+fn base64_encode(data: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for c in data.chunks(3) {
+        let b = [c[0], *c.get(1).unwrap_or(&0), *c.get(2).unwrap_or(&0)];
+        out.push(T[(b[0] >> 2) as usize] as char);
+        out.push(T[(((b[0] & 3) << 4) | (b[1] >> 4)) as usize] as char);
+        out.push(if c.len() > 1 { T[(((b[1] & 15) << 2) | (b[2] >> 6)) as usize] as char } else { '=' });
+        out.push(if c.len() > 2 { T[(b[2] & 63) as usize] as char } else { '=' });
+    }
+    out
+}
+
+fn base64_decode(text: &str) -> Option<Vec<u8>> {
+    fn v(b: u8) -> Option<u32> {
+        match b {
+            b'A'..=b'Z' => Some((b - b'A') as u32),
+            b'a'..=b'z' => Some((b - b'a' + 26) as u32),
+            b'0'..=b'9' => Some((b - b'0' + 52) as u32),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let bytes = text.as_bytes();
+    if bytes.is_empty() || bytes.len() % 4 != 0 { return None; }
+    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
+    for (idx, chunk) in bytes.chunks(4).enumerate() {
+        let last = idx == bytes.len() / 4 - 1;
+        let pad = chunk.iter().filter(|&&b| b == b'=').count();
+        if pad > 2 || (!last && pad > 0) { return None; }
+        let mut acc = 0u32;
+        for (i, &b) in chunk.iter().enumerate() {
+            if b == b'=' { if i < 2 { return None; } }
+            else { acc |= v(b)? << (18 - 6 * i); }
+        }
+        out.push((acc >> 16) as u8);
+        if pad < 2 { out.push((acc >> 8) as u8); }
+        if pad < 1 { out.push(acc as u8); }
+    }
+    Some(out)
+}
+
+#[cfg(windows)]
+fn dpapi_transform(data: &[u8], protect: bool) -> Option<Vec<u8>> {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Cryptography::{
+        CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+    };
+    let input = CRYPT_INTEGER_BLOB { cbData: u32::try_from(data.len()).ok()?, pbData: data.as_ptr().cast_mut() };
+    let entropy = CRYPT_INTEGER_BLOB { cbData: u32::try_from(PROFILE_ENTROPY.len()).ok()?, pbData: PROFILE_ENTROPY.as_ptr().cast_mut() };
+    let desc: Vec<u16> = "Hampa profile\0".encode_utf16().collect();
+    let mut output = CRYPT_INTEGER_BLOB { cbData: 0, pbData: std::ptr::null_mut() };
+    let mut desc_out: *mut u16 = std::ptr::null_mut();
+    // SAFETY: pointer hidup selama panggilan; output disalin lalu LocalFree.
+    let ok = unsafe {
+        if protect {
+            CryptProtectData(&input, desc.as_ptr(), &entropy, std::ptr::null(), std::ptr::null(), CRYPTPROTECT_UI_FORBIDDEN, &mut output)
+        } else {
+            CryptUnprotectData(&input, &mut desc_out, &entropy, std::ptr::null(), std::ptr::null(), CRYPTPROTECT_UI_FORBIDDEN, &mut output)
+        }
+    };
+    if ok == 0 || output.pbData.is_null() { return None; }
+    // SAFETY: output sah DPAPI sepanjang cbData.
+    let copied = unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec() };
+    // SAFETY: dialokasikan DPAPI.
+    unsafe { LocalFree(output.pbData.cast()); if !desc_out.is_null() { LocalFree(desc_out.cast()); } }
+    Some(copied)
+}
+
+fn profile_protect(data: &[u8]) -> Option<Vec<u8>> {
+    #[cfg(windows)] { dpapi_transform(data, true) }
+    #[cfg(not(windows))] { let _ = data; None }
+}
+fn profile_unprotect(data: &[u8]) -> Option<Vec<u8>> {
+    #[cfg(windows)] { dpapi_transform(data, false) }
+    #[cfg(not(windows))] { let _ = data; None }
+}
+
+/// Di Windows gagal DPAPI = None, simpan gagal jujur
+/// (fail-closed), bukan diam-diam plaintext.
+fn encode_profile_text(plain: &str) -> Option<String> {
+    #[cfg(windows)]
+    {
+        let protected = profile_protect(plain.as_bytes())?;
+        Some(serde_json::json!({ PROFILE_ENVELOPE_KEY: base64_encode(&protected) }).to_string())
+    }
+    #[cfg(not(windows))]
+    { Some(plain.to_string()) }
+}
+
+fn is_profile_envelope(raw: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(raw).ok()
+        .and_then(|v| v.as_object().cloned())
+        .is_some_and(|m| m.len() == 1 && m.contains_key(PROFILE_ENVELOPE_KEY))
+}
+
+/// Envelope dibuka; plaintext lama diterima buat migrasi.
+/// Envelope rusak/tidak bisa dibuka = None, pemanggil
+/// wajib mempertahankan berkasnya, bukan menimpa.
+fn decode_profile_text(raw: &str) -> Option<String> {
+    if let Some(map) = serde_json::from_str::<serde_json::Value>(raw).ok().as_ref().and_then(|v| v.as_object()) {
+        if map.len() == 1 {
+            if let Some(enc) = map.get(PROFILE_ENVELOPE_KEY) {
+                return String::from_utf8(profile_unprotect(&base64_decode(enc.as_str()?)?)?).ok();
+            }
+        }
+    }
+    Some(raw.to_string())
+}
+
+struct ProfileRead { raw: Option<String>, plain: Option<String>, decrypt_failed: bool }
+
+fn read_profile(path: &Path) -> ProfileRead {
+    match std::fs::read_to_string(path) {
+        Ok(raw) => { let plain = decode_profile_text(&raw); ProfileRead { decrypt_failed: plain.is_none(), raw: Some(raw), plain } }
+        Err(_) => ProfileRead { raw: None, plain: None, decrypt_failed: false },
+    }
+}
+
+fn write_profile_text_atomic(path: &Path, plain: &str) -> bool {
+    match encode_profile_text(plain) { Some(e) => write_text_atomic(path, &e), None => false }
+}
+
+/// Migrasi plaintext lama ke envelope di tempat, isi
+/// persis, cek generasi di bawah kunci berkas.
+fn migrate_profile_file(path: &Path) -> bool {
+    #[cfg(not(windows))] { let _ = path; true }
+    #[cfg(windows)]
+    {
+        let Some(_lock) = FileLock::acquire(path) else { return !path.exists() };
+        let Ok(raw) = std::fs::read_to_string(path) else { return !path.exists() };
+        if is_profile_envelope(&raw) { return true; }
+        let Some(encoded) = encode_profile_text(&raw) else { return false };
+        let Some(tmp) = write_tmp_file(path, &encoded) else { return false };
+        rename_tmp_file(&tmp, path)
+            && std::fs::read_to_string(path).is_ok_and(|now| decode_profile_text(&now).as_deref() == Some(raw.as_str()))
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Bookmark {
@@ -112,17 +262,10 @@ struct LoadedReading {
 /// ulang berkasnya; tanpa perubahan berkas tidak
 /// disentuh sama sekali.
 fn load_reading_list(path: &Path) -> LoadedReading {
-    let text = match std::fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(_) => {
-            return LoadedReading {
-                entries: Vec::new(),
-                original: None,
-                rewrite: None,
-                password_removed: false,
-                blocked: path.exists(),
-            }
-        }
+    let read = read_profile(path);
+    let (raw, text) = match (read.raw, read.plain) {
+        (Some(raw), Some(text)) => (raw, text),
+        (raw, _) => return LoadedReading { entries: Vec::new(), original: raw, rewrite: None, password_removed: false, blocked: path.exists() },
     };
     let Ok(raw_entries) =
         serde_json::from_str::<Vec<&serde_json::value::RawValue>>(&text)
@@ -134,7 +277,7 @@ fn load_reading_list(path: &Path) -> LoadedReading {
         return LoadedReading {
             entries: Vec::new(),
             rewrite: (cleaned != text).then_some(cleaned),
-            original: Some(text),
+            original: Some(raw),
             password_removed,
             blocked: false,
         };
@@ -176,7 +319,7 @@ fn load_reading_list(path: &Path) -> LoadedReading {
             Err(_) => {
                 return LoadedReading {
                     entries: out,
-                    original: Some(text),
+                    original: Some(raw),
                     rewrite: None,
                     password_removed,
                     blocked: true,
@@ -188,7 +331,7 @@ fn load_reading_list(path: &Path) -> LoadedReading {
     };
     LoadedReading {
         entries: out,
-        original: Some(text),
+        original: Some(raw),
         rewrite,
         password_removed,
         blocked: false,
@@ -542,7 +685,7 @@ pub fn write_export_file(path: &Path, text: &str) -> bool {
 /// "tersimpan" ke pengguna tidak berbohong saat disk gagal.
 fn write_json<T: Serialize>(path: &Path, value: &T) -> bool {
     match serde_json::to_string_pretty(value) {
-        Ok(s) => write_text_atomic(path, &s),
+        Ok(s) => write_profile_text_atomic(path, &s),
         Err(_) => false,
     }
 }
@@ -577,13 +720,10 @@ fn rewrite_text_locked(path: &Path, original: &str, text: &str) -> bool {
         Ok(now) if now == original => {}
         _ => return false,
     }
-    let Some(tmp) = write_tmp_file(path, text) else {
-        return false;
-    };
-    if !rename_tmp_file(&tmp, path) {
-        return false;
-    }
-    std::fs::read_to_string(path).is_ok_and(|now| now == text)
+    let Some(encoded) = encode_profile_text(text) else { return false };
+    let Some(tmp) = write_tmp_file(path, &encoded) else { return false };
+    if !rename_tmp_file(&tmp, path) { return false; }
+    std::fs::read_to_string(path).is_ok_and(|now| decode_profile_text(&now).as_deref() == Some(text))
 }
 
 fn rewrite_json_if_unchanged<T: Serialize>(
@@ -693,17 +833,14 @@ fn clean_existing_quarantine(path: &Path) -> (bool, bool) {
     if !path.exists() {
         return (false, true);
     }
-    match std::fs::read_to_string(path) {
-        Ok(text) => {
+    let read = read_profile(path);
+    match (read.raw, read.plain) {
+        (Some(raw), Some(text)) => {
             let (cleaned, removed) = clean_damaged_text(&text, true);
-            if cleaned == text {
-                (false, true)
-            } else {
-                let ok = rewrite_text_if_unchanged(path, Some(&text), &cleaned);
-                (removed, ok)
-            }
+            if cleaned == text { (false, true) } else { (removed, rewrite_text_if_unchanged(path, Some(&raw), &cleaned)) }
         }
-        Err(_) => (false, std::fs::remove_file(path).is_ok() || !path.exists()),
+        (Some(_), None) => (false, true),
+        _ => (false, std::fs::remove_file(path).is_ok() || !path.exists()),
     }
 }
 
@@ -716,11 +853,12 @@ struct LoadedSession {
     from_backup: bool,
     corrupt: bool,
     /// Isi session.json bila sah dan dipakai.
-    primary_text: Option<String>,
+    primary_raw: Option<String>,
     /// Isi session.json.bak bila terbaca, sah atau
     /// tidak; cadangan lama ikut dibersihkan kata
     /// sandinya walau sesi utama yang dipakai.
-    backup_text: Option<String>,
+    backup_raw: Option<String>,
+    backup_plain: Option<String>,
     /// Kata sandi dibuang dari karantina/berkas utama
     /// rusak pada muat ini.
     password_removed: bool,
@@ -748,87 +886,40 @@ struct LoadedSession {
 fn load_session(dir: &Path) -> LoadedSession {
     let primary = dir.join("session.json");
     let quarantine = dir.join(SESSION_CORRUPT);
-    let backup_text = std::fs::read_to_string(dir.join(SESSION_BACKUP)).ok();
-    let (mut password_removed, mut rewrites_ok) =
-        clean_existing_quarantine(&quarantine);
-    let text = match std::fs::read_to_string(&primary) {
-        Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return LoadedSession {
-                session: Session::default(),
-                from_backup: false,
-                corrupt: false,
-                primary_text: None,
-                backup_text,
-                password_removed,
-                rewrites_ok,
-            }
+    let backup_read = read_profile(&dir.join(SESSION_BACKUP));
+    let backup_raw = backup_read.raw;
+    let backup_plain = backup_read.plain;
+    let backup_session = backup_plain.as_deref().and_then(|t| serde_json::from_str::<Session>(t).ok());
+    let (mut password_removed, mut rewrites_ok) = clean_existing_quarantine(&quarantine);
+    if backup_read.decrypt_failed {
+        rewrites_ok &= quarantine_corrupt_file(&dir.join(SESSION_BACKUP));
+    }
+    let primary_read = read_profile(&primary);
+    let (raw, text) = match (primary_read.raw, primary_read.plain) {
+        (Some(raw), Some(text)) => (raw, text),
+        (None, _) if !primary.exists() => return LoadedSession { session: Session::default(), from_backup: false, corrupt: false, primary_raw: None, backup_raw, backup_plain, password_removed, rewrites_ok },
+        (Some(_), None) => {
+            rewrites_ok &= quarantine_corrupt_file(&primary);
+            return LoadedSession { from_backup: backup_session.is_some(), corrupt: backup_session.is_none(), session: backup_session.unwrap_or_default(), primary_raw: None, backup_raw, backup_plain, password_removed, rewrites_ok };
         }
-        Err(_) => {
-            // Ada tetapi tidak terbaca: jangan simpan
-            // apa adanya di karantina.
-            rewrites_ok &=
-                std::fs::remove_file(&primary).is_ok() || !primary.exists();
-            let backup_session = backup_text
-                .as_deref()
-                .and_then(|t| serde_json::from_str::<Session>(t).ok());
-            return LoadedSession {
-                from_backup: backup_session.is_some(),
-                corrupt: backup_session.is_none(),
-                session: backup_session.unwrap_or_default(),
-                primary_text: None,
-                backup_text,
-                password_removed,
-                rewrites_ok,
-            };
+        _ => {
+            rewrites_ok &= std::fs::remove_file(&primary).is_ok() || !primary.exists();
+            return LoadedSession { from_backup: backup_session.is_some(), corrupt: backup_session.is_none(), session: backup_session.unwrap_or_default(), primary_raw: None, backup_raw, backup_plain, password_removed, rewrites_ok };
         }
     };
     if let Ok(session) = serde_json::from_str::<Session>(&text) {
-        return LoadedSession {
-            session,
-            from_backup: false,
-            corrupt: false,
-            primary_text: Some(text),
-            backup_text,
-            password_removed,
-            rewrites_ok,
-        };
+        return LoadedSession { session, from_backup: false, corrupt: false, primary_raw: Some(raw), backup_raw, backup_plain, password_removed, rewrites_ok };
     }
-    // Utama rusak: sanitasi dulu, baru karantina atau
-    // bersihkan di tempat. Sesi yang dipakai tetap
-    // dari cadangan sah bila ada.
     let (cleaned, removed) = clean_damaged_text(&text, true);
     password_removed |= removed;
     if quarantine.exists() {
-        if cleaned != text {
-            rewrites_ok &=
-                rewrite_text_if_unchanged(&primary, Some(&text), &cleaned);
-        }
+        if cleaned != text { rewrites_ok &= rewrite_text_if_unchanged(&primary, Some(&raw), &cleaned); }
     } else {
-        rewrites_ok &= quarantine_corrupt_primary(&primary, &quarantine, &text, &cleaned);
+        rewrites_ok &= quarantine_corrupt_primary(&primary, &quarantine, &raw, &text, &cleaned);
     }
-    match backup_text
-        .as_deref()
-        .and_then(|t| serde_json::from_str::<Session>(t).ok())
-    {
-        Some(session) => LoadedSession {
-            session,
-            from_backup: true,
-            corrupt: false,
-            primary_text: None,
-            backup_text,
-            password_removed,
-            rewrites_ok,
-        },
-        None => LoadedSession {
-            session: Session::default(),
-            from_backup: false,
-            corrupt: true,
-            primary_text: None,
-            backup_text,
-            password_removed,
-            rewrites_ok,
-        },
+    match backup_session {
+        Some(session) => LoadedSession { session, from_backup: true, corrupt: false, primary_raw: None, backup_raw, backup_plain, password_removed, rewrites_ok },
+        None => LoadedSession { session: Session::default(), from_backup: false, corrupt: true, primary_raw: None, backup_raw, backup_plain, password_removed, rewrites_ok },
     }
 }
 
@@ -844,50 +935,50 @@ fn load_session(dir: &Path) -> LoadedSession {
 fn quarantine_corrupt_primary(
     primary: &Path,
     quarantine: &Path,
-    original: &str,
+    original_raw: &str,
+    original_plain: &str,
     cleaned: &str,
 ) -> bool {
+    let original = original_raw;
     let Some(_lock) = FileLock::acquire(quarantine) else {
-        return cleaned == original
+        return cleaned == original_plain
             || rewrite_text_if_unchanged(primary, Some(original), cleaned);
     };
     if quarantine.exists() {
         // Slot terisi instans lain di tengah: isinya
         // belum tentu bersih, bersihkan utama di
         // tempat dan jangan klaim karantina selesai.
-        let primary_ok = cleaned == original
+        let primary_ok = cleaned == original_plain
             || rewrite_text_if_unchanged(primary, Some(original), cleaned);
-        let quarantine_ok = match std::fs::read_to_string(quarantine) {
-            Ok(text) => {
+        let qread = read_profile(quarantine);
+        let quarantine_ok = match (qread.raw, qread.plain) {
+            (Some(qraw), Some(text)) => {
                 let (clean_text, _) = clean_damaged_text(&text, true);
-                clean_text == text
-                    || rewrite_text_locked(quarantine, &text, &clean_text)
+                clean_text == text || rewrite_text_locked(quarantine, &qraw, &clean_text)
             }
-            Err(_) => {
-                std::fs::remove_file(quarantine).is_ok() || !quarantine.exists()
-            }
+            (Some(_), None) => true,
+            _ => std::fs::remove_file(quarantine).is_ok() || !quarantine.exists(),
         };
         return primary_ok && quarantine_ok;
     }
-    let written = write_tmp_file(quarantine, cleaned)
-        .is_some_and(|tmp| rename_tmp_file(&tmp, quarantine))
-        && std::fs::read_to_string(quarantine)
-            .is_ok_and(|now| now == cleaned);
+    let written = encode_profile_text(cleaned).is_some_and(|encoded| {
+        write_tmp_file(quarantine, &encoded).is_some_and(|tmp| rename_tmp_file(&tmp, quarantine))
+    }) && read_profile(quarantine).plain.as_deref() == Some(cleaned);
     if !written {
-        return cleaned == original
+        return cleaned == original_plain
             || rewrite_text_if_unchanged(primary, Some(original), cleaned);
     }
     // Hapus utama hanya bila masih persis isi rusak
     // yang dibaca; isi yang sudah diganti instans
     // lain adalah data barunya, bukan untuk dihapus.
     let Some(_primary_lock) = FileLock::acquire(primary) else {
-        return cleaned == original
+        return cleaned == original_plain
             || rewrite_text_if_unchanged(primary, Some(original), cleaned);
     };
     match std::fs::read_to_string(primary) {
         Ok(now) if now == original => {
             std::fs::remove_file(primary).is_ok()
-                || cleaned == original
+                || cleaned == original_plain
                 || rewrite_text_locked(primary, original, cleaned)
         }
         _ => true,
@@ -1011,6 +1102,9 @@ fn cleaned_title_copy(title: &str, old_url: &str, clean_url: &str) -> Option<Str
 /// kan (berubah, kata sandi tidak kosong dibuang).
 fn clean_entry_password(title: &mut String, url: &mut String) -> (bool, bool) {
     let (cleaned, password_removed) = clean_stored_url_password(url);
+    let (cleaned, sensitive_removed) = strip_sensitive_params(&cleaned);
+    let cleaned = std::borrow::Cow::Owned(cleaned);
+    let password_removed = password_removed || sensitive_removed > 0;
     if cleaned == *url {
         return (false, false);
     }
@@ -1028,7 +1122,7 @@ fn clean_entry_password(title: &mut String, url: &mut String) -> (bool, bool) {
 /// judul salinan persis alamat ikut bersih.
 fn clean_stored_copy(title: &str, url: &str) -> (String, String) {
     let (cleaned, _) = clean_stored_url_password(url);
-    let cleaned = cleaned.into_owned();
+    let (cleaned, _) = strip_sensitive_params(&cleaned);
     let title = cleaned_title_copy(title, url, &cleaned)
         .unwrap_or_else(|| title.to_string());
     (title, cleaned)
@@ -1062,6 +1156,26 @@ fn clean_session_passwords(session: &mut Session) -> (bool, bool) {
         removed |= r;
     }
     (changed, removed)
+}
+
+/// Berkas data rusak (tidak bisa diparse, tidak kosong):
+/// pindahkan ke nama karantina bertanggal supaya simpan
+/// berikutnya tidak menimpanya permanen. Isi lama utuh
+/// buat diselamatkan manual. True bila berhasil dipindah.
+fn quarantine_corrupt_file(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let stem = name.strip_suffix(".json").unwrap_or(name);
+    for n in 0..100u64 {
+        let cand = path.with_file_name(format!("{stem}.corrupt-{}-{n}.json", now_unix()));
+        if !cand.exists() {
+            if std::fs::rename(path, &cand).is_err() { return false; }
+            let _ = migrate_profile_file(&cand);
+            return true;
+        }
+    }
+    false
 }
 
 impl Store {
@@ -1141,9 +1255,9 @@ impl Store {
             // cadangannya; sesi utama menulis ulang
             // session.json.
             let (path, original) = if from_backup {
-                (dir.join(SESSION_BACKUP), loaded.backup_text.as_deref())
+                (dir.join(SESSION_BACKUP), loaded.backup_raw.as_deref())
             } else {
-                (dir.join("session.json"), loaded.primary_text.as_deref())
+                (dir.join("session.json"), loaded.primary_raw.as_deref())
             };
             rewrites_ok &= rewrite_json_if_unchanged(&path, original, &session);
         }
@@ -1155,7 +1269,7 @@ impl Store {
             // Cadangan rusak tidak bisa diparse dan
             // dibiarkan apa adanya.
             if let Some(backup) = loaded
-                .backup_text
+                .backup_plain
                 .as_deref()
                 .and_then(|t| serde_json::from_str::<Session>(t).ok())
             {
@@ -1169,42 +1283,53 @@ impl Store {
                 if backup_changed {
                     rewrites_ok &= rewrite_json_if_unchanged(
                         &dir.join(SESSION_BACKUP),
-                        loaded.backup_text.as_deref(),
+                        loaded.backup_raw.as_deref(),
                         &backup,
                     );
                 }
             }
         }
-        let bookmarks_text = std::fs::read_to_string(dir.join("bookmarks.json")).ok();
-        let mut bookmarks = canonicalize_loaded_bookmarks(
-            bookmarks_text
-                .as_deref()
-                .and_then(|t| serde_json::from_str(t).ok())
-                .unwrap_or_default(),
-        );
+        let bookmarks_read = read_profile(&dir.join("bookmarks.json"));
+        let bookmarks_raw = bookmarks_read.raw;
+        let bookmarks_text = bookmarks_read.plain;
+        let bookmarks_parsed = bookmarks_text
+            .as_deref()
+            .and_then(|t| serde_json::from_str(t).ok());
+        if bookmarks_parsed.is_none()
+            && bookmarks_text.as_deref().is_some_and(|t| !t.trim().is_empty())
+        {
+            quarantine_corrupt_file(&dir.join("bookmarks.json"));
+        }
+        let mut bookmarks =
+            canonicalize_loaded_bookmarks(bookmarks_parsed.unwrap_or_default());
         let (bookmarks_changed, bookmarks_removed) =
             clean_bookmark_passwords(&mut bookmarks);
         passwords_removed |= bookmarks_removed;
         if bookmarks_changed {
             rewrites_ok &= rewrite_json_if_unchanged(
                 &dir.join("bookmarks.json"),
-                bookmarks_text.as_deref(),
+                bookmarks_raw.as_deref(),
                 &bookmarks,
             );
         }
-        let history_text = std::fs::read_to_string(dir.join("history.json")).ok();
-        let mut history = canonicalize_loaded_history(
-            history_text
-                .as_deref()
-                .and_then(|t| serde_json::from_str(t).ok())
-                .unwrap_or_default(),
-        );
+        let history_read = read_profile(&dir.join("history.json"));
+        let history_raw = history_read.raw;
+        let history_text = history_read.plain;
+        let history_parsed = history_text
+            .as_deref()
+            .and_then(|t| serde_json::from_str(t).ok());
+        if history_parsed.is_none()
+            && history_text.as_deref().is_some_and(|t| !t.trim().is_empty())
+        {
+            quarantine_corrupt_file(&dir.join("history.json"));
+        }
+        let mut history = canonicalize_loaded_history(history_parsed.unwrap_or_default());
         let (history_changed, history_removed) = clean_history_passwords(&mut history);
         passwords_removed |= history_removed;
         if history_changed {
             rewrites_ok &= rewrite_json_if_unchanged(
                 &dir.join("history.json"),
-                history_text.as_deref(),
+                history_raw.as_deref(),
                 &history,
             );
         }
@@ -1224,6 +1349,7 @@ impl Store {
         passwords_removed |= loaded_reading.password_removed;
         if loaded_reading.blocked {
             rewrites_ok = false;
+            if reading_path.exists() { quarantine_corrupt_file(&reading_path); }
         }
         if let Some(rewrite) = &loaded_reading.rewrite {
             rewrites_ok &= rewrite_text_if_unchanged(
@@ -1236,9 +1362,18 @@ impl Store {
         let last_backup_unix = now;
         // parse_settings toleran per entri site_zoom rusak
         // (termasuk token NaN/Infinity), bukan default se-file.
-        let settings = std::fs::read_to_string(dir.join("settings.json"))
-            .map(|t| parse_settings(&t))
-            .unwrap_or_default();
+        let settings_read = read_profile(&dir.join("settings.json"));
+        if settings_read.decrypt_failed { quarantine_corrupt_file(&dir.join("settings.json")); }
+        let settings = settings_read.plain.map(|t| parse_settings(&t)).unwrap_or_default();
+        for name in ["settings.json","bookmarks.json","history.json","reading-list.json","session.json",SESSION_BACKUP,SESSION_CORRUPT] {
+            let _ = migrate_profile_file(&dir.join(name));
+        }
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name(); let name = name.to_string_lossy();
+                if name.contains(".corrupt-") && name.ends_with(".json") { let _ = migrate_profile_file(&entry.path()); }
+            }
+        }
         Self {
             settings,
             bookmarks,
@@ -1256,8 +1391,8 @@ impl Store {
         }
     }
 
-    pub fn save_settings(&self) {
-        write_json(&self.dir.join("settings.json"), &self.settings);
+    pub fn save_settings(&self) -> bool {
+        write_json(&self.dir.join("settings.json"), &self.settings)
     }
     pub fn save_bookmarks(&self) -> bool {
         write_json(&self.dir.join("bookmarks.json"), &self.bookmarks)
@@ -1268,17 +1403,18 @@ impl Store {
     pub fn save_reading_list(&self) -> bool {
         write_json(&self.dir.join("reading-list.json"), &self.reading_list)
     }
-    pub fn save_session(&mut self) {
-        self.save_session_at(now_unix(), false);
+    pub fn save_session(&mut self) -> bool {
+        self.save_session_at(now_unix(), false)
     }
 
     /// Tutup bersih: simpan sesi (cadangan diputar paksa bila
     /// berubah), lalu tandai penanda clean dan hapus. Hapus
     /// gagal tapi tanda clean ada berarti start berikutnya
     /// bersih dan hapusnya diulang, bukan crash palsu.
-    pub fn save_session_clean(&mut self) {
-        self.save_session_at(now_unix(), true);
+    pub fn save_session_clean(&mut self) -> bool {
+        let ok = self.save_session_at(now_unix(), true);
         self.mark_clean_shutdown();
+        ok
     }
 
     /// Tandai tutup bersih tanpa menyimpan sesi; buat jalur
@@ -1295,9 +1431,9 @@ impl Store {
         let _ = std::fs::remove_file(&marker);
     }
 
-    fn save_session_at(&mut self, now: u64, force_backup: bool) {
+    fn save_session_at(&mut self, now: u64, force_backup: bool) -> bool {
         if self.dir.as_os_str().is_empty() {
-            return;
+            return true;
         }
         // Salinan sesi yang disimpan dibersihkan kata
         // sandinya (hermod): alamat tab yang sedang
@@ -1307,7 +1443,7 @@ impl Store {
         let mut session = self.session.clone();
         clean_session_passwords(&mut session);
         let Ok(text) = serde_json::to_string_pretty(&session) else {
-            return;
+            return false;
         };
         // Utama ditulis atomik dulu; cadangan hanya diputar
         // dari isi utama sah yang baru tertulis itu, bila
@@ -1315,16 +1451,17 @@ impl Store {
         // 5 menit lewat (atau tutup bersih). Bukan tiap
         // save_session, jadi disk dan RAM tetap hemat dan
         // tidak ada proses/renderer baru.
-        if !write_text_atomic(&self.dir.join("session.json"), &text) {
-            return;
+        if !write_profile_text_atomic(&self.dir.join("session.json"), &text) {
+            return false;
         }
         let backup = self.dir.join(SESSION_BACKUP);
-        let changed = std::fs::read_to_string(&backup).ok().as_deref() != Some(text.as_str());
+        let changed = read_profile(&backup).plain.as_deref() != Some(text.as_str());
         if should_rotate_backup(now, self.last_backup_unix, changed, force_backup)
-            && write_text_atomic(&backup, &text)
+            && write_profile_text_atomic(&backup, &text)
         {
             self.last_backup_unix = now;
         }
+        true
     }
 
     pub fn add_history(&mut self, title: &str, url: &str, at_unix: u64) {
@@ -1579,11 +1716,14 @@ impl Store {
     /// Hapus semua riwayat profil ini dan simpan. Bookmark,
     /// pengaturan, dan sesi tab tidak disentuh. Mengembalikan
     /// jumlah entri yang terhapus.
-    pub fn clear_history(&mut self) -> usize {
+    pub fn clear_history(&mut self) -> Option<usize> {
         let n = self.history.len();
-        self.history.clear();
-        self.save_history();
-        n
+        let old = std::mem::take(&mut self.history);
+        if !self.dir.as_os_str().is_empty() && !self.save_history() {
+            self.history = old;
+            return None;
+        }
+        Some(n)
     }
 
     /// Penanda hapus data situs (cookie/cache) yang menunggu
@@ -1764,6 +1904,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn envelope_profil_base64_dan_plaintext_lama() {
+        for data in [&b"a"[..], b"ab", b"abc", b"abcd", &[0u8, 255, 16, 99]] {
+            assert_eq!(base64_decode(&base64_encode(data)).unwrap(), data);
+        }
+        assert_eq!(base64_decode(""), None);
+        assert_eq!(base64_decode("bukan base64!"), None);
+        assert_eq!(decode_profile_text("[{\"title\":\"A\"}]").as_deref(), Some("[{\"title\":\"A\"}]"));
+        assert!(!is_profile_envelope("[{\"title\":\"A\"}]"));
+        assert_eq!(decode_profile_text("{\"hampa_dpapi_v1\":\"!!!\"}"), None);
+        assert!(is_profile_envelope("{\"hampa_dpapi_v1\":\"YQ==\"}"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn envelope_profil_dpapi_bolak_balik_tanpa_plaintext() {
+        let plain = "[{\"title\":\"Rahasia\",\"url\":\"https://contoh.id/\"}]";
+        let encoded = encode_profile_text(plain).unwrap();
+        assert!(is_profile_envelope(&encoded));
+        assert!(!encoded.contains("Rahasia") && !encoded.contains("contoh.id"));
+        assert_eq!(decode_profile_text(&encoded).as_deref(), Some(plain));
+    }
+
+    #[test]
     fn history_dedupe_dan_home_dilewati() {
         let mut s = Store::default();
         s.add_history("A", "https://a.com", 1);
@@ -1902,12 +2065,34 @@ mod tests {
         s.add_history("A", "https://a.com", 1);
         s.add_history("B", "https://b.com", 2);
         s.toggle_bookmark("A", "https://a.com");
-        assert_eq!(s.clear_history(), 2);
+        assert_eq!(s.clear_history(), Some(2));
         assert!(s.history.is_empty());
         assert_eq!(s.bookmarks.len(), 1);
         // file riwayat di disk ikut kosong, bukan cuma di memori
         let muat = Store::load(dir.clone());
         assert!(muat.history.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn berkas_rusak_dikarantina_bukan_ditimpa() {
+        let dir = std::env::temp_dir().join(format!("hampa-corrupt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("bookmarks.json"), "{rusak").unwrap();
+        std::fs::write(dir.join("history.json"), "bukan json").unwrap();
+        let mut s = Store::load(dir.clone());
+        assert!(s.bookmarks.is_empty() && s.history.is_empty());
+        let names: Vec<String> = std::fs::read_dir(&dir).unwrap().flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        let karantina: Vec<&String> = names.iter().filter(|n| n.contains(".corrupt-")).collect();
+        assert_eq!(karantina.len(), 2, "{names:?}");
+        // Simpan berikutnya tidak menimpa karantina.
+        s.toggle_bookmark("A", "https://a.com");
+        assert!(s.save_bookmarks());
+        for n in &karantina {
+            assert!(dir.join(n).exists(), "{n}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

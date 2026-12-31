@@ -1,6 +1,7 @@
 # Hampa per-user installer. No admin rights needed.
-# Downloads hampa.exe (under 1 MB) into %LOCALAPPDATA%\Programs\Hampa,
-# verifies its SHA-256 when the release checksum is available, creates
+# Downloads hampa.exe into %LOCALAPPDATA%\Programs\Hampa,
+# verifies its SHA-256 against the release checksum (required: no
+# checksum, no install), creates
 # Desktop and Start Menu shortcuts, and registers an uninstall entry
 # in Windows Settings > Apps. Your Hampa data in %APPDATA%\Hampa is
 # never touched by install, update, or uninstall.
@@ -21,17 +22,28 @@ $base = "https://github.com/yiaw/hampa/releases/latest/download"
 Invoke-WebRequest -Uri "$base/hampa.exe" -OutFile $tmp
 try {
     $sum = (Invoke-WebRequest -Uri "$base/hampa.exe.sha256" -UseBasicParsing).Content
-    $expected = ($sum -split '\s+')[0].ToLower()
-    $actual = (Get-FileHash $tmp -Algorithm SHA256).Hash.ToLower()
-    if ($expected -and $actual -ne $expected) {
-        Remove-Item $tmp -Force
-        throw "SHA-256 mismatch: expected $expected, got $actual. Nothing was installed."
-    }
-    Write-Host "SHA-256 verified: $actual"
-} catch [System.Net.WebException] {
-    Write-Host "No checksum asset in this release yet; continuing without it."
+} catch {
+    Remove-Item $tmp -Force -ErrorAction SilentlyContinue
+    throw "Release checksum could not be downloaded; refusing to install unverified. Nothing was installed."
 }
-Move-Item $tmp $exe -Force
+$expected = ($sum -split '\s+')[0].ToLower()
+$actual = (Get-FileHash $tmp -Algorithm SHA256).Hash.ToLower()
+if ($expected -notmatch '^[0-9a-f]{64}$' -or $actual -ne $expected) {
+    Remove-Item $tmp -Force
+    throw "SHA-256 mismatch: expected $expected, got $actual. Nothing was installed."
+}
+Write-Host "SHA-256 verified: $actual"
+# Keep the previous exe as a one-step rollback copy; if the
+# replace fails (e.g. Hampa is running and the exe is locked),
+# the old install stays untouched and we say so.
+$bak = Join-Path $dir "hampa.exe.bak"
+if (Test-Path $exe) { Copy-Item $exe $bak -Force }
+try {
+    Move-Item $tmp $exe -Force
+} catch {
+    Remove-Item $tmp -Force -ErrorAction SilentlyContinue
+    throw "Could not replace $exe (is Hampa running?). Close Hampa and re-run; the previous install was left untouched."
+}
 
 $shell = New-Object -ComObject WScript.Shell
 function New-Shortcut($path) {
@@ -73,6 +85,8 @@ $sizeKb = [math]::Round((Get-Item $exe).Length / 1KB)
 $reg = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Hampa"
 New-Item -Path $reg -Force | Out-Null
 New-ItemProperty -Path $reg -Name DisplayName -Value "Hampa" -Force | Out-Null
+$ver = (& $exe --version 2>$null | Select-Object -First 1) -replace '^hampa\s+', ''
+if ($ver) { New-ItemProperty -Path $reg -Name DisplayVersion -Value $ver.Trim() -Force | Out-Null }
 New-ItemProperty -Path $reg -Name DisplayIcon -Value $exe -Force | Out-Null
 New-ItemProperty -Path $reg -Name InstallLocation -Value $dir -Force | Out-Null
 New-ItemProperty -Path $reg -Name Publisher -Value "yiaw" -Force | Out-Null

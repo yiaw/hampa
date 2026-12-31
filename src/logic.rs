@@ -422,6 +422,222 @@ pub fn new_window_blocked_label(en: bool) -> &'static str {
     }
 }
 
+/// Keputusan akhir jendela baru dari halaman sesudah
+/// skema lolos daftar izin `new_window_target`.
+/// Popunder iklan (klik pemutar video membuka tab
+/// iklan aktif dan mencuri fokus) dilawan berlapis:
+/// popup otomatis tanpa gestur user diblokir, tujuan
+/// jaringan iklan diblokir saat adblock menyala, dan
+/// bukaan lintas situs yang bukan hasil klik tautan
+/// tidak pernah mencuri fokus — tabnya dibuka di
+/// latar dengan toast, berulang cepat diblokir.
+/// Klik tautan asli dan bukaan sesitus tetap aktif
+/// seperti biasa, jadi popup sah (mis. login) tetap
+/// bisa dibuka user dari tab bar.
+#[derive(Debug, PartialEq, Eq)]
+pub enum NewWindowDecision {
+    OpenActive,
+    OpenBackground,
+    BlockedAuto,
+    BlockedAd,
+    BlockedRepeat,
+}
+
+/// Batas bukaan latar lintas situs dari satu tab
+/// sumber dalam jendela hitung pemanggil; selebihnya
+/// dianggap rantai popunder dan diblokir.
+pub const MAX_BACKGROUND_OPENS: usize = 2;
+
+pub fn new_window_decision(
+    target_url: &str,
+    source_url: &str,
+    user_initiated: bool,
+    gesture_on_link: bool,
+    adblock_on: bool,
+    recent_background_opens: usize,
+) -> NewWindowDecision {
+    if adblock_on && is_blocked_url(target_url) {
+        return NewWindowDecision::BlockedAd;
+    }
+    if !user_initiated {
+        return NewWindowDecision::BlockedAuto;
+    }
+    if gesture_on_link || same_site_urls(source_url, target_url) {
+        return NewWindowDecision::OpenActive;
+    }
+    if recent_background_opens >= MAX_BACKGROUND_OPENS {
+        return NewWindowDecision::BlockedRepeat;
+    }
+    NewWindowDecision::OpenBackground
+}
+
+/// Dua URL sesitus: host sama persis, atau domain
+/// terdaftar (perkiraan eTLD+1) sama. about:blank
+/// dianggap sesitus dengan apa pun karena isinya
+/// ditulis halaman sumbernya sendiri (window.open()
+/// lalu document.write), bukan popunder.
+pub fn same_site_urls(a: &str, b: &str) -> bool {
+    if b.trim().eq_ignore_ascii_case("about:blank")
+        || b.to_ascii_lowercase().starts_with("about:blank#")
+    {
+        return true;
+    }
+    match (host_of(a), host_of(b)) {
+        (Some(ha), Some(hb)) => {
+            ha == hb || registrable_domain(&ha) == registrable_domain(&hb)
+        }
+        _ => false,
+    }
+}
+
+/// Perkiraan domain terdaftar: dua label terakhir,
+/// tiga label bila label kedua adalah penanda
+/// tingkat dua umum (co.id, com.au, dan sejenisnya).
+/// IP dan host satu label dikembalikan apa adanya.
+fn registrable_domain(host: &str) -> String {
+    let labels: Vec<&str> = host.split('.').filter(|l| !l.is_empty()).collect();
+    if labels.len() <= 2
+        || labels
+            .iter()
+            .all(|l| l.chars().all(|c| c.is_ascii_digit()))
+    {
+        return host.to_string();
+    }
+    const SECOND_LEVEL: &[&str] = &[
+        "co", "com", "net", "org", "ac", "go", "sch", "or", "my", "web", "gov",
+        "edu", "mil",
+    ];
+    let take = if SECOND_LEVEL.contains(&labels[labels.len() - 2])
+        && labels[labels.len() - 1].len() == 2
+    {
+        3
+    } else {
+        2
+    };
+    labels[labels.len() - take.min(labels.len())..].join(".")
+}
+
+/// Label toast keputusan jendela baru. Tanpa URL
+/// penuh; host tujuan saja buat bukaan latar, karena
+/// URL tab privat bisa memuat token.
+pub fn new_window_decision_label(
+    decision: &NewWindowDecision,
+    target_host: Option<&str>,
+    en: bool,
+) -> String {
+    match (decision, en) {
+        (NewWindowDecision::OpenBackground, true) => format!(
+            "Background tab opened: {} — focus stays here",
+            target_host.unwrap_or("?")
+        ),
+        (NewWindowDecision::OpenBackground, false) => format!(
+            "Tab latar dibuka: {} — fokus tetap di sini",
+            target_host.unwrap_or("?")
+        ),
+        (NewWindowDecision::BlockedAuto, true) => {
+            "Popup blocked: not opened by you".into()
+        }
+        (NewWindowDecision::BlockedAuto, false) => {
+            "Popup diblokir: bukan bukaanmu".into()
+        }
+        (NewWindowDecision::BlockedAd, true) => {
+            "Popup blocked: ad network".into()
+        }
+        (NewWindowDecision::BlockedAd, false) => {
+            "Popup diblokir: jaringan iklan".into()
+        }
+        (NewWindowDecision::BlockedRepeat, true) => {
+            "Popup blocked: repeated background opens".into()
+        }
+        (NewWindowDecision::BlockedRepeat, false) => {
+            "Popup diblokir: bukaan latar berulang".into()
+        }
+        (NewWindowDecision::OpenActive, _) => String::new(),
+    }
+}
+
+/// Tindakan pemulihan buat event ProcessFailed
+/// WebView2. Kode jenis mengikuti
+/// COREWEBVIEW2_PROCESS_FAILED_KIND host.
+#[derive(Debug, PartialEq, Eq)]
+pub enum CrashAction {
+    /// Proses browser mati: webview dan environment
+    /// tidak bisa dipakai lagi, tab harus dibangun
+    /// ulang dari URL tersimpan. Ini kasus tab hitam
+    /// total yang refresh biasa tidak memulihkan.
+    Rebuild,
+    /// Renderer tab mati: muat ulang halaman di
+    /// webview yang sama, renderer baru lahir.
+    Reload,
+    /// Renderer tidak responsif: beri tahu user,
+    /// jangan bunuh halaman yang mungkin pulih.
+    Notify,
+    /// Frame/GPU/utility/plugin mati: host memulihkan
+    /// sendiri, halaman utama tidak disentuh.
+    Ignore,
+}
+
+pub fn process_failed_action(kind_code: i32) -> CrashAction {
+    match kind_code {
+        0 => CrashAction::Rebuild,
+        1 => CrashAction::Reload,
+        2 => CrashAction::Notify,
+        _ => CrashAction::Ignore,
+    }
+}
+
+/// Nama pendek jenis ProcessFailed buat log lokal.
+/// Log tidak pernah memuat URL/judul halaman.
+pub fn process_failed_name(kind_code: i32) -> &'static str {
+    match kind_code {
+        0 => "browser-process-exited",
+        1 => "render-process-exited",
+        2 => "render-process-unresponsive",
+        3 => "frame-render-process-exited",
+        4 => "utility-process-exited",
+        5 => "sandbox-helper-process-exited",
+        6 => "gpu-process-exited",
+        7 => "ppapi-plugin-process-exited",
+        8 => "ppapi-broker-process-exited",
+        _ => "unknown-process-exited",
+    }
+}
+
+/// Batas pemulihan otomatis per tab dalam jendela
+/// hitung pemanggil (60 detik): crash beruntun
+/// berhenti dipulihkan otomatis supaya tidak jadi
+/// lingkaran crash; user tetap bisa memulihkan
+/// manual dengan Ctrl+R.
+pub const MAX_AUTO_CRASH_RECOVERIES: usize = 3;
+
+pub fn crash_recovery_allowed(recent_recoveries: usize) -> bool {
+    recent_recoveries < MAX_AUTO_CRASH_RECOVERIES
+}
+
+pub fn crash_recovered_label(en: bool) -> &'static str {
+    if en {
+        "Tab crashed and was recovered"
+    } else {
+        "Tab crash dan sudah dipulihkan"
+    }
+}
+
+pub fn crash_loop_label(en: bool) -> &'static str {
+    if en {
+        "Tab keeps crashing — press Ctrl+R to try again"
+    } else {
+        "Tab crash berulang — tekan Ctrl+R buat coba lagi"
+    }
+}
+
+pub fn crash_unresponsive_label(en: bool) -> &'static str {
+    if en {
+        "Page is not responding"
+    } else {
+        "Halaman tidak merespons"
+    }
+}
+
 /// Potong awalan ASCII tanpa peduli huruf besar/kecil; sisa
 /// dikembalikan persis apa adanya.
 fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
@@ -3200,7 +3416,9 @@ pub fn url_encode(s: &str) -> String {
 /// tidak ikut. Tanpa "://" atau host kosong: None.
 pub fn host_of(url: &str) -> Option<String> {
     let rest = url.split("://").nth(1)?;
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    // Backslash di skema khusus diperlakukan browser
+    // sebagai garis miring: authority berhenti di sana.
+    let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or("");
     let hostport = authority.rsplit('@').next().unwrap_or(authority);
     let host = if let Some(after_bracket) = hostport.strip_prefix('[') {
         let end = after_bracket.find(']')?;
@@ -3208,6 +3426,9 @@ pub fn host_of(url: &str) -> Option<String> {
     } else {
         hostport.split(':').next().unwrap_or("")
     };
+    // Titik ekor FQDN (doubleclick.net.) host yang sama:
+    // dibuang supaya tidak lolos dari adblock/origin.
+    let host = host.trim_end_matches('.');
     if host.is_empty() {
         None
     } else {
@@ -3645,6 +3866,22 @@ pub const BLOCKED_DOMAINS: &[&str] = &[
     "rlcdn.com",
     "tapad.com",
     "turn.com",
+    // Jaringan popunder/popup: tujuan bukaan tab iklan
+    // dari klik pemutar dan sejenisnya.
+    "propellerads.com",
+    "popads.net",
+    "popcash.net",
+    "adsterra.com",
+    "hilltopads.net",
+    "exoclick.com",
+    "juicyads.com",
+    "trafficjunky.net",
+    "clickadu.com",
+    "admaven.com",
+    "pushground.com",
+    "adskeeper.com",
+    "mgid.com",
+    "revcontent.com",
 ];
 
 pub fn is_blocked_host(host: &str) -> bool {
@@ -4553,7 +4790,18 @@ impl Settings {
             "adguard" => "https://dns.adguard-dns.com/dns-query",
             "opendns" => "https://doh.opendns.com/dns-query",
             "cleanbrowsing" => "https://doh.cleanbrowsing.org/doh/family-filter/",
-            "custom" if self.dns_custom.starts_with("https://") => {
+            // Template custom masuk string argumen browser:
+            // hanya https tanpa spasi/kutip/karakter shell,
+            // supaya tidak bisa menyuntikkan flag Chromium
+            // lain lewat settings.json.
+            "custom"
+                if self.dns_custom.starts_with("https://")
+                    && self.dns_custom.len() <= 512
+                    && self.dns_custom.chars().all(|c| {
+                        c.is_ascii_alphanumeric()
+                            || matches!(c, ':' | '/' | '.' | '-' | '_' | '?' | '=' | '&' | '%' | '{' | '}' | '~')
+                    }) =>
+            {
                 return Some(self.dns_custom.clone())
             }
             _ => return None,
@@ -4684,6 +4932,19 @@ pub fn extension_enabled(info: &ExtensionInfo, disabled: &[String]) -> bool {
 /// URL dari argumen baris perintah (klik tautan saat Hampa jadi
 /// browser default, atau `hampa.exe https://...`). Hanya http/https
 /// yang diterima; argumen lain diabaikan.
+/// Argumen CLI yang keluar sebelum jendela dibuat:
+/// --version/-V dan --help/-h. None berarti jalan normal.
+pub fn cli_exit<I: Iterator<Item = String>>(args: I) -> Option<&'static str> {
+    for a in args.skip(1) {
+        match a.as_str() {
+            "--version" | "-V" => return Some("version"),
+            "--help" | "-h" => return Some("help"),
+            _ => {}
+        }
+    }
+    None
+}
+
 pub fn startup_url<I: Iterator<Item = String>>(args: I) -> Option<String> {
     args.skip(1).find(|a| a.starts_with("http://") || a.starts_with("https://"))
 }
@@ -4715,6 +4976,16 @@ pub fn should_sleep(
         return true;
     }
     idle_limit_minutes > 0 && idle_secs >= idle_limit_minutes * 60
+}
+
+/// Tekanan RAM keras: jauh melewati batas (lebih dari
+/// 1,5x), tab latar yang lagi bekerja pun boleh
+/// ditidurkan. Di bawah itu tab sibuk (form kotor/media
+/// main) tetap dilindungi; batas memori adalah target,
+/// bukan janji angka persis, karena tab aktif dan PiP
+/// tidak pernah ditidurkan.
+pub fn ram_pressure_hard(ram_mb: u64, ram_limit_mb: u64) -> bool {
+    ram_limit_mb > 0 && ram_mb > ram_limit_mb + ram_limit_mb / 2
 }
 
 /// Rasio RAM 0..=1 terhadap batas, buat lebar bar meter RAM.
@@ -5336,6 +5607,68 @@ fn fragment_is_query_like(fragment: &str) -> bool {
 /// tidak ditimpa (forseti). Murni memori: pemanggil hanya
 /// menulis hasil sekali ke clipboard/QR, tanpa jejak
 /// disk/log (skadi), nol proses/renderer/fetch baru.
+/// Parameter query/fragment yang nilainya rahasia dan
+/// tidak boleh ikut tersimpan ke riwayat/bookmark/sesi/
+/// ekspor: token akses, kunci API, kata sandi, rahasia
+/// klien. Daftar sempit dan persis nama, parameter lain
+/// (termasuk code OAuth sekali pakai yang sudah hangus
+/// dan sid biasa) dipertahankan apa adanya.
+const SENSITIVE_PARAMS: &[&str] = &[
+    "token", "access_token", "refresh_token", "id_token", "auth_token",
+    "session_token", "api_key", "apikey", "api-key", "password", "passwd",
+    "secret", "client_secret", "private_key", "authorization",
+];
+
+/// Buang parameter rahasia dari query dan fragment
+/// query-like. Mengembalikan alamat bersih dan jumlah
+/// yang dibuang; tanpa yang dibuang alamat persis sama.
+pub fn strip_sensitive_params(url: &str) -> (String, usize) {
+    let (before_fragment, fragment) = match url.find('#') {
+        Some(i) => (&url[..i], Some(&url[i + 1..])),
+        None => (url, None),
+    };
+    let (base, query) = match before_fragment.find('?') {
+        Some(q) => (&before_fragment[..q], Some(&before_fragment[q + 1..])),
+        None => (before_fragment, None),
+    };
+    let mut removed = 0usize;
+    let clean = |segments: &str, removed: &mut usize| -> Vec<String> {
+        segments
+            .split('&')
+            .filter(|seg| {
+                let name = seg.split('=').next().unwrap_or("").to_ascii_lowercase();
+                let sensitive = SENSITIVE_PARAMS.contains(&name.as_str());
+                if sensitive {
+                    *removed += 1;
+                }
+                !sensitive
+            })
+            .map(|seg| seg.to_string())
+            .collect()
+    };
+    let clean_query = query.map(|q| clean(q, &mut removed));
+    let clean_fragment = fragment.map(|f| {
+        if f.contains('=') {
+            clean(f, &mut removed)
+        } else {
+            vec![f.to_string()]
+        }
+    });
+    if removed == 0 {
+        return (url.to_string(), 0);
+    }
+    let mut out = base.to_string();
+    if let Some(kept) = clean_query.filter(|k| k.iter().any(|x| !x.is_empty())) {
+        out.push('?');
+        out.push_str(&kept.join("&"));
+    }
+    if let Some(kept) = clean_fragment.filter(|k| k.iter().any(|x| !x.is_empty())) {
+        out.push('#');
+        out.push_str(&kept.join("&"));
+    }
+    (out, removed)
+}
+
 pub fn clean_address(url: &str) -> Option<(String, usize)> {
     let host = clean_address_host(url)?;
     let share_host = CLEAN_ADDRESS_SHARE_HOSTS
@@ -10700,7 +11033,7 @@ pub fn parse_reader_payload(body: &str) -> Option<(u64, u64, ReaderDoc)> {
         return None;
     }
     let id = v.get("id").and_then(|x| x.as_u64())?;
-    let token = v.get("token").and_then(|x| x.as_u64())?;
+    let token: u64 = v.get("token").and_then(|x| x.as_str())?.parse().ok()?;
     if token == 0 {
         return None;
     }
@@ -11954,7 +12287,7 @@ pub fn reader_result_current(
 /// window.ipc.postMessage dengan id tab + token. Batas di
 /// script hanya penghemat payload, host tetap memvalidasi.
 pub fn reader_extract_script(id: u64, token: u64) -> String {
-    const TEMPLATE: &str = r#"(function(){var ID=__ID__,TOKEN=__TOKEN__;
+    const TEMPLATE: &str = r#"(function(){var ID=__ID__,TOKEN='__TOKEN__';
 function send(title,blocks,reason,media,trunc){try{window.ipc.postMessage(JSON.stringify({src:'tab',id:ID,cmd:'reader',token:TOKEN,title:title,blocks:blocks,reason:reason,media:!!media,trunc:!!trunc}));}catch(e){}}
 try{
 var scanned=0;
@@ -13431,7 +13764,7 @@ pub fn parse_pip_payload(body: &str) -> Option<(u64, u64, PipStatus)> {
         return None;
     }
     let id = v.get("id").and_then(|x| x.as_u64())?;
-    let token = v.get("token").and_then(|x| x.as_u64())?;
+    let token: u64 = v.get("token").and_then(|x| x.as_str())?.parse().ok()?;
     if token == 0 {
         return None;
     }
@@ -13599,7 +13932,7 @@ pub fn pip_replaced_label(lang_en: bool) -> &'static str {
 /// pendek lewat window.ipc.postMessage dengan id tab +
 /// token permintaan, tanpa URL/judul.
 pub fn pip_script(id: u64, token: u64) -> String {
-    const TEMPLATE: &str = r#"(function(){var ID=__ID__,TOKEN=__TOKEN__;
+    const TEMPLATE: &str = r#"(function(){var ID=__ID__,TOKEN='__TOKEN__';
 function send(s){try{window.ipc.postMessage(JSON.stringify({src:'tab',id:ID,cmd:'pip',token:TOKEN,status:s}));}catch(e){}}
 try{
 if(!document.pictureInPictureEnabled||typeof HTMLVideoElement==='undefined'||!HTMLVideoElement.prototype.requestPictureInPicture){send('tidak_tersedia');return;}
@@ -13660,7 +13993,7 @@ else{send('pip_masuk');}
 /// supaya host mencocokkannya; kalau PiP baru sudah
 /// tercatat duluan, laporan lama ini dibuang host.
 pub fn pip_exit_script(id: u64, token: u64) -> String {
-    const TEMPLATE: &str = r#"(function(){var ID=__ID__,TOKEN=__TOKEN__;
+    const TEMPLATE: &str = r#"(function(){var ID=__ID__,TOKEN='__TOKEN__';
 function send(s){try{window.ipc.postMessage(JSON.stringify({src:'tab',id:ID,cmd:'pip',token:TOKEN,status:s}));}catch(e){}}
 try{
 var docs=[document];var queue=[[document,0]];
@@ -14904,6 +15237,91 @@ pub fn private_bookmark_saved_label(en: bool) -> &'static str {
     }
 }
 
+/// Aksi shortcut yang boleh datang lewat IPC halaman.
+/// Daftar ini persis aksi yang dihasilkan skrip shortcut
+/// host (keydown tepercaya); aksi menu saja (tutup tab
+/// lain, salin semua tautan, simpan PDF, dan sejenisnya)
+/// tidak pernah sah lewat IPC, jadi halaman yang memalsu
+/// pesan IPC tidak bisa memerintah browser di luar
+/// shortcut keyboard yang memang disediakan.
+/// Navigasi tingkat atas yang boleh jalan di webview.
+/// Hanya http/https, view-source http/https, dan
+/// about:blank persis. data:/file:/blob:/javascript:
+/// dan skema lain ditolak: halaman tidak bisa menyamar
+/// memakai alamat situs sebelumnya (data:) atau membuka
+/// berkas lokal. Yang diketik user di bilah alamat sudah
+/// lebih dulu jadi pencarian buat skema itu, jadi tidak
+/// ada fitur user yang hilang.
+pub fn nav_allowed(url: &str) -> bool {
+    url.starts_with("http://")
+        || url.starts_with("https://")
+        || is_view_source_url(url)
+        || url.eq_ignore_ascii_case("about:blank")
+}
+
+pub fn ipc_shortcut_allowed(action: &str) -> bool {
+    matches!(
+        action,
+        "back"
+            | "forward"
+            | "newSekaliPakai"
+            | "newPriv"
+            | "reopen"
+            | "copyAddress"
+            | "pasteGo"
+            | "viewSource"
+            | "duplicate"
+            | "bookmarks"
+            | "bookmarkAll"
+            | "pin"
+            | "newGroup"
+            | "toggleCollapse"
+            | "moveLeft"
+            | "moveRight"
+            | "cyclePrev"
+            | "cycle"
+            | "hardReload"
+            | "reload"
+            | "new"
+            | "close"
+            | "addr"
+            | "bookmark"
+            | "history"
+            | "downloads"
+            | "find"
+            | "print"
+            | "mute"
+            | "stop"
+            | "fullscreen"
+    ) || (action.len() == 5
+        && action.starts_with("jump")
+        && action[4..].chars().all(|c| ('1'..='9').contains(&c)))
+}
+
+/// Token IPC per webview: host menyisipkan token acak ke
+/// skrip shortcut/state lewat closure, halaman tidak bisa
+/// membacanya. Pesan tanpa token, token nol, atau token
+/// tab lain ditolak. Perbandingan dibuat tidak berhenti
+/// di byte pertama yang beda.
+pub fn ipc_token_ok(expected: u64, given: Option<&str>) -> bool {
+    // Token dikirim sebagai string: angka JS kehilangan
+    // presisi di atas 2^53, token u64 utuh tidak selamat.
+    let Some(given) = given.and_then(|g| g.parse::<u64>().ok()) else {
+        return false;
+    };
+    if expected == 0 || given == 0 {
+        return false;
+    }
+    let mut diff = expected ^ given;
+    diff |= diff >> 32;
+    diff |= diff >> 16;
+    diff |= diff >> 8;
+    diff |= diff >> 4;
+    diff |= diff >> 2;
+    diff |= diff >> 1;
+    diff & 1 == 0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -16053,6 +16471,130 @@ mod tests {
             anchor = Some(at);
         }
         assert_eq!(strip, ["sumber", "anak1", "anak2", "anak3", "lain"]);
+    }
+
+    #[test]
+    fn popunder_tidak_mencuri_fokus() {
+        let src = "https://lk21.example/nonton";
+        // klik pemutar (bukan tautan) membuka iklan
+        // lintas situs: tab latar, fokus tidak pindah
+        assert_eq!(
+            new_window_decision(
+                "https://www.blibli.example/promo",
+                src,
+                true,
+                false,
+                true,
+                0
+            ),
+            NewWindowDecision::OpenBackground
+        );
+        // rantai popunder berulang diblokir
+        assert_eq!(
+            new_window_decision(
+                "https://iklan.example/x",
+                src,
+                true,
+                false,
+                true,
+                MAX_BACKGROUND_OPENS
+            ),
+            NewWindowDecision::BlockedRepeat
+        );
+        // popup otomatis tanpa gestur user diblokir,
+        // sesitus pun
+        assert_eq!(
+            new_window_decision("https://lk21.example/lain", src, false, false, true, 0),
+            NewWindowDecision::BlockedAuto
+        );
+        // tujuan jaringan iklan diblokir saat adblock
+        // menyala, walau klik tautan; adblock mati
+        // berarti user memilih tidak diblokir
+        assert_eq!(
+            new_window_decision(
+                "https://popads.net/landing",
+                src,
+                true,
+                true,
+                true,
+                0
+            ),
+            NewWindowDecision::BlockedAd
+        );
+        assert_eq!(
+            new_window_decision(
+                "https://popads.net/landing",
+                src,
+                true,
+                true,
+                false,
+                0
+            ),
+            NewWindowDecision::OpenActive
+        );
+        // klik tautan asli lintas situs tetap aktif
+        assert_eq!(
+            new_window_decision("https://docs.example/guide", src, true, true, true, 0),
+            NewWindowDecision::OpenActive
+        );
+        // bukaan sesitus (subdomain sama) tetap aktif
+        // walau bukan klik tautan, mis. popup login
+        assert_eq!(
+            new_window_decision(
+                "https://accounts.google.com/login",
+                "https://www.google.com/",
+                true,
+                false,
+                true,
+                0
+            ),
+            NewWindowDecision::OpenActive
+        );
+        assert!(same_site_urls(
+            "https://www.tokopedia.co.id/a",
+            "https://seller.tokopedia.co.id/b"
+        ));
+        assert!(!same_site_urls(
+            "https://www.tokopedia.co.id/a",
+            "https://www.blibli.co.id/b"
+        ));
+        // about:blank ditulis halaman sumber sendiri
+        assert_eq!(
+            new_window_decision("about:blank", src, true, false, true, 0),
+            NewWindowDecision::OpenActive
+        );
+        // label tanpa URL penuh
+        let label = new_window_decision_label(
+            &NewWindowDecision::OpenBackground,
+            Some("blibli.example"),
+            false,
+        );
+        assert!(label.contains("blibli.example"));
+        assert!(!label.contains("://"));
+    }
+
+    #[test]
+    fn crash_webview2_tindakan_pemulihan() {
+        // proses browser mati = bangun ulang tab
+        // (kasus tab hitam total)
+        assert_eq!(process_failed_action(0), CrashAction::Rebuild);
+        // renderer mati = muat ulang
+        assert_eq!(process_failed_action(1), CrashAction::Reload);
+        // tidak responsif = beri tahu, jangan bunuh
+        assert_eq!(process_failed_action(2), CrashAction::Notify);
+        // frame/GPU/utility/plugin/asing: host pulih
+        // sendiri, halaman utama tidak disentuh
+        for kind in [3, 4, 5, 6, 7, 8, 9, 99, -1] {
+            assert_eq!(process_failed_action(kind), CrashAction::Ignore, "{kind}");
+        }
+        assert_eq!(process_failed_name(0), "browser-process-exited");
+        assert_eq!(process_failed_name(99), "unknown-process-exited");
+        // lingkaran crash berhenti dipulihkan otomatis
+        assert!(crash_recovery_allowed(0));
+        assert!(crash_recovery_allowed(MAX_AUTO_CRASH_RECOVERIES - 1));
+        assert!(!crash_recovery_allowed(MAX_AUTO_CRASH_RECOVERIES));
+        assert!(!crash_recovered_label(false).contains("://"));
+        assert!(crash_loop_label(false).contains("Ctrl+R"));
     }
 
     #[test]
@@ -20131,7 +20673,7 @@ mod tests {
             })
             .collect();
         format!(
-            "{{\"src\":\"tab\",\"id\":7,\"cmd\":\"reader\",\"token\":42,\"title\":\"Judul\",\"blocks\":[{}]}}",
+            "{{\"src\":\"tab\",\"id\":7,\"cmd\":\"reader\",\"token\":\"42\",\"title\":\"Judul\",\"blocks\":[{}]}}",
             items.join(",")
         )
     }
@@ -20180,9 +20722,9 @@ mod tests {
         assert_eq!(doc.blocks[4].text, "kode\nbaris");
         assert!(!doc.truncated);
         // cmd/token/id rusak ditolak
-        assert!(parse_reader_payload("{\"cmd\":\"state\",\"id\":7,\"token\":42}").is_none());
+        assert!(parse_reader_payload("{\"cmd\":\"state\",\"id\":7,\"token\":\"42\"}").is_none());
         assert!(parse_reader_payload(
-            "{\"cmd\":\"reader\",\"id\":7,\"token\":0,\"blocks\":[]}"
+            "{\"cmd\":\"reader\",\"id\":7,\"token\":\"0\",\"blocks\":[]}"
         )
         .is_none());
         assert!(parse_reader_payload("bukan json").is_none());
@@ -20192,7 +20734,7 @@ mod tests {
         assert!(parse_reader_payload(&raksasa).is_none());
         // judul dipotong 300, blok dipotong 20.000, penanda nyala
         let panjang = format!(
-            "{{\"cmd\":\"reader\",\"id\":1,\"token\":2,\"title\":{},\"blocks\":[{{\"k\":\"p\",\"t\":{}}}]}}",
+            "{{\"cmd\":\"reader\",\"id\":1,\"token\":\"2\",\"title\":{},\"blocks\":[{{\"k\":\"p\",\"t\":{}}}]}}",
             serde_json::to_string(&"j".repeat(400)).unwrap(),
             serde_json::to_string(&"x".repeat(21000)).unwrap()
         );
@@ -20307,7 +20849,7 @@ mod tests {
     #[test]
     fn mode_baca_script_tanpa_unduh_dan_tanpa_ubah_halaman() {
         let script = reader_extract_script(7, 42);
-        assert!(script.contains("var ID=7,TOKEN=42"));
+        assert!(script.contains("var ID=7,TOKEN='42'"));
         assert!(script.contains("window.ipc.postMessage"));
         assert!(script.contains("article,main,[role=\"main\"]"));
         assert!(script.contains("h1,h2,h3,h4,h5,h6,p,li,blockquote,pre,figure,img,figcaption,caption,tr,table,dl"));
@@ -20387,7 +20929,7 @@ mod tests {
         );
         // alasan/media dari payload allowlist; teks bebas
         // halaman tidak bisa jadi alasan karangan
-        let body = "{\"cmd\":\"reader\",\"id\":7,\"token\":42,\"title\":\"T\",\"reason\":\"login\",\"media\":true,\"trunc\":true,\"blocks\":[]}";
+        let body = "{\"cmd\":\"reader\",\"id\":7,\"token\":\"42\",\"title\":\"T\",\"reason\":\"login\",\"media\":true,\"trunc\":true,\"blocks\":[]}";
         let (_, _, doc) = parse_reader_payload(body).unwrap();
         assert_eq!(doc.unavailable, ReaderUnavailable::Login);
         assert!(doc.media_active && doc.truncated);
@@ -20476,7 +21018,7 @@ mod tests {
         // jumlah gambar dibatasi, urutan blok apa adanya;
         // keterangan tanpa gambar datang sebagai blok p
         // biasa dari script dan tetap teks keterangan
-        let body = "{\"cmd\":\"reader\",\"id\":7,\"token\":42,\"title\":\"T\",\"blocks\":[\
+        let body = "{\"cmd\":\"reader\",\"id\":7,\"token\":\"42\",\"title\":\"T\",\"blocks\":[\
             {\"k\":\"p\",\"t\":\"Pembuka\"},\
             {\"k\":\"img\",\"t\":\"alt satu\",\"c\":\"Keterangan figure\",\"n\":3,\"alts\":[\"alt satu\",\"alt dua\",\"\"]},\
             {\"k\":\"p\",\"t\":\"Keterangan tanpa gambar\"},\
@@ -20536,7 +21078,7 @@ mod tests {
         // payload: tautan sah jadi blok a beralamat bersih,
         // tautan javascript dibuang, teks kosong jadi host
         let body = concat!(
-            "{\"cmd\":\"reader\",\"id\":7,\"token\":42,\"title\":\"T\",\"blocks\":[",
+            "{\"cmd\":\"reader\",\"id\":7,\"token\":\"42\",\"title\":\"T\",\"blocks\":[",
             "{\"k\":\"p\",\"t\":\"Paragraf pembuka artikel.\"},",
             "{\"k\":\"a\",\"t\":\"Sumber\",\"u\":\"https://u:p@sumber.example/x\"},",
             "{\"k\":\"a\",\"t\":\"Klik\",\"u\":\"javascript:alert(1)\"},",
@@ -20718,7 +21260,7 @@ mod tests {
         // sesudah fn-a, label halaman yang meniru label
         // sistem dibuang host, penanda kembar ke catatan
         // yang sama tercatat semua buat kembali persis.
-        let body = "{\"cmd\":\"reader\",\"id\":7,\"token\":42,\"title\":\"T\",\"blocks\":[\
+        let body = "{\"cmd\":\"reader\",\"id\":7,\"token\":\"42\",\"title\":\"T\",\"blocks\":[\
             {\"k\":\"p\",\"t\":\"Paragraf satu.\"},\
             {\"k\":\"fnref\",\"t\":\"↓ Catatan 1\",\"id\":\"fn-b\"},\
             {\"k\":\"p\",\"t\":\"Paragraf dua.\"},\
@@ -20811,7 +21353,7 @@ mod tests {
             assert!(sanitize_reader_note_id(buruk).is_none(), "{buruk:?}");
         }
         assert!(sanitize_reader_note_id(&"x".repeat(201)).is_none());
-        let body = "{\"cmd\":\"reader\",\"id\":7,\"token\":42,\"title\":\"T\",\"blocks\":[\
+        let body = "{\"cmd\":\"reader\",\"id\":7,\"token\":\"42\",\"title\":\"T\",\"blocks\":[\
             {\"k\":\"fnref\",\"t\":\"[1]\",\"id\":\"fn%3A1\"},\
             {\"k\":\"fnref\",\"t\":\"[2]\",\"id\":\"fn 2\"},\
             {\"k\":\"fn\",\"t\":\"Isi\\u202e catatan\\u0007 kaki.\",\"id\":\"fn:1\"},\
@@ -20844,7 +21386,7 @@ mod tests {
         // berikutnya mulai di dt sesudah dd, lampiran
         // tautan/gambar/penanda catatan sesudah istilah
         // atau definisi tidak memutus kelompoknya.
-        let body = "{\"cmd\":\"reader\",\"id\":7,\"token\":42,\"title\":\"T\",\"blocks\":[\
+        let body = "{\"cmd\":\"reader\",\"id\":7,\"token\":\"42\",\"title\":\"T\",\"blocks\":[\
             {\"k\":\"p\",\"t\":\"Pembuka.\"},\
             {\"k\":\"dt\",\"t\":\"RAM\"},\
             {\"k\":\"dt\",\"t\":\"Memori\"},\
@@ -20920,7 +21462,7 @@ mod tests {
         // bidi/kontrol seperti blok lain; tautan lampiran
         // dt/dd host asli userinfo dibuang, skema
         // berbahaya tidak jadi tautan.
-        let body = "{\"cmd\":\"reader\",\"id\":7,\"token\":42,\"title\":\"T\",\"blocks\":[\
+        let body = "{\"cmd\":\"reader\",\"id\":7,\"token\":\"42\",\"title\":\"T\",\"blocks\":[\
             {\"k\":\"dt\",\"t\":\"Istilah\\u202e palsu\\u0007\"},\
             {\"k\":\"a\",\"t\":\"Bank\",\"u\":\"https://bank.example@jahat.example/masuk\"},\
             {\"k\":\"dd\",\"t\":\"Definisi\\u2066 bersih.\"},\
@@ -20979,7 +21521,7 @@ mod tests {
         // Atribusi persis sesudah kutipannya jadi baris
         // sumber berlabel buatan UI; tautan sumber
         // sesudahnya host asli, userinfo dibuang.
-        let body = "{\"cmd\":\"reader\",\"id\":7,\"token\":42,\"title\":\"T\",\"blocks\":[\
+        let body = "{\"cmd\":\"reader\",\"id\":7,\"token\":\"42\",\"title\":\"T\",\"blocks\":[\
             {\"k\":\"p\",\"t\":\"Pembuka artikel.\"},\
             {\"k\":\"blockquote\",\"t\":\"Kata bijak hari ini.\"},\
             {\"k\":\"qcite\",\"t\":\"Ani, Buku Contoh\"},\
@@ -21026,7 +21568,7 @@ mod tests {
         // sanitasi bidi/kontrol dan batas panjang atribusi
         // di host, dipotong di batas kata dengan elipsis
         let body = format!(
-            "{{\"cmd\":\"reader\",\"id\":7,\"token\":42,\"title\":\"T\",\"blocks\":[\
+            "{{\"cmd\":\"reader\",\"id\":7,\"token\":\"42\",\"title\":\"T\",\"blocks\":[\
              {{\"k\":\"blockquote\",\"t\":\"Kutipan.\"}},\
              {{\"k\":\"qcite\",\"t\":{}}}]}}",
             serde_json::to_string(&format!(
@@ -21170,7 +21712,7 @@ mod tests {
         // atribut open; tautan di summary jalurnya jalur
         // summary sendiri (tanpa lipatan) dan userinfo
         // alamatnya dibuang host seperti tautan lain.
-        let body = "{\"cmd\":\"reader\",\"id\":7,\"token\":42,\"title\":\"Judul\",\"blocks\":[            {\"k\":\"p\",\"t\":\"Pembuka artikel yang panjang.\"}            ,{\"k\":\"summary\",\"t\":\"Rincian \\u202epertama\\u0007\",\"fid\":1,\"open\":false}            ,{\"k\":\"a\",\"t\":\"tautan summary\",\"u\":\"https://user:secret@contoh.id/tujuan\"}            ,{\"k\":\"p\",\"t\":\"Isi lipatan tertutup.\",\"f\":[1]}            ,{\"k\":\"summary\",\"t\":\"Bersarang\",\"fid\":2,\"open\":false,\"f\":[1]}            ,{\"k\":\"p\",\"t\":\"Isi bersarang.\",\"f\":[1,2]}            ,{\"k\":\"summary\",\"t\":\"Terbuka\",\"fid\":3,\"open\":true}            ,{\"k\":\"p\",\"t\":\"Isi terbuka.\",\"f\":[3]}]}";
+        let body = "{\"cmd\":\"reader\",\"id\":7,\"token\":\"42\",\"title\":\"Judul\",\"blocks\":[            {\"k\":\"p\",\"t\":\"Pembuka artikel yang panjang.\"}            ,{\"k\":\"summary\",\"t\":\"Rincian \\u202epertama\\u0007\",\"fid\":1,\"open\":false}            ,{\"k\":\"a\",\"t\":\"tautan summary\",\"u\":\"https://user:secret@contoh.id/tujuan\"}            ,{\"k\":\"p\",\"t\":\"Isi lipatan tertutup.\",\"f\":[1]}            ,{\"k\":\"summary\",\"t\":\"Bersarang\",\"fid\":2,\"open\":false,\"f\":[1]}            ,{\"k\":\"p\",\"t\":\"Isi bersarang.\",\"f\":[1,2]}            ,{\"k\":\"summary\",\"t\":\"Terbuka\",\"fid\":3,\"open\":true}            ,{\"k\":\"p\",\"t\":\"Isi terbuka.\",\"f\":[3]}]}";
         let (_, _, doc) = parse_reader_payload(body).unwrap();
         let kinds: Vec<&str> =
             doc.blocks.iter().map(|b| b.kind.as_str()).collect();
@@ -21214,7 +21756,7 @@ mod tests {
         assert_eq!(reader_summary_label("", true, true), "▾ Details");
         // summary panjang dipotong batas kata + elipsis
         let panjang = format!(
-            "{{\"cmd\":\"reader\",\"id\":1,\"token\":2,\"title\":\"T\",\"blocks\":[             {{\"k\":\"summary\",\"t\":{},\"fid\":1}},             {{\"k\":\"p\",\"t\":\"isi\",\"f\":[1]}}]}}",
+            "{{\"cmd\":\"reader\",\"id\":1,\"token\":\"2\",\"title\":\"T\",\"blocks\":[             {{\"k\":\"summary\",\"t\":{},\"fid\":1}},             {{\"k\":\"p\",\"t\":\"isi\",\"f\":[1]}}]}}",
             serde_json::to_string(&"kata ".repeat(100)).unwrap()
         );
         let (_, _, doc) = parse_reader_payload(&panjang).unwrap();
@@ -21231,7 +21773,7 @@ mod tests {
         // turun jadi paragraf biasa; jalur ke lipatan yang
         // belum ada dibuang supaya isi tidak terjebak
         // tertutup tanpa judul yang bisa diklik.
-        let body = "{\"cmd\":\"reader\",\"id\":7,\"token\":42,\"title\":\"Judul\",\"blocks\":[            {\"k\":\"summary\",\"t\":\"Tanpa isi\",\"fid\":1}            ,{\"k\":\"p\",\"t\":\"Isi jalur yatim tampil biasa.\",\"f\":[99]}            ,{\"k\":\"summary\",\"t\":\"Lipatan sah\",\"fid\":2}            ,{\"k\":\"p\",\"t\":\"Isi sah.\",\"f\":[2]}            ,{\"k\":\"summary\",\"t\":\"Id kembar\",\"fid\":2}            ,{\"k\":\"summary\",\"t\":\"Id nol\",\"fid\":0}            ,{\"k\":\"summary\",\"t\":\"\",\"fid\":3}            ,{\"k\":\"p\",\"t\":\"Isi sebelum judulnya.\",\"f\":[4]}            ,{\"k\":\"summary\",\"t\":\"Judul telat\",\"fid\":4}            ,{\"k\":\"p\",\"t\":\"Isi sesudah judul.\",\"f\":[4]}]}";
+        let body = "{\"cmd\":\"reader\",\"id\":7,\"token\":\"42\",\"title\":\"Judul\",\"blocks\":[            {\"k\":\"summary\",\"t\":\"Tanpa isi\",\"fid\":1}            ,{\"k\":\"p\",\"t\":\"Isi jalur yatim tampil biasa.\",\"f\":[99]}            ,{\"k\":\"summary\",\"t\":\"Lipatan sah\",\"fid\":2}            ,{\"k\":\"p\",\"t\":\"Isi sah.\",\"f\":[2]}            ,{\"k\":\"summary\",\"t\":\"Id kembar\",\"fid\":2}            ,{\"k\":\"summary\",\"t\":\"Id nol\",\"fid\":0}            ,{\"k\":\"summary\",\"t\":\"\",\"fid\":3}            ,{\"k\":\"p\",\"t\":\"Isi sebelum judulnya.\",\"f\":[4]}            ,{\"k\":\"summary\",\"t\":\"Judul telat\",\"fid\":4}            ,{\"k\":\"p\",\"t\":\"Isi sesudah judul.\",\"f\":[4]}]}";
         let (_, _, doc) = parse_reader_payload(body).unwrap();
         let kinds: Vec<&str> =
             doc.blocks.iter().map(|b| b.kind.as_str()).collect();
@@ -21246,7 +21788,7 @@ mod tests {
         assert!(doc.blocks[6].fold_path.is_empty());
         assert_eq!(doc.blocks[8].fold_path, [4]);
         // field lipatan blok bukan summary dibersihkan
-        let body = "{\"cmd\":\"reader\",\"id\":7,\"token\":42,\"title\":\"Judul\",\"blocks\":[            {\"k\":\"p\",\"t\":\"Paragraf titipan field.\",\"fid\":5,\"open\":true}]}";
+        let body = "{\"cmd\":\"reader\",\"id\":7,\"token\":\"42\",\"title\":\"Judul\",\"blocks\":[            {\"k\":\"p\",\"t\":\"Paragraf titipan field.\",\"fid\":5,\"open\":true}]}";
         let (_, _, doc) = parse_reader_payload(body).unwrap();
         assert_eq!(doc.blocks[0].fold_id, 0);
         assert!(!doc.blocks[0].fold_open);
@@ -21400,7 +21942,7 @@ mod tests {
         // userinfo dibuang; mailto/tel tidak pernah jadi
         // tautan bisa diklik (teksnya tetap di kontak).
         let body = format!(
-            "{{\"cmd\":\"reader\",\"id\":7,\"token\":42,\"title\":\"Judul\",\"blocks\":[\
+            "{{\"cmd\":\"reader\",\"id\":7,\"token\":\"42\",\"title\":\"Judul\",\"blocks\":[\
              {{\"k\":\"p\",\"t\":\"Pembuka artikel.\"}},\
              {{\"k\":\"address\",\"t\":{}}},\
              {{\"k\":\"a\",\"t\":\"situs contoh\",\"u\":\"https://user:secret@contoh.id/kontak\"}},\
@@ -21469,7 +22011,7 @@ mod tests {
         assert!(!reader_available(&doc_kontak_saja));
         // address di lipatan tertutup tidak tampil sebelum
         // dibuka, tampil di posisinya sesudah dibuka
-        let body = "{\"cmd\":\"reader\",\"id\":7,\"token\":42,\"title\":\"Judul\",\"blocks\":[\
+        let body = "{\"cmd\":\"reader\",\"id\":7,\"token\":\"42\",\"title\":\"Judul\",\"blocks\":[\
             {\"k\":\"summary\",\"t\":\"Kontak redaksi\",\"fid\":1},\
             {\"k\":\"address\",\"t\":\"Redaksi Contoh\\nKota Contoh\",\"f\":[1]},\
             {\"k\":\"a\",\"t\":\"situs\",\"u\":\"https://contoh.id/\",\"f\":[1]}]}";
@@ -21555,7 +22097,7 @@ mod tests {
             ]
         });
         let body = serde_json::json!({
-            "cmd": "reader", "id": 7, "token": 42, "title": "Judul",
+            "cmd": "reader", "id": 7, "token": "42", "title": "Judul",
             "blocks": [
                 {"k": "p", "t": "Pembuka artikel."},
                 tabel.clone(),
@@ -21605,7 +22147,7 @@ mod tests {
         // tabel tanpa baris ber-isi turun jadi paragraf
         // caption-nya, tabel kosong sama sekali dibuang
         let body = serde_json::json!({
-            "cmd": "reader", "id": 7, "token": 42, "title": "Judul",
+            "cmd": "reader", "id": 7, "token": "42", "title": "Judul",
             "blocks": [
                 {"k": "table", "c": "Caption saja", "rows": []},
                 {"k": "table", "c": "", "rows": [
@@ -21628,7 +22170,7 @@ mod tests {
         // sesudah dibuka; tabel di antara dt/dd tidak
         // memutus kelompok definisi
         let body = serde_json::json!({
-            "cmd": "reader", "id": 7, "token": 42, "title": "Judul",
+            "cmd": "reader", "id": 7, "token": "42", "title": "Judul",
             "blocks": [
                 {"k": "summary", "t": "Data harga", "fid": 1},
                 {"k": "table", "c": "Harga", "f": [1], "rows": [
@@ -21669,7 +22211,7 @@ mod tests {
                 })
                 .collect();
             serde_json::json!({
-                "cmd": "reader", "id": 7, "token": 42, "title": "Judul",
+                "cmd": "reader", "id": 7, "token": "42", "title": "Judul",
                 "blocks": [{"k": "table", "c": "Data", "rows": raw_rows}]
             })
             .to_string()
@@ -21691,7 +22233,7 @@ mod tests {
         assert_eq!(doc.blocks[0].table_rows[83].cells[4].text, "");
         assert!(doc.truncated);
         let body = serde_json::json!({
-            "cmd": "reader", "id": 7, "token": 42, "title": "Judul",
+            "cmd": "reader", "id": 7, "token": "42", "title": "Judul",
             "blocks": [{"k": "table", "c": "c".repeat(500), "rows": [
                 {"cells": [{"t": "x".repeat(2000)}, {"t": "y"}]},
                 {"cells": [{"t": "a"}, {"t": "b"}]}
@@ -21712,7 +22254,7 @@ mod tests {
         // bentuk rata tabel menghitung total ketersediaan
         // tapi tabelnya bukan blok paragraf
         let body = serde_json::json!({
-            "cmd": "reader", "id": 7, "token": 42, "title": "Judul",
+            "cmd": "reader", "id": 7, "token": "42", "title": "Judul",
             "blocks": [
                 {"k": "p", "t": "a".repeat(100)},
                 {"k": "p", "t": "b".repeat(100)},
@@ -21726,7 +22268,7 @@ mod tests {
         let (_, _, doc) = parse_reader_payload(&body).unwrap();
         assert!(reader_available(&doc));
         let body = serde_json::json!({
-            "cmd": "reader", "id": 7, "token": 42, "title": "Judul",
+            "cmd": "reader", "id": 7, "token": "42", "title": "Judul",
             "blocks": [
                 {"k": "p", "t": "a".repeat(500)},
                 {"k": "table", "c": "", "rows": [
@@ -21781,7 +22323,7 @@ mod tests {
         // yang di awal/akhir dibuang, dan paragraf berteks
         // sama di dua sisi pemisah tidak didedupe.
         let body = serde_json::json!({
-            "cmd": "reader", "id": 7, "token": 42, "title": "Judul",
+            "cmd": "reader", "id": 7, "token": "42", "title": "Judul",
             "blocks": [
                 {"k": "hr", "t": "--- awal ---"},
                 {"k": "p", "t": "Bagian pertama."},
@@ -21813,7 +22355,7 @@ mod tests {
         // hr tidak masuk daftar isi: hanya heading h2-h6,
         // dan ambang daftar isi tidak terbantu pemisah
         let body = serde_json::json!({
-            "cmd": "reader", "id": 7, "token": 42, "title": "Judul",
+            "cmd": "reader", "id": 7, "token": "42", "title": "Judul",
             "blocks": [
                 {"k": "h2", "t": "Satu"}, {"k": "hr"},
                 {"k": "h2", "t": "Dua"}, {"k": "hr"},
@@ -21830,7 +22372,7 @@ mod tests {
         // hr tidak masuk daftar catatan dan tidak memutus
         // pasangan penanda-catatan
         let body = serde_json::json!({
-            "cmd": "reader", "id": 7, "token": 42, "title": "Judul",
+            "cmd": "reader", "id": 7, "token": "42", "title": "Judul",
             "blocks": [
                 {"k": "p", "t": "Klaim dengan catatan."},
                 {"k": "fnref", "id": "cat1"},
@@ -21848,7 +22390,7 @@ mod tests {
         // definisi, hr di antara kutipan dan atribusinya
         // tidak memutus baris sumbernya
         let body = serde_json::json!({
-            "cmd": "reader", "id": 7, "token": 42, "title": "Judul",
+            "cmd": "reader", "id": 7, "token": "42", "title": "Judul",
             "blocks": [
                 {"k": "dt", "t": "Beras"},
                 {"k": "hr"},
@@ -21870,7 +22412,7 @@ mod tests {
         // pemisah bukan blok paragraf dan tidak menghitung
         // total ketersediaan
         let body = serde_json::json!({
-            "cmd": "reader", "id": 7, "token": 42, "title": "Judul",
+            "cmd": "reader", "id": 7, "token": "42", "title": "Judul",
             "blocks": [
                 {"k": "p", "t": "a".repeat(150)},
                 {"k": "hr"},
@@ -21891,7 +22433,7 @@ mod tests {
         // isi lipatan dibuang, hr berurutan beda jalur
         // lipatan diringkas ke yang terdangkal.
         let body = serde_json::json!({
-            "cmd": "reader", "id": 7, "token": 42, "title": "Judul",
+            "cmd": "reader", "id": 7, "token": "42", "title": "Judul",
             "blocks": [
                 {"k": "p", "t": "Pembuka."},
                 {"k": "summary", "t": "Rincian", "fid": 1},
@@ -21925,7 +22467,7 @@ mod tests {
         // lipatan: pemisahnya dibuang dan summary-nya
         // turun jadi paragraf biasa
         let body = serde_json::json!({
-            "cmd": "reader", "id": 7, "token": 42, "title": "Judul",
+            "cmd": "reader", "id": 7, "token": "42", "title": "Judul",
             "blocks": [
                 {"k": "p", "t": "Pembuka."},
                 {"k": "summary", "t": "Kosong", "fid": 1},
@@ -21947,7 +22489,7 @@ mod tests {
             }));
         }
         let body = serde_json::json!({
-            "cmd": "reader", "id": 7, "token": 42, "title": "Judul",
+            "cmd": "reader", "id": 7, "token": "42", "title": "Judul",
             "blocks": blocks
         })
         .to_string();
@@ -22005,7 +22547,7 @@ mod tests {
         // dengan host asli dan userinfo dibuang;
         // mailto/tel tidak pernah jadi tautan bisa diklik.
         let body = format!(
-            "{{\"cmd\":\"reader\",\"id\":7,\"token\":42,\"title\":\"Judul\",\"blocks\":[\
+            "{{\"cmd\":\"reader\",\"id\":7,\"token\":\"42\",\"title\":\"Judul\",\"blocks\":[\
              {{\"k\":\"p\",\"t\":\"Pembuka artikel yang cukup panjang buat dibaca.\"}},\
              {{\"k\":\"aside\",\"t\":{}}},\
              {{\"k\":\"a\",\"t\":\"sumber data\",\"u\":\"https://user:secret@contoh.id/data\"}},\
@@ -22088,7 +22630,7 @@ mod tests {
             }));
         }
         let body = serde_json::json!({
-            "cmd": "reader", "id": 7, "token": 42,
+            "cmd": "reader", "id": 7, "token": "42",
             "title": "Judul", "blocks": blocks
         })
         .to_string();
@@ -22118,7 +22660,7 @@ mod tests {
         assert!(!reader_available(&doc_aside_saja));
         // aside di jalur lipatan tidak tampil sebelum
         // dibuka, tampil di posisinya sesudah dibuka
-        let body = "{\"cmd\":\"reader\",\"id\":7,\"token\":42,\"title\":\"Judul\",\"blocks\":[\
+        let body = "{\"cmd\":\"reader\",\"id\":7,\"token\":\"42\",\"title\":\"Judul\",\"blocks\":[\
             {\"k\":\"summary\",\"t\":\"Rincian tambahan\",\"fid\":1},\
             {\"k\":\"aside\",\"t\":\"Catatan di dalam lipatan artikel ini.\",\"f\":[1]},\
             {\"k\":\"a\",\"t\":\"situs\",\"u\":\"https://contoh.id/\",\"f\":[1]}]}";
@@ -22184,7 +22726,7 @@ mod tests {
         // dibuang), label kecilnya buatan UI di luar isi,
         // dan tidak ada baris tautan dari dalam rumus.
         let body = format!(
-            "{{\"cmd\":\"reader\",\"id\":7,\"token\":42,\"title\":\"Judul\",\"blocks\":[\
+            "{{\"cmd\":\"reader\",\"id\":7,\"token\":\"42\",\"title\":\"Judul\",\"blocks\":[\
              {{\"k\":\"p\",\"t\":\"Pembuka artikel yang cukup panjang buat dibaca.\"}},\
              {{\"k\":\"math\",\"t\":{}}},\
              {{\"k\":\"p\",\"t\":\"Penutup artikel yang juga cukup panjang.\"}}]}}",
@@ -22209,7 +22751,7 @@ mod tests {
         // tanpa blok kosong; math hanya-gambar berteks
         // kosong dipertahankan buat label UI tidak terbaca
         // dan gambarnya tidak pernah dimuat
-        let body = "{\"cmd\":\"reader\",\"id\":7,\"token\":42,\"title\":\"Judul\",\"blocks\":[\
+        let body = "{\"cmd\":\"reader\",\"id\":7,\"token\":\"42\",\"title\":\"Judul\",\"blocks\":[\
             {\"k\":\"p\",\"t\":\"Pembuka artikel yang cukup panjang buat dibaca.\"},\
             {\"k\":\"math\",\"t\":\"\"},\
             {\"k\":\"math\"},\
@@ -22255,7 +22797,7 @@ mod tests {
             }));
         }
         let body = serde_json::json!({
-            "cmd": "reader", "id": 7, "token": 42,
+            "cmd": "reader", "id": 7, "token": "42",
             "title": "Judul", "blocks": blocks
         })
         .to_string();
@@ -22284,7 +22826,7 @@ mod tests {
         assert!(!reader_available(&doc_math_saja));
         // math di jalur lipatan tidak tampil sebelum
         // dibuka, tampil di posisinya sesudah dibuka
-        let body = "{\"cmd\":\"reader\",\"id\":7,\"token\":42,\"title\":\"Judul\",\"blocks\":[\
+        let body = "{\"cmd\":\"reader\",\"id\":7,\"token\":\"42\",\"title\":\"Judul\",\"blocks\":[\
             {\"k\":\"summary\",\"t\":\"Rincian tambahan\",\"fid\":1},\
             {\"k\":\"math\",\"t\":\"x + y = z\",\"f\":[1]}]}";
         let (_, _, doc) = parse_reader_payload(body).unwrap();
@@ -22357,7 +22899,7 @@ mod tests {
         // dimuatnya buatan UI di luar isi, dan blok tanpa
         // teks pendamping tetap dipertahankan.
         let body = format!(
-            "{{\"cmd\":\"reader\",\"id\":7,\"token\":42,\"title\":\"Judul\",\"blocks\":[\
+            "{{\"cmd\":\"reader\",\"id\":7,\"token\":\"42\",\"title\":\"Judul\",\"blocks\":[\
              {{\"k\":\"p\",\"t\":\"Pembuka artikel yang cukup panjang buat dibaca.\"}},\
              {{\"k\":\"video\",\"t\":{}}},\
              {{\"k\":\"audio\"}},\
@@ -22447,7 +22989,7 @@ mod tests {
             }));
         }
         let body = serde_json::json!({
-            "cmd": "reader", "id": 7, "token": 42,
+            "cmd": "reader", "id": 7, "token": "42",
             "title": "Judul", "blocks": blocks
         })
         .to_string();
@@ -22470,7 +23012,7 @@ mod tests {
         assert!(doc.truncated);
         // ringkasan berjumlah nol dibuang, jumlah raksasa
         // dibatasi host
-        let body = "{\"cmd\":\"reader\",\"id\":7,\"token\":42,\"title\":\"Judul\",\"blocks\":[\
+        let body = "{\"cmd\":\"reader\",\"id\":7,\"token\":\"42\",\"title\":\"Judul\",\"blocks\":[\
             {\"k\":\"p\",\"t\":\"Pembuka artikel yang cukup panjang buat dibaca.\"},\
             {\"k\":\"mediaextra\",\"n\":0},\
             {\"k\":\"mediaextra\",\"n\":999999}]}";
@@ -22503,7 +23045,7 @@ mod tests {
         // media di jalur lipatan tidak tampil sebelum
         // dibuka, tampil di posisinya sesudah dibuka, dan
         // kelebihan di lipatan diringkas di jalur itu saja
-        let body = "{\"cmd\":\"reader\",\"id\":7,\"token\":42,\"title\":\"Judul\",\"blocks\":[\
+        let body = "{\"cmd\":\"reader\",\"id\":7,\"token\":\"42\",\"title\":\"Judul\",\"blocks\":[\
             {\"k\":\"summary\",\"t\":\"Rincian tambahan\",\"fid\":1},\
             {\"k\":\"video\",\"t\":\"Cuplikan di lipatan\",\"f\":[1]}]}";
         let (_, _, doc) = parse_reader_payload(body).unwrap();
@@ -22587,7 +23129,7 @@ mod tests {
         // dibuang, pola kredensial alamat di dalamnya
         // dibuang seluruh userinfo-nya).
         let body = format!(
-            "{{\"cmd\":\"reader\",\"id\":7,\"token\":42,\"title\":\"Judul\",\"blocks\":[\
+            "{{\"cmd\":\"reader\",\"id\":7,\"token\":\"42\",\"title\":\"Judul\",\"blocks\":[\
              {{\"k\":\"p\",\"t\":\"Pembuka artikel yang cukup panjang buat dibaca.\"}},\
              {{\"k\":\"embed\",\"t\":{},\"h\":\"Contoh.ID.\"}},\
              {{\"k\":\"embed\"}},\
@@ -22654,7 +23196,7 @@ mod tests {
         }
         // dua sematan berurutan berhost/berteks sama tetap
         // dua penanda, tidak didedupe teks berurutan
-        let body = "{\"cmd\":\"reader\",\"id\":7,\"token\":42,\"title\":\"Judul\",\"blocks\":[\
+        let body = "{\"cmd\":\"reader\",\"id\":7,\"token\":\"42\",\"title\":\"Judul\",\"blocks\":[\
             {\"k\":\"p\",\"t\":\"Pembuka artikel yang cukup panjang buat dibaca.\"},\
             {\"k\":\"embed\",\"t\":\"Peta yang sama\",\"h\":\"peta.contoh.id\"},\
             {\"k\":\"embed\",\"t\":\"Peta yang sama\",\"h\":\"peta.contoh.id\"}]}";
@@ -22665,7 +23207,7 @@ mod tests {
         );
         // teks pendamping yang mengulang paragraf artikel
         // persis dibuang host, blok dan hostnya tetap ada
-        let body = "{\"cmd\":\"reader\",\"id\":7,\"token\":42,\"title\":\"Judul\",\"blocks\":[\
+        let body = "{\"cmd\":\"reader\",\"id\":7,\"token\":\"42\",\"title\":\"Judul\",\"blocks\":[\
             {\"k\":\"p\",\"t\":\"Kapal berangkat dari pelabuhan pagi ini.\"},\
             {\"k\":\"embed\",\"t\":\"Kapal berangkat dari pelabuhan pagi ini.\",\"h\":\"peta.contoh.id\"},\
             {\"k\":\"p\",\"t\":\"Penutup artikel yang juga cukup panjang.\"}]}";
@@ -22704,7 +23246,7 @@ mod tests {
             }));
         }
         let body = serde_json::json!({
-            "cmd": "reader", "id": 7, "token": 42,
+            "cmd": "reader", "id": 7, "token": "42",
             "title": "Judul", "blocks": blocks
         })
         .to_string();
@@ -22725,7 +23267,7 @@ mod tests {
         assert!(doc.truncated);
         // ringkasan berjumlah nol dibuang, jumlah raksasa
         // dibatasi host
-        let body = "{\"cmd\":\"reader\",\"id\":7,\"token\":42,\"title\":\"Judul\",\"blocks\":[\
+        let body = "{\"cmd\":\"reader\",\"id\":7,\"token\":\"42\",\"title\":\"Judul\",\"blocks\":[\
             {\"k\":\"p\",\"t\":\"Pembuka artikel yang cukup panjang buat dibaca.\"},\
             {\"k\":\"embedextra\",\"n\":0},\
             {\"k\":\"embedextra\",\"n\":999999}]}";
@@ -22758,7 +23300,7 @@ mod tests {
         assert!(!reader_available(&doc_sematan_saja));
         // sematan di jalur lipatan tidak tampil sebelum
         // dibuka, tampil di posisinya sesudah dibuka
-        let body = "{\"cmd\":\"reader\",\"id\":7,\"token\":42,\"title\":\"Judul\",\"blocks\":[\
+        let body = "{\"cmd\":\"reader\",\"id\":7,\"token\":\"42\",\"title\":\"Judul\",\"blocks\":[\
             {\"k\":\"summary\",\"t\":\"Rincian tambahan\",\"fid\":1},\
             {\"k\":\"embed\",\"t\":\"Peta di lipatan\",\"h\":\"peta.contoh.id\",\"f\":[1]}]}";
         let (_, _, doc) = parse_reader_payload(body).unwrap();
@@ -22840,7 +23382,7 @@ mod tests {
         // dibuang seluruh userinfo-nya), tanpa teks
         // pendamping pun bloknya tetap ada berlabel UI.
         let body = format!(
-            "{{\"cmd\":\"reader\",\"id\":7,\"token\":42,\"title\":\"Judul\",\"blocks\":[\
+            "{{\"cmd\":\"reader\",\"id\":7,\"token\":\"42\",\"title\":\"Judul\",\"blocks\":[\
              {{\"k\":\"p\",\"t\":\"Pembuka artikel yang cukup panjang buat dibaca.\"}},\
              {{\"k\":\"canvas\",\"t\":{}}},\
              {{\"k\":\"svg\"}},\
@@ -22939,7 +23481,7 @@ mod tests {
             }));
         }
         let body = serde_json::json!({
-            "cmd": "reader", "id": 7, "token": 42,
+            "cmd": "reader", "id": 7, "token": "42",
             "title": "Judul", "blocks": blocks
         })
         .to_string();
@@ -22962,7 +23504,7 @@ mod tests {
         assert!(doc.truncated);
         // ringkasan berjumlah nol dibuang, jumlah raksasa
         // dibatasi host
-        let body = "{\"cmd\":\"reader\",\"id\":7,\"token\":42,\"title\":\"Judul\",\"blocks\":[\
+        let body = "{\"cmd\":\"reader\",\"id\":7,\"token\":\"42\",\"title\":\"Judul\",\"blocks\":[\
             {\"k\":\"p\",\"t\":\"Pembuka artikel yang cukup panjang buat dibaca.\"},\
             {\"k\":\"graphicextra\",\"n\":0},\
             {\"k\":\"graphicextra\",\"n\":999999}]}";
@@ -22999,7 +23541,7 @@ mod tests {
         assert!(!reader_available(&doc_grafis_saja));
         // grafis di jalur lipatan tidak tampil sebelum
         // dibuka, tampil di posisinya sesudah dibuka
-        let body = "{\"cmd\":\"reader\",\"id\":7,\"token\":42,\"title\":\"Judul\",\"blocks\":[\
+        let body = "{\"cmd\":\"reader\",\"id\":7,\"token\":\"42\",\"title\":\"Judul\",\"blocks\":[\
             {\"k\":\"summary\",\"t\":\"Rincian tambahan\",\"fid\":1},\
             {\"k\":\"svg\",\"t\":\"Diagram di lipatan\",\"f\":[1]}]}";
         let (_, _, doc) = parse_reader_payload(body).unwrap();
@@ -23080,7 +23622,7 @@ mod tests {
             ("tidak_tersedia", PipStatus::TidakTersedia),
         ] {
             let body = format!(
-                "{{\"src\":\"tab\",\"id\":7,\"cmd\":\"pip\",\"token\":42,\"status\":\"{teks}\"}}"
+                "{{\"src\":\"tab\",\"id\":7,\"cmd\":\"pip\",\"token\":\"42\",\"status\":\"{teks}\"}}"
             );
             assert_eq!(parse_pip_payload(&body), Some((7, 42, status)), "{teks}");
         }
@@ -23088,27 +23630,27 @@ mod tests {
         // menerima enum status pendek
         assert_eq!(
             parse_pip_payload(
-                "{\"cmd\":\"pip\",\"id\":7,\"token\":42,\"status\":\"pip_masuk\",\"url\":\"https://contoh.id/\",\"title\":\"Judul\"}"
+                "{\"cmd\":\"pip\",\"id\":7,\"token\":\"42\",\"status\":\"pip_masuk\",\"url\":\"https://contoh.id/\",\"title\":\"Judul\"}"
             ),
             Some((7, 42, PipStatus::Masuk))
         );
         // status di luar allowlist, cmd lain, token nol,
         // id/token hilang, dan bukan JSON semuanya ditolak
         for body in [
-            "{\"cmd\":\"pip\",\"id\":7,\"token\":42,\"status\":\"masuk\"}",
-            "{\"cmd\":\"pip\",\"id\":7,\"token\":42,\"status\":\"\"}",
-            "{\"cmd\":\"reader\",\"id\":7,\"token\":42,\"status\":\"pip_masuk\"}",
-            "{\"cmd\":\"pip\",\"id\":7,\"token\":0,\"status\":\"pip_masuk\"}",
-            "{\"cmd\":\"pip\",\"token\":42,\"status\":\"pip_masuk\"}",
+            "{\"cmd\":\"pip\",\"id\":7,\"token\":\"42\",\"status\":\"masuk\"}",
+            "{\"cmd\":\"pip\",\"id\":7,\"token\":\"42\",\"status\":\"\"}",
+            "{\"cmd\":\"reader\",\"id\":7,\"token\":\"42\",\"status\":\"pip_masuk\"}",
+            "{\"cmd\":\"pip\",\"id\":7,\"token\":\"0\",\"status\":\"pip_masuk\"}",
+            "{\"cmd\":\"pip\",\"token\":\"42\",\"status\":\"pip_masuk\"}",
             "{\"cmd\":\"pip\",\"id\":7,\"status\":\"pip_masuk\"}",
-            "{\"cmd\":\"pip\",\"id\":7,\"token\":42}",
+            "{\"cmd\":\"pip\",\"id\":7,\"token\":\"42\"}",
             "bukan json",
         ] {
             assert!(parse_pip_payload(body).is_none(), "{body}");
         }
         // payload raksasa ditolak sebelum parse
         let raksasa = format!(
-            "{{\"cmd\":\"pip\",\"id\":7,\"token\":42,\"status\":\"pip_masuk\",\"x\":\"{}\"}}",
+            "{{\"cmd\":\"pip\",\"id\":7,\"token\":\"42\",\"status\":\"pip_masuk\",\"x\":\"{}\"}}",
             "a".repeat(PIP_MAX_PAYLOAD_BYTES)
         );
         assert!(raksasa.len() > PIP_MAX_PAYLOAD_BYTES);
@@ -23210,7 +23752,7 @@ mod tests {
     #[test]
     fn pip_script_toggle_kandidat_dan_tanpa_paksa() {
         let script = pip_script(7, 42);
-        assert!(script.contains("var ID=7,TOKEN=42;"));
+        assert!(script.contains("var ID=7,TOKEN='42';"));
         assert!(script.contains("window.ipc.postMessage"));
         // toggle: sudah PiP berarti keluar, bukan PiP kedua
         assert!(script.contains("pictureInPictureElement"));
@@ -23323,7 +23865,7 @@ mod tests {
     #[test]
     fn pip_exit_script_satu_pip_aktif() {
         let script = pip_exit_script(9, 77);
-        assert!(script.contains("var ID=9,TOKEN=77;"));
+        assert!(script.contains("var ID=9,TOKEN='77';"));
         assert!(script.contains("pictureInPictureElement"));
         assert!(script.contains("exitPictureInPicture"));
         assert!(script.contains("pip_keluar"));
@@ -24820,5 +25362,104 @@ mod tests {
             select_orphan_disposable_folders(&seri),
             vec!["sekali-pakai-7".to_string(), "sekali-pakai-8".to_string()]
         );
+    }
+
+    #[test]
+    fn ipc_shortcut_hanya_aksi_keyboard_host() {
+        for ok in ["new", "close", "pasteGo", "copyAddress", "jump1", "jump9", "stop"] {
+            assert!(ipc_shortcut_allowed(ok), "{ok}");
+        }
+        // Aksi menu saja dan karangan halaman ditolak.
+        for no in [
+            "closeOthers", "copyAllMarkdownLinks", "savePdf", "openPrivate",
+            "jump0", "jump10", "jump", "", "NEW", "pastego",
+        ] {
+            assert!(!ipc_shortcut_allowed(no), "{no}");
+        }
+    }
+
+    #[test]
+    fn ipc_token_wajib_cocok_dan_bukan_nol() {
+        assert!(ipc_token_ok(12345, Some("12345")));
+        assert!(!ipc_token_ok(12345, Some("12346")));
+        assert!(!ipc_token_ok(12345, None));
+        assert!(!ipc_token_ok(0, Some("0")));
+        assert!(!ipc_token_ok(0, Some("1")));
+        assert!(!ipc_token_ok(1, Some("0")));
+        assert!(!ipc_token_ok(1, Some("bukan-angka")));
+    }
+
+    #[test]
+    fn nav_hanya_http_view_source_about_blank() {
+        for ok in [
+            "https://contoh.id/", "http://localhost:8080/",
+            "view-source:https://contoh.id/", "about:blank", "ABOUT:BLANK",
+        ] {
+            assert!(nav_allowed(ok), "{ok}");
+        }
+        for no in [
+            "data:text/html,<h1>palsu</h1>", "file:///C:/rahasia.txt",
+            "blob:https://contoh.id/x", "javascript:alert(1)",
+            "about:config", "hampa://beranda", "view-source:file:///C:/x",
+            "view-source:data:text/html,x", "",
+        ] {
+            assert!(!nav_allowed(no), "{no}");
+        }
+    }
+
+    #[test]
+    fn tekanan_ram_keras_lebih_dari_satu_setengah_batas() {
+        assert!(!ram_pressure_hard(1024, 1024));
+        assert!(!ram_pressure_hard(1536, 1024));
+        assert!(ram_pressure_hard(1537, 1024));
+        assert!(!ram_pressure_hard(99999, 0));
+        // Setting idle dihormati: 25 detik di latar belum
+        // tidur kalau user memilih 10 menit dan RAM aman.
+        assert!(!should_sleep(false, 25, 10, 500, 1024));
+        assert!(should_sleep(false, 600, 10, 500, 1024));
+    }
+
+    #[test]
+    fn dns_custom_tidak_bisa_suntik_argumen() {
+        let mut s = Settings { dns: "custom".into(), ..Default::default() };
+        s.dns_custom = "https://dns.contoh/dns-query{?dns}".into();
+        assert!(s.doh_template().is_some());
+        for jahat in [
+            "https://x/ --disable-web-security",
+            "https://x/\" --proxy-server=evil",
+            "https://x/;rm", "http://x/dns-query",
+        ] {
+            s.dns_custom = jahat.into();
+            assert!(s.doh_template().is_none(), "{jahat}");
+            assert!(!s.browser_args().contains("disable-web-security"));
+        }
+    }
+
+    #[test]
+    fn cli_version_help_keluar_dulu() {
+        let v = |a: &[&str]| cli_exit(a.iter().map(|x| x.to_string()));
+        assert_eq!(v(&["hampa", "--version"]), Some("version"));
+        assert_eq!(v(&["hampa", "-h"]), Some("help"));
+        assert_eq!(v(&["hampa", "https://contoh.id/"]), None);
+        assert_eq!(v(&["hampa"]), None);
+    }
+
+    #[test]
+    fn host_titik_ekor_dan_backslash_tidak_lolos_adblock() {
+        assert!(is_blocked_url("https://doubleclick.net./iklan.js"));
+        assert!(is_blocked_url("https://ads.doubleclick.net./x"));
+        assert_eq!(host_of("https://contoh.id\\@doubleclick.net/x").as_deref(), Some("contoh.id"));
+        assert_eq!(host_of("https://Contoh.ID./a").as_deref(), Some("contoh.id"));
+    }
+
+    #[test]
+    fn parameter_rahasia_tidak_ikut_tersimpan() {
+        let (u, n) = strip_sensitive_params(
+            "https://contoh.id/a?x=1&access_token=RAHASIA&api_key=K#token=T&bab=2",
+        );
+        assert_eq!(u, "https://contoh.id/a?x=1#bab=2");
+        assert_eq!(n, 3);
+        let (u2, n2) = strip_sensitive_params("https://contoh.id/a?x=1#judul");
+        assert_eq!((u2.as_str(), n2), ("https://contoh.id/a?x=1#judul", 0));
     }
 }
