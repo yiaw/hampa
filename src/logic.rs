@@ -14087,6 +14087,36 @@ pub fn classify_site_security(url: &str, cert_error: Option<i32>) -> SiteSecurit
     }
 }
 
+/// Keadaan ikon keamanan bilah alamat dari klasifikasi
+/// yang sama dengan panel Info situs: gembok hanya buat
+/// HTTPS tanpa error sertifikat host, peringatan buat
+/// HTTP/sertifikat bermasalah, kosong buat beranda dan
+/// skema lain. Ikon tidak pernah mengklaim lebih dari
+/// label panelnya.
+pub fn address_security_icon(security: SiteSecurity) -> &'static str {
+    match security {
+        SiteSecurity::Encrypted => "encrypted",
+        SiteSecurity::InsecureHttp => "insecure",
+        SiteSecurity::LocalHttp => "local",
+        SiteSecurity::InvalidCertificate(_) => "invalid-cert",
+        SiteSecurity::NotAvailable => "none",
+    }
+}
+
+/// Teks bilah alamat boleh ditimpa URL tab aktif saat
+/// sync: selalu bila tab aktif berganti (tab baru/beranda
+/// memfokuskan kolom alamat sebelum sync berikutnya,
+/// jadi fokus saja bukan bukti pengguna mengetik dan URL
+/// tab sebelumnya tidak boleh tertinggal), bila mode
+/// panel yang memakai kolom itu baru ditinggalkan
+/// (restore), atau bila kolom tidak sedang difokuskan.
+/// Selama pengguna mengetik di tab yang sama teksnya
+/// tidak ditimpa. Mode editor khusus (cari/ganti nama/
+/// edit bookmark) tetap ditahan pemanggil.
+pub fn sync_address_text(tab_changed: bool, edit_focused: bool, restore: bool) -> bool {
+    tab_changed || restore || !edit_focused
+}
+
 /// Kategori error sertifikat dari kode
 /// COREWEBVIEW2_WEB_ERROR_STATUS host; kode di luar
 /// daftar sertifikat tidak diberi kategori karangan.
@@ -23958,6 +23988,42 @@ mod tests {
         assert_eq!(
             site_origin("https://user:rahasia@example.com:8443/x?y=1"),
             Some("https://example.com:8443".into())
+        );
+    }
+
+    #[test]
+    fn bilah_alamat_tab_baru_dan_ikon_gembok() {
+        // Tab baru/beranda memfokuskan kolom alamat sebelum
+        // sync: ganti tab tetap menimpa URL tab sebelumnya
+        // walau kolom sedang fokus.
+        assert!(sync_address_text(true, true, false));
+        assert!(sync_address_text(true, false, false));
+        // Mengetik di tab yang sama tidak ditimpa; keluar
+        // mode panel memulihkan; tanpa fokus selalu sync.
+        assert!(!sync_address_text(false, true, false));
+        assert!(sync_address_text(false, true, true));
+        assert!(sync_address_text(false, false, false));
+        // Gembok hanya HTTPS bersih; HTTP dan sertifikat
+        // bermasalah peringatan; beranda tanpa ikon.
+        assert_eq!(
+            address_security_icon(classify_site_security("https://example.com/", None)),
+            "encrypted"
+        );
+        assert_eq!(
+            address_security_icon(classify_site_security("https://example.com/", Some(2))),
+            "invalid-cert"
+        );
+        assert_eq!(
+            address_security_icon(classify_site_security("http://example.com/", None)),
+            "insecure"
+        );
+        assert_eq!(
+            address_security_icon(classify_site_security("http://localhost/", None)),
+            "local"
+        );
+        assert_eq!(
+            address_security_icon(classify_site_security(HOME_URL, None)),
+            "none"
         );
     }
 

@@ -206,7 +206,18 @@ pub struct QrSnap {
 pub struct Snap {
     pub tabs: Vec<TabSnap>,
     pub active: usize,
+    /// Id tab aktif asli; berubah = ganti tab, teks bilah
+    /// alamat wajib mengikuti tab baru walau kolom alamat
+    /// sedang fokus (tab baru/beranda memfokuskannya
+    /// sebelum sync, URL tab lama tidak boleh tertinggal).
+    pub active_id: u64,
     pub url: String,
+    /// Ikon keamanan bilah alamat (logic::
+    /// address_security_icon): "encrypted" gembok,
+    /// "insecure"/"local"/"invalid-cert" peringatan,
+    /// "none" tanpa ikon (beranda/skema lain/tab tanpa
+    /// webview hidup).
+    pub security: String,
     pub ram_mb: u64,
     pub ram_limit_mb: u64,
     pub dark: bool,
@@ -339,7 +350,9 @@ impl Default for Snap {
         Self {
             tabs: Vec::new(),
             active: 0,
+            active_id: 0,
             url: String::new(),
+            security: "none".to_string(),
             ram_mb: 0,
             ram_limit_mb: 1024,
             dark: true,
@@ -579,14 +592,41 @@ fn base_edit_rect(w: i32, scale: f64) -> RECT {
     }
 }
 
-/// Rect kolom alamat EDIT: digeser kanan selebar chip
-/// penanda selama penanda tampil, jadi penanda tetap
-/// terlihat di bilah alamat dan tidak tertutup EDIT.
-fn edit_rect(w: i32, scale: f64, warning: &str) -> RECT {
+/// Lebar slot ikon keamanan di kiri bilah alamat; nol
+/// bila tidak ada ikon (beranda), jadi kolom alamat
+/// tidak bergeser tanpa alasan.
+fn security_icon_width(scale: f64, security: &str) -> i32 {
+    if security == "none" || security.is_empty() {
+        0
+    } else {
+        s(scale, 30)
+    }
+}
+
+/// Rect slot ikon keamanan: kiri dalam pill bilah
+/// alamat, sebelum chip penanda dan kolom EDIT.
+fn security_icon_rect(w: i32, scale: f64, security: &str) -> RECT {
+    let base = base_edit_rect(w, scale);
+    RECT {
+        left: base.left,
+        top: s(scale, 49),
+        right: base.left + security_icon_width(scale, security),
+        bottom: s(scale, 79),
+    }
+}
+
+/// Rect kolom alamat EDIT: digeser kanan selebar slot
+/// ikon keamanan dan chip penanda selama keduanya
+/// tampil, jadi keduanya tetap terlihat di bilah
+/// alamat dan tidak tertutup EDIT.
+fn edit_rect(w: i32, scale: f64, warning: &str, security: &str) -> RECT {
     let base = base_edit_rect(w, scale);
     let chip = address_warning_width(w, scale, warning);
+    let icon = security_icon_width(scale, security);
     RECT {
-        left: base.left + if chip > 0 { chip + s(scale, 4) } else { 0 },
+        left: base.left
+            + if icon > 0 { icon + s(scale, 2) } else { 0 }
+            + if chip > 0 { chip + s(scale, 4) } else { 0 },
         ..base
     }
 }
@@ -763,6 +803,78 @@ fn clock_text(lang_en: bool) -> String {
     }
 }
 
+/// Ikon keamanan bilah alamat digambar GDI dari nol
+/// (glyph emoji gembok belum tentu ada di font chrome):
+/// gembok tertutup buat HTTPS terenkripsi, segitiga
+/// peringatan buat HTTP/sertifikat bermasalah. Warna
+/// mengikuti keadaan, bukan hiasan: terenkripsi aksen,
+/// HTTP lokal amber, tidak aman/sertifikat merah.
+unsafe fn draw_security_icon(hdc: HDC, slot: &RECT, security: &str, scale: f64, p: &Palette) {
+    let cx = (slot.left + slot.right) / 2;
+    let cy = (slot.top + slot.bottom) / 2;
+    let color = match security {
+        "encrypted" => p.accent,
+        "local" => rgb(217, 119, 6),
+        _ => rgb(220, 38, 38),
+    };
+    if security == "encrypted" {
+        // Lengkung gembok: setengah lingkaran atas.
+        let pen = CreatePen(PS_SOLID, s(scale, 2).max(1), color);
+        let old_pen = SelectObject(hdc, pen as _);
+        let old_brush = SelectObject(hdc, GetStockObject(NULL_BRUSH) as _);
+        Arc(
+            hdc,
+            cx - s(scale, 5),
+            cy - s(scale, 9),
+            cx + s(scale, 5),
+            cy + s(scale, 1),
+            cx + s(scale, 5),
+            cy - s(scale, 4),
+            cx - s(scale, 5),
+            cy - s(scale, 4),
+        );
+        SelectObject(hdc, old_brush);
+        SelectObject(hdc, old_pen);
+        DeleteObject(pen as _);
+        // Badan gembok + lubang kunci.
+        let body = RECT {
+            left: cx - s(scale, 7),
+            top: cy - s(scale, 4),
+            right: cx + s(scale, 7),
+            bottom: cy + s(scale, 8),
+        };
+        round_card(hdc, &body, color, color);
+        let hole = RECT {
+            left: cx - s(scale, 2),
+            top: cy - s(scale, 1),
+            right: cx + s(scale, 2),
+            bottom: cy + s(scale, 4),
+        };
+        fill(hdc, &hole, p.field);
+    } else {
+        // Segitiga peringatan + tanda seru.
+        let pen = CreatePen(PS_SOLID, s(scale, 2).max(1), color);
+        let old_pen = SelectObject(hdc, pen as _);
+        let old_brush = SelectObject(hdc, GetStockObject(NULL_BRUSH) as _);
+        let pts = [
+            windows_sys::Win32::Foundation::POINT { x: cx, y: cy - s(scale, 9) },
+            windows_sys::Win32::Foundation::POINT { x: cx + s(scale, 9), y: cy + s(scale, 7) },
+            windows_sys::Win32::Foundation::POINT { x: cx - s(scale, 9), y: cy + s(scale, 7) },
+        ];
+        Polygon(hdc, pts.as_ptr(), pts.len() as i32);
+        SelectObject(hdc, old_brush);
+        SelectObject(hdc, old_pen);
+        DeleteObject(pen as _);
+        let mark = RECT {
+            left: cx - s(scale, 4),
+            top: cy - s(scale, 4),
+            right: cx + s(scale, 4),
+            bottom: cy + s(scale, 7),
+        };
+        text(hdc, &mark, "!", color, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
+    }
+}
+
 unsafe fn paint(hwnd: HWND, sh: &Shared) {
     let mut ps: PAINTSTRUCT = std::mem::zeroed();
     let hdc = BeginPaint(hwnd, &mut ps);
@@ -884,6 +996,16 @@ unsafe fn paint(hwnd: HWND, sh: &Shared) {
     let er = base_edit_rect(w, scale);
     let pill = RECT { left: er.left - s(scale, 6), top: s(scale, 46), right: er.right + s(scale, 2), bottom: s(scale, 82) };
     round_card(mem, &pill, p.field, p.line);
+    // Ikon keamanan di kiri bilah alamat; kliknya membuka
+    // Info situs yang sama dengan menu tiga titik.
+    let icon_w = security_icon_width(scale, &snap.security);
+    if icon_w > 0 {
+        let slot = security_icon_rect(w, scale, &snap.security);
+        if in_rect(&slot, sh.hover.0, sh.hover.1) {
+            round_card(mem, &slot, p.bg2, p.line);
+        }
+        draw_security_icon(mem, &slot, &snap.security, scale, &p);
+    }
     // Penanda nama pengguna mirip domain: chip amber
     // tetap di kiri bilah alamat selama tab aktif,
     // kolom EDIT digeser kanan selebar chip ini
@@ -891,10 +1013,11 @@ unsafe fn paint(hwnd: HWND, sh: &Shared) {
     // alamat dan tidak hilang sesaat seperti toast.
     let chip_w = address_warning_width(w, scale, &snap.address_warning);
     if chip_w > 0 {
+        let chip_left = er.left + if icon_w > 0 { icon_w + s(scale, 2) } else { 0 };
         let chip = RECT {
-            left: er.left,
+            left: chip_left,
             top: s(scale, 50),
-            right: er.left + chip_w,
+            right: chip_left + chip_w,
             bottom: s(scale, 78),
         };
         round_card(mem, &chip, rgb(146, 64, 14), rgb(217, 119, 6));
@@ -1889,10 +2012,11 @@ unsafe fn layout_suggestions(hwnd: HWND, show: bool) {
                 sh.snap.scale,
                 sh.snap.suggestions.len(),
                 sh.snap.address_warning.clone(),
+                sh.snap.security.clone(),
             )
         })
     });
-    let Some((list, scale, count, warning)) = got else { return };
+    let Some((list, scale, count, warning, security)) = got else { return };
     if list.is_null() || count == 0 {
         return;
     }
@@ -1902,7 +2026,7 @@ unsafe fn layout_suggestions(hwnd: HWND, show: bool) {
     }
     let mut client: RECT = std::mem::zeroed();
     GetClientRect(hwnd, &mut client);
-    let er = edit_rect(client.right, scale, &warning);
+    let er = edit_rect(client.right, scale, &warning, &security);
     let mut pt = windows_sys::Win32::Foundation::POINT {
         x: er.left,
         y: er.bottom + s(scale, 2),
@@ -2298,6 +2422,15 @@ unsafe fn on_click(hwnd: HWND, x: i32, y: i32) {
         return;
     }
     if y < s(scale, CHROME_H) {
+        // Klik ikon keamanan membuka Info situs yang sama
+        // dengan menu tiga titik; tanpa ikon tidak ada
+        // target klik tersembunyi di bilah alamat.
+        if security_icon_width(scale, &snap.security) > 0
+            && in_rect(&security_icon_rect(w, scale, &snap.security), x, y)
+        {
+            push_action(Action::Shortcut("siteInfo".into()));
+            return;
+        }
         let rects = toolbar_rects(w, scale);
         for (i, r) in rects.iter().enumerate() {
             if in_rect(r, x, y) {
@@ -3271,13 +3404,18 @@ unsafe fn layout_edit(hwnd: HWND) {
     // reentrant ke edit_proc/wnd_proc yang ikut meminjam SHARED.
     let got = SHARED.with(|cell| {
         cell.borrow().as_ref().map(|sh| {
-            (sh.edit, sh.snap.scale, sh.snap.address_warning.clone())
+            (
+                sh.edit,
+                sh.snap.scale,
+                sh.snap.address_warning.clone(),
+                sh.snap.security.clone(),
+            )
         })
     });
-    if let Some((edit, scale, warning)) = got {
+    if let Some((edit, scale, warning, security)) = got {
         let mut client: RECT = std::mem::zeroed();
         GetClientRect(hwnd, &mut client);
-        let r = edit_rect(client.right, scale, &warning);
+        let r = edit_rect(client.right, scale, &warning, &security);
         MoveWindow(edit, r.left, r.top, (r.right - r.left).max(40), r.bottom - r.top, 1);
         // Daftar saran yang lagi tampil ikut kolom alamat
         // saat jendela berubah ukuran.
@@ -3318,7 +3456,7 @@ pub fn install(hwnd_isize: isize, scale: f64, wake: Box<dyn Fn()>) {
         );
         let mut client: RECT = std::mem::zeroed();
         GetClientRect(hwnd, &mut client);
-        let r = edit_rect(client.right, scale, "");
+        let r = edit_rect(client.right, scale, "", "none");
         let edit = CreateWindowExW(
             0,
             wide("EDIT").as_ptr(),
@@ -3495,6 +3633,19 @@ pub fn sync(hwnd_isize: isize, snap: Snap) {
                 // editing_rename di atas sudah mencakup editor
                 // bookmark: teksnya tidak ditimpa URL tab dan
                 // saran tidak pernah tampil selama edit.
+                // Ganti tab aktif: teks bilah alamat wajib
+                // mengikuti tab baru. Tab baru/beranda
+                // memfokuskan kolom alamat sebelum sync ini,
+                // jadi fokus bukan bukti mengetik; tanpa ini
+                // URL tab sebelumnya tertinggal di beranda.
+                // Mode cari halaman tab lama ikut batal.
+                let tab_changed = sh.snap.active_id != snap.active_id;
+                if tab_changed && !editing_rename {
+                    sh.find_mode = false;
+                    sh.suggest_armed = false;
+                    sh.suggest_sel = None;
+                    sh.suggest_query.clear();
+                }
                 let suggestions_changed = sh.snap.suggestions != snap.suggestions;
                 if suggestions_changed {
                     // Hasil ketikan baru: pilihan lama batal,
@@ -3518,15 +3669,20 @@ pub fn sync(hwnd_isize: isize, snap: Snap) {
                     dark_changed,
                     restore_addr,
                     sh.snap.lang_en,
+                    tab_changed,
                 )
             })
         });
-        if let Some((edit, list, url, editing_rename, editor_mode, changed, suggestions, armed, dark_changed, restore_addr, en)) = got {
+        if let Some((edit, list, url, editing_rename, editor_mode, changed, suggestions, armed, dark_changed, restore_addr, en, tab_changed)) = got {
             if dark_changed && !list.is_null() && IsWindowVisible(list) != 0 {
                 InvalidateRect(list, std::ptr::null(), 1);
             }
             if (!editing_rename || restore_addr)
-                && (restore_addr || GetFocus() != edit)
+                && hampa::logic::sync_address_text(
+                    tab_changed,
+                    GetFocus() == edit,
+                    restore_addr,
+                )
                 && edit_text(edit) != url
             {
                 set_edit_text(edit, &url);

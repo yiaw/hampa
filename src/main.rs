@@ -10890,6 +10890,20 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
                 .iter()
                 .position(|i| *i == self.active)
                 .unwrap_or(0);
+            // Ikon keamanan bilah alamat dari klasifikasi
+            // yang sama dengan panel Info situs; tab tanpa
+            // webview hidup (beranda/tidur/crash belum
+            // pulih) tidak diklaim terenkripsi.
+            let security = match active_tab {
+                Some(tab) if tab.view.is_some() => address_security_icon(
+                    classify_site_security(
+                        &tab.url,
+                        self.cert_error_for(tab.id, &tab.url),
+                    ),
+                )
+                .to_string(),
+                _ => "none".to_string(),
+            };
             let snap = Snap {
                 tabs: tampil
                     .iter()
@@ -10924,7 +10938,9 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
                     })
                     .collect(),
                 active: active_tampil,
+                active_id: active_tab.map(|t| t.id).unwrap_or(0),
                 url: active_tab.map(|t| display_url_with(&t.url, self.store.settings.always_punycode)).unwrap_or_default(),
+                security,
                 ram_mb: self.ram,
                 ram_limit_mb: self.store.settings.memory_limit_mb,
                 dark: self.store.settings.dark,

@@ -114,7 +114,9 @@ benchmark.
   surfaces or copied, deceptive user names (`bank.example@real-host`)
   get a persistent real-host marker, and internationalized hosts are
   stored as canonical punycode with a conservative Unicode display
-  guard.
+  guard. A lock icon marks HTTPS without a host certificate error;
+  HTTP and certificate problems get a warning icon instead, and
+  clicking either opens site info.
 
 ## How it works
 
