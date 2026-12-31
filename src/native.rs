@@ -649,23 +649,87 @@ fn edit_rect(w: i32, scale: f64, warning: &str, security: &str) -> RECT {
     }
 }
 
-fn tab_rects(w: i32, n: usize, scale: f64) -> Vec<RECT> {
-    if n == 0 {
-        return Vec::new();
-    }
-    let avail = (w - s(scale, 56)).max(s(scale, 28));
-    // Tab menyusut di bawah 90px saat banyak: strip tidak
-    // meluap keluar layar dan tombol + tetap terjangkau.
+/// Lebar tab minimum di strip; di bawah ini tab tidak
+/// lagi menyusut, melainkan masuk overflow. Tab selebar
+/// ini hanya memuat favicon di tengah: judul dan tombol
+/// × disembunyikan (zona klik × selebar 26px akan
+/// menelan hampir seluruh tab, klik buat mengaktifkan
+/// malah menutup tab).
+const TAB_MIN_W: i32 = 28;
+/// Tab lebih sempit dari ini tampil favicon saja.
+const TAB_NARROW_W: i32 = 64;
+
+/// Tata letak strip tab satu sumber buat lukisan dan
+/// klik: tab yang tampil (mulai indeks `start` di
+/// snapshot), tombol overflow `»N` bila ada tab yang
+/// tidak muat, dan tombol tab baru. Semuanya selalu di
+/// dalam jendela; tab aktif selalu tampil.
+struct TabStrip {
+    start: usize,
+    rects: Vec<RECT>,
+    hidden: usize,
+    overflow: Option<RECT>,
+    new_tab: RECT,
+}
+
+fn tab_strip(w: i32, n: usize, active: usize, scale: f64) -> TabStrip {
+    let top = s(scale, 6);
+    let bottom = s(scale, 40);
+    let new_w = s(scale, 38);
     let gap = if n > 8 { s(scale, 2) } else { s(scale, 4) };
-    let tw = ((avail - gap * (n as i32 - 1)) / n as i32).clamp(s(scale, 28), s(scale, 210));
-    (0..n)
+    // Ruang tab: sesudah margin kiri 8, sebelum celah 4,
+    // tombol +, dan margin kanan 2 (anggaran yang sama
+    // dengan strip lama, jadi jumlah tab yang muat tidak
+    // berkurang gara-gara overflow).
+    let avail = w - s(scale, 8) - s(scale, 4) - new_w - s(scale, 2);
+    let fits = hampa::logic::tab_strip_capacity(avail, gap, s(scale, TAB_MIN_W)) >= n;
+    let (start, shown, hidden, overflow_w) = if fits {
+        (0, n, 0, 0)
+    } else {
+        // Tombol overflow memakan ruang sendiri selebar
+        // labelnya (» + jumlah tersembunyi, maks 4 digit
+        // yang digambar), kapasitas dihitung ulang.
+        let digits = n.to_string().len().min(4) as i32;
+        let ow = s(scale, 26 + digits * 8);
+        let cap = hampa::logic::tab_strip_capacity(
+            avail - ow - gap,
+            gap,
+            s(scale, TAB_MIN_W),
+        )
+        .max(1);
+        let (start, end) = hampa::logic::tab_strip_window(n, active, cap);
+        (start, end - start, n - (end - start), ow)
+    };
+    let tab_avail = avail - if hidden > 0 { overflow_w + gap } else { 0 };
+    let tw = if shown == 0 {
+        0
+    } else {
+        ((tab_avail - gap * (shown as i32 - 1)) / shown as i32)
+            .clamp(1, s(scale, 210))
+    };
+    let rects: Vec<RECT> = (0..shown)
         .map(|i| RECT {
             left: s(scale, 8) + i as i32 * (tw + gap),
-            top: s(scale, 6),
+            top,
             right: s(scale, 8) + i as i32 * (tw + gap) + tw,
-            bottom: s(scale, 40),
+            bottom,
         })
-        .collect()
+        .collect();
+    let after_tabs = rects.last().map(|r| r.right).unwrap_or(s(scale, 8));
+    let overflow = (hidden > 0).then(|| RECT {
+        left: after_tabs + gap,
+        top,
+        right: after_tabs + gap + overflow_w,
+        bottom,
+    });
+    let new_left = overflow.map(|r| r.right).unwrap_or(after_tabs) + s(scale, 4);
+    TabStrip {
+        start,
+        rects,
+        hidden,
+        overflow,
+        new_tab: RECT { left: new_left, top, right: new_left + new_w, bottom },
+    }
 }
 
 const SHORTCUTS: &[(&str, &str, &str)] = &[
@@ -976,9 +1040,18 @@ unsafe fn paint(hwnd: HWND, sh: &Shared) {
     fill(mem, &client, p.bg);
     SelectObject(mem, sh.font as _);
 
-    // tab bar
-    let tabs = tab_rects(w, snap.tabs.len(), scale);
-    for (i, (tab, r)) in snap.tabs.iter().zip(tabs.iter()).enumerate() {
+    // tab bar: hanya jendela tab yang muat digambar,
+    // sisanya di balik tombol overflow »N (panel cari
+    // tab), tombol + selalu di dalam jendela.
+    let strip = tab_strip(w, snap.tabs.len(), snap.active, scale);
+    for (i, (tab, r)) in snap
+        .tabs
+        .iter()
+        .enumerate()
+        .skip(strip.start)
+        .zip(strip.rects.iter())
+        .map(|((i, tab), r)| (i, (tab, r)))
+    {
         let hovered = in_rect(r, sh.hover.0, sh.hover.1);
         // Tab aktif harus terbaca sekilas: isian lebih terang
         // dan garis aksen, tab lain menyatu latar. Sebelumnya
@@ -1035,12 +1108,25 @@ unsafe fn paint(hwnd: HWND, sh: &Shared) {
         // Slot favicon 16px di kiri judul, judul geser. Label
         // grup terlipat selalu penanda netral: ikon anggota
         // pertama menyesatkan buat label banyak tab. Tab
-        // sempit minimum 90px tetap muat ikon + judul.
-        let icon = RECT {
-            left: r.left + s(scale, 10),
-            top: (r.top + r.bottom) / 2 - s(scale, 8),
-            right: r.left + s(scale, 26),
-            bottom: (r.top + r.bottom) / 2 + s(scale, 8),
+        // sempit (< TAB_NARROW_W) favicon saja di tengah:
+        // judul tidak muat dan × akan menelan tabnya.
+        let narrow = r.right - r.left < s(scale, TAB_NARROW_W);
+        let icon = if narrow {
+            let half = s(scale, 8).min((r.right - r.left) / 2).max(1);
+            let cx = (r.left + r.right) / 2;
+            RECT {
+                left: cx - half,
+                top: (r.top + r.bottom) / 2 - s(scale, 8),
+                right: cx + half,
+                bottom: (r.top + r.bottom) / 2 + s(scale, 8),
+            }
+        } else {
+            RECT {
+                left: r.left + s(scale, 10),
+                top: (r.top + r.bottom) / 2 - s(scale, 8),
+                right: r.left + s(scale, 26),
+                bottom: (r.top + r.bottom) / 2 + s(scale, 8),
+            }
         };
         match (&tab.favicon, tab.collapsed_count) {
             (Some(pixels), None) => draw_favicon(mem, &icon, pixels),
@@ -1054,31 +1140,39 @@ unsafe fn paint(hwnd: HWND, sh: &Shared) {
                 text(mem, &icon, &letter, p.muted, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
             }
         }
-        // tab ter-pin tidak bisa ditutup: tidak ada tombol ×
-        let tr = RECT {
-            left: icon.right + s(scale, 6),
-            right: r.right
-                - if tab.pinned || tab.collapsed_count.is_some() {
-                    s(scale, 10)
-                } else {
-                    s(scale, 26)
-                },
-            ..*r
-        };
-        text(mem, &tr, &label, color, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-        if !tab.pinned && tab.collapsed_count.is_none() {
-            let xr = RECT { left: r.right - s(scale, 26), ..*r };
-            text(mem, &xr, "×", p.muted, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
+        if !narrow {
+            // tab ter-pin tidak bisa ditutup: tidak ada tombol ×
+            let tr = RECT {
+                left: icon.right + s(scale, 6),
+                right: r.right
+                    - if tab.pinned || tab.collapsed_count.is_some() {
+                        s(scale, 10)
+                    } else {
+                        s(scale, 26)
+                    },
+                ..*r
+            };
+            text(mem, &tr, &label, color, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+            if !tab.pinned && tab.collapsed_count.is_none() {
+                let xr = RECT { left: r.right - s(scale, 26), ..*r };
+                text(mem, &xr, "×", p.muted, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
+            }
         }
     }
-    if let Some(last) = tabs.last() {
-        let nr = RECT {
-            left: last.right + s(scale, 4),
-            top: s(scale, 6),
-            right: last.right + s(scale, 42),
-            bottom: s(scale, 40),
-        };
-        text(mem, &nr, "+", p.fg, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
+    if let Some(ov) = strip.overflow {
+        if in_rect(&ov, sh.hover.0, sh.hover.1) {
+            round_card(mem, &ov, p.field, p.line);
+        }
+        text(
+            mem,
+            &ov,
+            &format!("»{}", strip.hidden),
+            p.fg,
+            DT_SINGLELINE | DT_VCENTER | DT_CENTER,
+        );
+    }
+    if !snap.tabs.is_empty() {
+        text(mem, &strip.new_tab, "+", p.fg, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
     }
 
     // toolbar
@@ -2663,16 +2757,20 @@ unsafe fn on_click(hwnd: HWND, x: i32, y: i32) {
     }
 
     if y < s(scale, 40) {
-        let tabs = tab_rects(w, snap.tabs.len(), scale);
-        for (i, r) in tabs.iter().enumerate() {
+        let strip = tab_strip(w, snap.tabs.len(), snap.active, scale);
+        for (i, r) in strip.rects.iter().enumerate() {
             if in_rect(r, x, y) {
                 // Snap hanya tab terlihat; aksi memakai indeks
                 // tab asli. Label grup terlipat tidak punya x,
-                // kliknya membuka lipatan lewat Activate.
-                let real = snap.tabs[i].real_index;
-                if x >= r.right - s(scale, 26)
-                    && !snap.tabs[i].pinned
-                    && snap.tabs[i].collapsed_count.is_none()
+                // kliknya membuka lipatan lewat Activate. Tab
+                // sempit tidak menggambar ×, jadi seluruh
+                // tabnya zona aktifkan, bukan zona tutup.
+                let tab = &snap.tabs[strip.start + i];
+                let real = tab.real_index;
+                if r.right - r.left >= s(scale, TAB_NARROW_W)
+                    && x >= r.right - s(scale, 26)
+                    && !tab.pinned
+                    && tab.collapsed_count.is_none()
                 {
                     push_action(Action::Close(real));
                 } else {
@@ -2681,11 +2779,17 @@ unsafe fn on_click(hwnd: HWND, x: i32, y: i32) {
                 return;
             }
         }
-        if let Some(last) = tabs.last() {
-            let nr = RECT { left: last.right + s(scale, 4), top: s(scale, 6), right: last.right + s(scale, 42), bottom: s(scale, 40) };
-            if in_rect(&nr, x, y) {
-                push_action(Action::NewTab);
+        // Overflow membuka panel cari tab yang sudah ada:
+        // daftar semua tab sejenis tab aktif, klik baris
+        // mengaktifkan tab tersembunyi itu.
+        if let Some(ov) = strip.overflow {
+            if in_rect(&ov, x, y) {
+                push_action(Action::Shortcut("tabSearch".into()));
+                return;
             }
+        }
+        if !snap.tabs.is_empty() && in_rect(&strip.new_tab, x, y) {
+            push_action(Action::NewTab);
         }
         return;
     }

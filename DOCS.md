@@ -53,7 +53,10 @@ design, not a current benchmark.
 
 - Tabs: pinned tabs, named groups with collapse, duplicate, reopen
   closed tab/group, session restore with background tabs asleep,
-  per-site zoom, tab mute, find in page.
+  per-site zoom, tab mute, find in page. When tabs no longer fit,
+  the strip keeps the active tab visible and puts the rest behind
+  an overflow button that opens the open-tabs search; narrow tabs
+  show their favicon only.
 - Private tabs (Ctrl+Shift+N, no history) and disposable tabs
   (Ctrl+Shift+E: isolated data folder deleted on close, auto-close
   timer). Links opened from a private or disposable tab stay in that

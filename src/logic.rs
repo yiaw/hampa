@@ -6981,6 +6981,39 @@ pub fn visible_tab_indices(
     tampil
 }
 
+/// Berapa tab selebar minimum `min_w` yang muat di ruang
+/// `avail` dengan celah `gap` antar tab. Nol hanya bila
+/// ruangnya habis; ruang sempit tetap menampung satu tab
+/// supaya tab aktif tidak pernah hilang dari strip.
+pub fn tab_strip_capacity(avail: i32, gap: i32, min_w: i32) -> usize {
+    if avail <= 0 || min_w <= 0 {
+        return 0;
+    }
+    (((avail + gap.max(0)) / (min_w + gap.max(0))).max(1)) as usize
+}
+
+/// Jendela tab yang tampil di strip saat tab lebih banyak
+/// dari kapasitas: rentang `[start, end)` selebar kapasitas
+/// yang selalu memuat tab aktif, digeser seperlunya saja
+/// (tab aktif di tengah selama masih ada tab di dua sisi,
+/// menempel tepi di awal/akhir daftar). Tab di luar
+/// jendela tidak digambar dan tidak bisa diklik dari strip;
+/// mereka tetap terjangkau lewat panel cari tab dan
+/// Ctrl+Tab. Nol proses atau renderer baru.
+pub fn tab_strip_window(count: usize, active: usize, capacity: usize) -> (usize, usize) {
+    if count == 0 || capacity == 0 {
+        return (0, 0);
+    }
+    if count <= capacity {
+        return (0, count);
+    }
+    let active = active.min(count - 1);
+    let start = active
+        .saturating_sub(capacity / 2)
+        .min(count - capacity);
+    (start, start + capacity)
+}
+
 /// Jumlah anggota grup bernama itu, buat label grup terlipat.
 pub fn group_member_count(groups: &[Option<String>], nama: &str) -> usize {
     groups.iter().filter(|g| g.as_deref() == Some(nama)).count()
@@ -18754,6 +18787,36 @@ mod tests {
         assert_eq!(next_visible_index(&[], &lipat, 0, 1), None);
     }
 
+
+    #[test]
+    fn strip_tab_overflow_kapasitas_dan_jendela() {
+        // ruang 1224, celah 2, lebar minimum 28: 40 tab
+        // muat persis (40*28 + 39*2 = 1198), tab ke-41
+        // tidak lagi muat tanpa meluap keluar jendela
+        assert_eq!(tab_strip_capacity(1224, 2, 28), 40);
+        assert_eq!(tab_strip_capacity(1198, 2, 28), 40);
+        assert_eq!(tab_strip_capacity(1197, 2, 28), 39);
+        // ruang sempit tetap satu tab, ruang habis nol
+        assert_eq!(tab_strip_capacity(10, 2, 28), 1);
+        assert_eq!(tab_strip_capacity(0, 2, 28), 0);
+        assert_eq!(tab_strip_capacity(-50, 2, 28), 0);
+        // semua muat: jendela utuh, aktif di mana pun
+        assert_eq!(tab_strip_window(5, 4, 40), (0, 5));
+        assert_eq!(tab_strip_window(40, 39, 40), (0, 40));
+        assert_eq!(tab_strip_window(0, 0, 40), (0, 0));
+        assert_eq!(tab_strip_window(5, 0, 0), (0, 0));
+        // meluap: aktif selalu di dalam jendela selebar
+        // kapasitas, awal daftar menempel kiri, akhir
+        // daftar menempel kanan, tengah di tengah
+        assert_eq!(tab_strip_window(50, 0, 40), (0, 40));
+        assert_eq!(tab_strip_window(50, 5, 40), (0, 40));
+        assert_eq!(tab_strip_window(50, 25, 40), (5, 45));
+        assert_eq!(tab_strip_window(50, 49, 40), (10, 50));
+        // indeks aktif rusak dijepit ke tab terakhir
+        assert_eq!(tab_strip_window(50, 999, 40), (10, 50));
+        // kapasitas satu: yang tampil tab aktif saja
+        assert_eq!(tab_strip_window(50, 17, 1), (17, 18));
+    }
 
     #[test]
     fn geser_tab_aturan() {
