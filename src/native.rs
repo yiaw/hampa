@@ -7,7 +7,7 @@ use std::cell::RefCell;
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use windows_sys::Win32::Foundation::{
-    COLORREF, GlobalFree, HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM,
+    COLORREF, GlobalFree, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::DataExchange::{
@@ -22,11 +22,16 @@ use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
 use windows_sys::Win32::System::SystemInformation::GetLocalTime;
 use windows_sys::Win32::UI::Controls::{DRAWITEMSTRUCT, ODS_SELECTED};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetFocus, GetKeyState, SetFocus, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+    GetFocus, GetKeyState, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL,
+    VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 pub const CHROME_H: i32 = 88;
+
+/// WM_MOUSELEAVE tidak diekspor windows-sys di fitur yang
+/// aktif; nilai Win32-nya tetap 0x02A3.
+const WM_MOUSELEAVE: u32 = 0x02A3;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Panel {
@@ -678,6 +683,15 @@ fn shortcut_rects(w: i32, h: i32, scale: f64) -> Vec<RECT> {
         .collect()
 }
 
+/// Indeks shortcut beranda di bawah titik, buat hover
+/// highlight + kursor tangan. Satu sumber rect yang sama
+/// dengan lukisan dan klik, jadi tidak bisa meleset.
+fn shortcut_index_at(w: i32, h: i32, scale: f64, x: i32, y: i32) -> Option<usize> {
+    shortcut_rects(w, h, scale)
+        .iter()
+        .position(|r| in_rect(r, x, y))
+}
+
 fn panel_row_rects(w: i32, h: i32, n: usize, scale: f64, import_row: bool) -> Vec<RECT> {
     let top = CHROME_H + s(scale, 64) + if import_row { s(scale, 44) } else { 0 };
     (0..n)
@@ -792,8 +806,11 @@ fn clock_text(lang_en: bool) -> String {
         let months_id = ["Januari", "Februari", "Maret", "April", "Mei", "Juni", "Juli", "Agustus", "September", "Oktober", "November", "Desember"];
         let months_en = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
         let (days, months) = if lang_en { (days_en, months_en) } else { (days_id, months_id) };
+        // Pemisah garis tegak, bukan titik tengah: glyph
+        // titik tengah di font kecil terbaca koma menempel
+        // jam ("1,1:09" padahal 11:09).
         format!(
-            "{} {} {} · {:02}:{:02}",
+            "{} {} {} | {:02}:{:02}",
             days[(t.wDayOfWeek as usize) % 7],
             t.wDay,
             months[((t.wMonth.max(1) - 1) as usize) % 12],
@@ -1123,6 +1140,11 @@ unsafe fn paint_home(hdc: HDC, w: i32, h: i32, sh: &Shared, p: &Palette) {
     let cw = s(scale, 760).min(w - s(scale, 48));
     let x0 = (w - cw) / 2;
     let y0 = CHROME_H + s(scale, 56);
+    // Bersihkan bintang di belakang kepala beranda: satu
+    // bintang deterministik jatuh persis di antara dua
+    // angka jam, terbaca koma ("1,1:09" padahal 11:09).
+    let header = RECT { left: x0, top: y0, right: x0 + cw, bottom: y0 + s(scale, 78) };
+    fill(hdc, &header, p.bg);
     SelectObject(hdc, sh.font_big as _);
     let title_r = RECT { left: x0, top: y0, right: x0 + s(scale, 300), bottom: y0 + s(scale, 44) };
     text(hdc, &title_r, "Hampa", p.fg, DT_SINGLELINE | DT_VCENTER);
@@ -1198,7 +1220,15 @@ unsafe fn paint_home(hdc: HDC, w: i32, h: i32, sh: &Shared, p: &Palette) {
 
     let rects = shortcut_rects(w, h, scale);
     for ((name, _, icon), r) in SHORTCUTS.iter().zip(rects.iter()) {
-        round_card(hdc, r, p.bg2, p.line);
+        // Hover shortcut: isian lebih terang + garis aksen,
+        // sama bahasa visualnya dengan tab/toolbar, supaya
+        // kartu terasa bisa diklik sebelum kursor tangan.
+        let hovered = in_rect(r, sh.hover.0, sh.hover.1);
+        if hovered {
+            round_card(hdc, r, p.field, p.accent);
+        } else {
+            round_card(hdc, r, p.bg2, p.line);
+        }
         // Inisial dalam kotak ikon dan nama di sampingnya
         // tengah tegak: kartu tidak lagi terasa kosong dengan
         // huruf kecil melayang di pojok atas.
@@ -2809,22 +2839,37 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         WM_MOUSEMOVE => {
             let x = (lparam & 0xffff) as i16 as i32;
             let y = ((lparam >> 16) & 0xffff) as i16 as i32;
-            let changed = SHARED.with(|cell| {
+            // Minta WM_MOUSELEAVE supaya hover tidak tertinggal
+            // menyala sesudah kursor keluar jendela.
+            let mut tme: TRACKMOUSEEVENT = std::mem::zeroed();
+            tme.cbSize = std::mem::size_of::<TRACKMOUSEEVENT>() as u32;
+            tme.dwFlags = TME_LEAVE;
+            tme.hwndTrack = hwnd;
+            TrackMouseEvent(&mut tme);
+            let mut client: RECT = std::mem::zeroed();
+            GetClientRect(hwnd, &mut client);
+            let (chrome_changed, shortcut_changed, scale) = SHARED.with(|cell| {
                 cell.borrow_mut().as_mut().map(|sh| {
-                    let c = sh.hover != (x, y) && y < s(sh.snap.scale, CHROME_H);
+                    let scale = sh.snap.scale;
+                    let chrome = sh.hover != (x, y)
+                        && (y < s(scale, CHROME_H) || sh.hover.1 < s(scale, CHROME_H));
+                    // Hover shortcut beranda: repaint hanya saat
+                    // kartu di bawah kursor berganti, bukan tiap
+                    // piksel gerak.
+                    let shortcut = if sh.snap.home_active && sh.snap.panel == Panel::None {
+                        shortcut_index_at(client.right, client.bottom, scale, sh.hover.0, sh.hover.1)
+                            != shortcut_index_at(client.right, client.bottom, scale, x, y)
+                    } else {
+                        false
+                    };
                     sh.hover = (x, y);
-                    c
-                }).unwrap_or(false)
+                    (chrome, shortcut, scale)
+                }).unwrap_or((false, false, 1.0))
             });
-            if changed {
+            if chrome_changed {
                 // Hover hanya mengubah strip chrome; invalidate
                 // penuh menimpa area WebView2 dan kursor link
                 // berkedip.
-                let mut client: RECT = std::mem::zeroed();
-                GetClientRect(hwnd, &mut client);
-                let scale = SHARED.with(|cell| {
-                    cell.borrow().as_ref().map(|sh| sh.snap.scale).unwrap_or(1.0)
-                });
                 let strip = RECT {
                     left: 0,
                     top: 0,
@@ -2833,7 +2878,83 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 };
                 InvalidateRect(hwnd, &strip, 0);
             }
+            // Kursor tangan juga dipasang di jalur gerak ini,
+            // tidak hanya menunggu WM_SETCURSOR dari sistem.
+            let over_shortcut = SHARED.with(|cell| {
+                cell.borrow().as_ref().map(|sh| {
+                    sh.snap.home_active
+                        && sh.snap.panel == Panel::None
+                        && shortcut_index_at(client.right, client.bottom, scale, x, y).is_some()
+                }).unwrap_or(false)
+            });
+            if over_shortcut {
+                SetCursor(LoadCursorW(std::ptr::null_mut(), IDC_HAND));
+            }
+            if shortcut_changed {
+                // Beranda native tidak ditimpa WebView2, jadi
+                // invalidate area shortcut aman dan perlu:
+                // sebelumnya hover di bawah chrome tidak pernah
+                // repaint, kartu tidak pernah menyala.
+                for r in shortcut_rects(client.right, client.bottom, scale) {
+                    InvalidateRect(hwnd, &r, 0);
+                }
+            }
             0
+        }
+        WM_MOUSELEAVE => {
+            // Leave bisa datang palsu saat pesan mouse sintetis
+            // masuk sementara kursor fisik di sesi lain; kalau
+            // kursor masih di dalam client, hover jangan mati.
+            let mut pt: POINT = std::mem::zeroed();
+            let mut client: RECT = std::mem::zeroed();
+            GetClientRect(hwnd, &mut client);
+            if GetCursorPos(&mut pt) != 0
+                && ScreenToClient(hwnd, &mut pt) != 0
+                && pt.x >= 0
+                && pt.y >= 0
+                && pt.x < client.right
+                && pt.y < client.bottom
+            {
+                return 0;
+            }
+            SHARED.with(|cell| {
+                if let Some(sh) = cell.borrow_mut().as_mut() {
+                    sh.hover = (-1, -1);
+                }
+            });
+            InvalidateRect(hwnd, std::ptr::null(), 0);
+            0
+        }
+        WM_SETCURSOR => {
+            // Kursor tangan di atas shortcut beranda, panah di
+            // tempat lain. Area web tidak lewat sini karena
+            // WebView2 anak yang memegang kursornya sendiri.
+            if (lparam & 0xffff) as u32 == HTCLIENT {
+                let mut pt: POINT = std::mem::zeroed();
+                if GetCursorPos(&mut pt) != 0 && ScreenToClient(hwnd, &mut pt) != 0 {
+                    let mut client: RECT = std::mem::zeroed();
+                    GetClientRect(hwnd, &mut client);
+                    let over_shortcut = SHARED.with(|cell| {
+                        cell.borrow().as_ref().map(|sh| {
+                            sh.snap.home_active
+                                && sh.snap.panel == Panel::None
+                                && shortcut_index_at(
+                                    client.right,
+                                    client.bottom,
+                                    sh.snap.scale,
+                                    pt.x,
+                                    pt.y,
+                                )
+                                .is_some()
+                        }).unwrap_or(false)
+                    });
+                    if over_shortcut {
+                        SetCursor(LoadCursorW(std::ptr::null_mut(), IDC_HAND));
+                        return 1;
+                    }
+                }
+            }
+            CallWindowProcW(std::mem::transmute(old), hwnd, msg, wparam, lparam)
         }
         WM_MOUSEWHEEL => {
             let delta = ((wparam >> 16) & 0xffff) as i16 as i32;
