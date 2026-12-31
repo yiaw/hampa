@@ -54,7 +54,8 @@ cargo build --release
 Tabs with groups and session restore, private and disposable tabs,
 bookmarks and history, ad and tracker blocking, popup and popunder
 defense, crash recovery, reader mode, picture-in-picture, downloads,
-unpacked-folder extensions, and Indonesian and English UI.
+unpacked-folder extensions, and Indonesian and English UI. Reader
+mode can save the article as a plain-text file for offline reading.
 
 Full feature list, how it works, measurements, and limitations:
 [DOCS.md](DOCS.md).

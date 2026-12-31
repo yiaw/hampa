@@ -12098,6 +12098,406 @@ pub fn reader_image_label_count(text: &str, count: usize, en: bool) -> String {
     }
 }
 
+/// Batas ukuran berkas teks artikel mode baca. Blok
+/// ekstraksi sendiri sudah dibatasi host (total huruf,
+/// jumlah tautan, panjang alamat), jadi batas ini hanya
+/// pagar terakhir: isi di atasnya dipotong di batas
+/// karakter dengan penanda terpotong yang jujur, bukan
+/// ditulis setengah diam-diam (Sigyn).
+pub const READER_TEXT_MAX_BYTES: usize = 4 * 1024 * 1024;
+
+/// Baris tanggal simpan kepala berkas teks artikel,
+/// waktu lokal pemanggil (komponen GetLocalTime di
+/// main), bahasa ikut sakelar UI. Bulan di luar 1-12
+/// jatuh ke bentuk angka ISO apa adanya, tidak dikarang
+/// jadi nama bulan.
+pub fn reader_saved_label(
+    year: u32,
+    month: u32,
+    day: u32,
+    hour: u32,
+    minute: u32,
+    en: bool,
+) -> String {
+    const BULAN: [&str; 12] = [
+        "Januari", "Februari", "Maret", "April", "Mei", "Juni", "Juli",
+        "Agustus", "September", "Oktober", "November", "Desember",
+    ];
+    const MONTHS: [&str; 12] = [
+        "January", "February", "March", "April", "May", "June", "July",
+        "August", "September", "October", "November", "December",
+    ];
+    let prefix = if en { "Saved" } else { "Disimpan" };
+    match (1..=12).contains(&month) {
+        true if en => format!(
+            "{prefix}: {day} {} {year}, {hour:02}:{minute:02}",
+            MONTHS[(month - 1) as usize]
+        ),
+        true => format!(
+            "{prefix}: {day} {} {year}, {hour:02}.{minute:02}",
+            BULAN[(month - 1) as usize]
+        ),
+        false => format!(
+            "{prefix}: {year:04}-{month:02}-{day:02} {hour:02}:{minute:02}"
+        ),
+    }
+}
+
+/// Nama berkas awal dialog simpan artikel teks: judul
+/// disanitasi pola nama PDF (karakter terlarang Windows
+/// dan kontrol jadi spasi, spasi dirapikan, nama
+/// cadangan Windows diberi garis bawah, panjang
+/// dibatasi), akhiran .txt judul tidak digandakan, dan
+/// judul kosong/simbol saja/berupa URL penuh jatuh ke
+/// nama cadangan bahasa UI. Host tidak dipakai jadi
+/// nama, jadi alamat asal tidak bocor lewat nama
+/// berkas di luar isi yang memang dipilih user buat
+/// disimpan (Bixia). Ekstensi .txt selalu tepat sekali.
+pub fn reader_text_file_name(title: &str, en: bool) -> String {
+    let title = title.trim();
+    let mut stem = if title.contains("://") {
+        String::new()
+    } else {
+        pdf_sanitize_stem(title)
+    };
+    while stem.len() > 4
+        && stem
+            .get(stem.len() - 4..)
+            .map_or(false, |tail| tail.eq_ignore_ascii_case(".txt"))
+    {
+        stem.truncate(stem.len() - 4);
+        stem = stem.trim().trim_matches('.').trim().to_string();
+    }
+    if stem.is_empty() || !stem.chars().any(|c| c.is_alphanumeric()) {
+        stem = if en { "article" } else { "artikel" }.to_string();
+    }
+    format!("{stem}.txt")
+}
+
+/// Paksa ekstensi .txt pada path pilihan dialog, pola
+/// pdf_force_extension: sudah .txt tetap, ekstensi lain
+/// diganti, tanpa ekstensi ditambah.
+pub fn reader_text_force_extension(path: &str) -> String {
+    force_extension(path, "txt")
+}
+
+/// Isi berkas teks artikel mode baca dari blok yang
+/// sudah ada di memori panel: nol proses, renderer, dan
+/// fetch baru (Sigyn). Urutannya judul, baris sumber,
+/// baris tanggal simpan, garis pemisah, lalu isi blok
+/// berurutan dokumen termasuk isi lipatan yang sedang
+/// tertutup di panel, karena yang disimpan artikelnya,
+/// bukan potret keadaan panel (Fengbo). Tautan adalah
+/// blok tersendiri di struktur mode baca, jadi teksnya
+/// tampil di posisinya berpenanda nomor dan alamat
+/// penuhnya dikumpul di daftar Tautan/Links di akhir,
+/// alamat sama satu nomor saja; URL penuh tidak pernah
+/// disisipkan di tengah kalimat (Daikoku). Catatan kaki
+/// berpasangan dikumpul di akhir seperti panel, penanda
+/// tanpa isi dilewati, catatan tanpa penanda tetap di
+/// posisinya. Label penanda gambar/media/sematan/
+/// grafis/rumus/kontak/catatan samping memakai label UI
+/// panel yang sama, jadi isi halaman tidak bisa
+/// menyamar jadi label sistem. None bila tidak ada isi
+/// artikel sama sekali: berkas kosong tidak dibuat
+/// (Idun).
+pub fn reader_article_text(
+    doc: &ReaderDoc,
+    source_url: &str,
+    saved_label: &str,
+    en: bool,
+) -> Option<String> {
+    reader_article_text_capped(
+        doc,
+        source_url,
+        saved_label,
+        en,
+        READER_TEXT_MAX_BYTES,
+    )
+}
+
+fn reader_article_text_capped(
+    doc: &ReaderDoc,
+    source_url: &str,
+    saved_label: &str,
+    en: bool,
+    max_bytes: usize,
+) -> Option<String> {
+    let notes = reader_notes(doc);
+    let mut in_notes = vec![false; doc.blocks.len()];
+    for note in &notes {
+        in_notes[note.note_block_index] = true;
+        let mut j = note.note_block_index + 1;
+        while j < doc.blocks.len() && doc.blocks[j].kind == "a" {
+            in_notes[j] = true;
+            j += 1;
+        }
+    }
+    let mut links: Vec<String> = Vec::new();
+    let link_number = |url: &str, links: &mut Vec<String>| -> usize {
+        match links.iter().position(|u| u == url) {
+            Some(pos) => pos + 1,
+            None => {
+                links.push(url.to_string());
+                links.len()
+            }
+        }
+    };
+    let mut paragraphs: Vec<String> = Vec::new();
+    let mut has_content = false;
+    for (i, b) in doc.blocks.iter().enumerate() {
+        if in_notes[i] {
+            continue;
+        }
+        // Judul yang sama persis dengan blok pertama
+        // sudah jadi kepala berkas, tidak diulang.
+        if i == 0 && !doc.title.is_empty() && b.text == doc.title {
+            continue;
+        }
+        let text = b.text.trim();
+        let paragraph = match b.kind.as_str() {
+            "a" => {
+                if b.url.is_empty() {
+                    continue;
+                }
+                let n = link_number(&b.url, &mut links);
+                if text.is_empty() {
+                    format!("[{n}]")
+                } else {
+                    format!("{text} [{n}]")
+                }
+            }
+            "fnref" => {
+                let Some(note) = notes
+                    .iter()
+                    .find(|n| n.ref_block_indices.contains(&i))
+                else {
+                    continue;
+                };
+                if en {
+                    format!("[Note {}]", note.number)
+                } else {
+                    format!("[Catatan {}]", note.number)
+                }
+            }
+            "hr" => "- - -".to_string(),
+            "li" if !text.is_empty() => format!("- {text}"),
+            "blockquote" if !text.is_empty() => text
+                .lines()
+                .map(|line| format!("> {line}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            "qcite" if !text.is_empty() => {
+                // Atribusi menempel ke kutipan sebelumnya
+                // tanpa baris kosong, seperti panel.
+                let label = reader_quote_cite_label(text, en);
+                match paragraphs.last_mut() {
+                    Some(prev) => {
+                        prev.push('\n');
+                        prev.push_str("  ");
+                        prev.push_str(&label);
+                        continue;
+                    }
+                    None => label,
+                }
+            }
+            "dd" if !text.is_empty() => format!("  {text}"),
+            "summary" => {
+                if text.is_empty() {
+                    if en { "Details" } else { "Rincian" }.to_string()
+                } else {
+                    text.to_string()
+                }
+            }
+            "address" if !text.is_empty() => format!(
+                "{}:\n{}",
+                reader_address_label(en),
+                text.lines()
+                    .map(|line| format!("  {line}"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            ),
+            "aside" if !text.is_empty() => {
+                format!("{}:\n  {text}", reader_aside_label(en))
+            }
+            "math" => {
+                if text.is_empty() {
+                    reader_math_unreadable_label(en).to_string()
+                } else {
+                    format!("{}: {text}", reader_math_label(en))
+                }
+            }
+            "video" | "audio" => {
+                let label = reader_media_placeholder_label(&b.kind, en);
+                if text.is_empty() {
+                    format!("[{label}]")
+                } else {
+                    format!("[{label}: {text}]")
+                }
+            }
+            "mediaextra" => {
+                format!("[{}]", reader_media_extra_label(b.image_count, en))
+            }
+            "embed" => {
+                let label = reader_embed_placeholder_label(en);
+                let mut parts = vec![label.to_string()];
+                if !b.embed_host.is_empty() {
+                    parts.push(b.embed_host.clone());
+                }
+                if !text.is_empty() {
+                    parts.push(text.to_string());
+                }
+                format!("[{}]", parts.join(": "))
+            }
+            "embedextra" => {
+                format!("[{}]", reader_embed_extra_label(b.image_count, en))
+            }
+            "canvas" | "svg" => {
+                let label = reader_graphic_placeholder_label(&b.kind, en);
+                if text.is_empty() {
+                    format!("[{label}]")
+                } else {
+                    format!("[{label}: {text}]")
+                }
+            }
+            "graphicextra" => {
+                format!("[{}]", reader_graphic_extra_label(b.image_count, en))
+            }
+            "img" => reader_image_label_count(text, b.image_count, en),
+            "table" => {
+                let mut lines: Vec<String> = Vec::new();
+                if !b.table_caption.trim().is_empty() {
+                    lines.push(b.table_caption.trim().to_string());
+                }
+                for row in &b.table_rows {
+                    lines.push(reader_table_row_label(row, en).0);
+                }
+                if lines.is_empty() {
+                    continue;
+                }
+                lines.join("\n")
+            }
+            _ if !text.is_empty() => text.to_string(),
+            _ => continue,
+        };
+        if !matches!(b.kind.as_str(), "a" | "fnref" | "hr") {
+            has_content = true;
+        }
+        paragraphs.push(paragraph);
+    }
+    if !has_content {
+        return None;
+    }
+    let mut out = String::new();
+    let title = doc.title.trim();
+    out.push_str(if title.is_empty() {
+        if en { "Untitled article" } else { "Artikel tanpa judul" }
+    } else {
+        title
+    });
+    out.push('\n');
+    if !source_url.trim().is_empty() {
+        // Userinfo alamat asal tidak pernah ikut ke
+        // berkas, sama seperti tautan blok a: kata sandi
+        // tertanam di URL bukan bagian artikel.
+        let (source, _) = strip_url_userinfo(source_url.trim());
+        out.push_str(if en { "Source: " } else { "Sumber: " });
+        out.push_str(&source);
+        out.push('\n');
+    }
+    if !saved_label.trim().is_empty() {
+        out.push_str(saved_label.trim());
+        out.push('\n');
+    }
+    out.push_str("----------------------------------------\n\n");
+    out.push_str(&paragraphs.join("\n\n"));
+    if doc.truncated {
+        out.push_str("\n\n");
+        out.push_str(reader_truncated_label(en));
+    }
+    if !notes.is_empty() {
+        out.push_str("\n\n");
+        out.push_str(&reader_notes_label(notes.len(), en));
+        for note in &notes {
+            let body = &doc.blocks[note.note_block_index];
+            out.push_str(&format!("\n{}. {}", note.number, body.text.trim()));
+            let mut j = note.note_block_index + 1;
+            while j < doc.blocks.len() && doc.blocks[j].kind == "a" {
+                let link = &doc.blocks[j];
+                if !link.url.is_empty() {
+                    let n = link_number(&link.url, &mut links);
+                    out.push_str(&format!("\n   {} [{n}]", link.text.trim()));
+                }
+                j += 1;
+            }
+        }
+    }
+    if !links.is_empty() {
+        out.push_str("\n\n");
+        out.push_str(if en { "Links" } else { "Tautan" });
+        for (i, url) in links.iter().enumerate() {
+            out.push_str(&format!("\n{}. {url}", i + 1));
+        }
+    }
+    out.push('\n');
+    if out.len() > max_bytes {
+        let note = format!("\n\n{}\n", reader_truncated_label(en));
+        let mut cut = max_bytes.saturating_sub(note.len());
+        while cut > 0 && !out.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        out.truncate(cut);
+        while out.ends_with(['\n', ' ']) {
+            out.pop();
+        }
+        out.push_str(&note);
+    }
+    Some(out)
+}
+
+/// Bentuk berkas akhir teks artikel: UTF-8 dengan BOM
+/// tepat satu dan akhir baris CRLF, supaya Notepad
+/// Windows membaca huruf non-ASCII dan barisnya benar.
+/// BOM yang sudah ada di awal teks tidak digandakan dan
+/// CRLF/CR lama dinormalkan dulu, jadi tidak ada
+/// CRCRLF (Eir).
+pub fn reader_text_file_content(text: &str) -> String {
+    let text = text.trim_start_matches('\u{feff}');
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let mut out = String::with_capacity(normalized.len() + 16);
+    out.push('\u{feff}');
+    for c in normalized.chars() {
+        if c == '\n' {
+            out.push_str("\r\n");
+        } else {
+            out.push(c);
+        }
+    }
+    if !out.ends_with("\r\n") {
+        out.push_str("\r\n");
+    }
+    out
+}
+
+/// Label toast jujur hasil simpan artikel teks dua
+/// bahasa, pola pdf_status_label. "saved" hanya sesudah
+/// berkas final tertulis utuh, detailnya nama berkas.
+/// Batal dialog bukan error, gagal tulis bukan sukses
+/// sebagian, dan artikel kosong tidak dibuatkan berkas
+/// (Idun).
+pub fn reader_text_status_label(en: bool, outcome: &str, detail: &str) -> String {
+    match (en, outcome) {
+        (true, "saved") => format!("Article saved: {detail}"),
+        (false, "saved") => format!("Artikel tersimpan: {detail}"),
+        (true, "cancelled") => "Saving the article was cancelled.".into(),
+        (false, "cancelled") => "Penyimpanan artikel dibatalkan.".into(),
+        (true, "empty") => "There is no article text to save yet.".into(),
+        (false, "empty") => "Belum ada teks artikel yang bisa disimpan.".into(),
+        (true, _) => "Could not save the article.".into(),
+        (false, _) => "Gagal menyimpan artikel.".into(),
+    }
+}
+
 /// Daftar isi mode baca tampil hanya bila artikel punya
 /// minimal sekian heading h2-h6 tidak kosong (Frigg): di
 /// bawah itu artikel cukup digulir langsung dan daftar isi
@@ -22634,6 +23034,221 @@ mod tests {
         for terlarang in [".open=true", ".open = true", "setAttribute('open'"] {
             assert!(!script.contains(terlarang), "{terlarang}");
         }
+    }
+
+    #[test]
+    fn mode_baca_simpan_teks_format_tautan_dan_catatan() {
+        // Kepala berkas urut judul, sumber, tanggal simpan,
+        // garis pemisah, lalu isi blok berurutan. Tautan
+        // blok tersendiri berpenanda nomor di posisinya,
+        // alamat penuhnya di daftar Tautan akhir dan
+        // alamat sama satu nomor; catatan berpasangan
+        // dikumpul di akhir, penanda tanpa isi dilewati.
+        let blok = |kind: &str, text: &str| ReaderBlock {
+            kind: kind.to_string(),
+            text: text.to_string(),
+            ..Default::default()
+        };
+        let mut tautan = blok("a", "Situs contoh");
+        tautan.url = "https://contoh.id/artikel".to_string();
+        let mut tautan_sama = blok("a", "Contoh lagi");
+        tautan_sama.url = "https://contoh.id/artikel".to_string();
+        let mut penanda = blok("fnref", "");
+        penanda.note_id = "catatan-1".to_string();
+        let mut penanda_yatim = blok("fnref", "");
+        penanda_yatim.note_id = "tidak-ada".to_string();
+        let mut isi_catatan = blok("fn", "Isi catatan kaki.");
+        isi_catatan.note_id = "catatan-1".to_string();
+        let doc = ReaderDoc {
+            title: "Judul Artikel".to_string(),
+            blocks: vec![
+                blok("h1", "Judul Artikel"),
+                blok("p", "Paragraf pertama."),
+                tautan,
+                blok("li", "Butir satu"),
+                blok("blockquote", "Kutipan penting."),
+                blok("qcite", "Penulis"),
+                penanda,
+                penanda_yatim,
+                blok("hr", ""),
+                blok("p", "Paragraf penutup."),
+                tautan_sama,
+                isi_catatan,
+            ],
+            truncated: false,
+            unavailable: ReaderUnavailable::NoArticle,
+            media_active: false,
+        };
+        let teks = reader_article_text(
+            &doc,
+            "https://contoh.id/artikel-utama",
+            &reader_saved_label(2026, 12, 31, 22, 4, false),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            teks,
+            "Judul Artikel\n\
+             Sumber: https://contoh.id/artikel-utama\n\
+             Disimpan: 31 Desember 2026, 22.04\n\
+             ----------------------------------------\n\n\
+             Paragraf pertama.\n\n\
+             Situs contoh [1]\n\n\
+             - Butir satu\n\n\
+             > Kutipan penting.\n  — Sumber: Penulis\n\n\
+             [Catatan 1]\n\n\
+             - - -\n\n\
+             Paragraf penutup.\n\n\
+             Contoh lagi [1]\n\n\
+             Catatan (1)\n\
+             1. Isi catatan kaki.\n\n\
+             Tautan\n\
+             1. https://contoh.id/artikel\n"
+        );
+        // Bahasa Inggris mengikuti sakelar yang sama.
+        let en = reader_article_text(
+            &doc,
+            "https://contoh.id/artikel-utama",
+            &reader_saved_label(2026, 12, 31, 22, 4, true),
+            true,
+        )
+        .unwrap();
+        assert!(en.contains("Source: https://contoh.id/artikel-utama\n"));
+        assert!(en.contains("Saved: 31 December 2026, 22:04\n"));
+        assert!(en.contains("[Note 1]"));
+        assert!(en.contains("\nNotes (1)\n1. Isi catatan kaki.\n"));
+        assert!(en.contains("\nLinks\n1. https://contoh.id/artikel\n"));
+        // Userinfo alamat asal tidak ikut ke berkas.
+        let beruserinfo = reader_article_text(
+            &doc,
+            "https://user:rahasia@contoh.id/artikel-utama",
+            "",
+            false,
+        )
+        .unwrap();
+        assert!(beruserinfo
+            .contains("Sumber: https://contoh.id/artikel-utama\n"));
+        assert!(!beruserinfo.contains("rahasia"));
+        // Bulan tidak sah jatuh ke bentuk angka, bukan
+        // nama bulan karangan.
+        assert_eq!(
+            reader_saved_label(2026, 13, 1, 1, 2, false),
+            "Disimpan: 2026-13-01 01:02"
+        );
+    }
+
+    #[test]
+    fn mode_baca_simpan_teks_kosong_batas_dan_bom_crlf() {
+        let blok = |kind: &str, text: &str| ReaderBlock {
+            kind: kind.to_string(),
+            text: text.to_string(),
+            ..Default::default()
+        };
+        // Artikel kosong dan artikel yang isinya hanya
+        // tautan tidak dibuatkan berkas.
+        let kosong = ReaderDoc::default();
+        assert_eq!(
+            reader_article_text(&kosong, "https://contoh.id/", "", false),
+            None
+        );
+        let mut hanya_tautan = ReaderDoc::default();
+        let mut tautan = blok("a", "Situs");
+        tautan.url = "https://contoh.id/".to_string();
+        hanya_tautan.blocks.push(tautan);
+        assert_eq!(
+            reader_article_text(&hanya_tautan, "https://contoh.id/", "", false),
+            None
+        );
+        // Batas ukuran memotong di batas karakter dengan
+        // penanda terpotong, bukan setengah diam-diam.
+        let panjang = ReaderDoc {
+            title: "Panjang".to_string(),
+            blocks: vec![blok("p", &"é".repeat(500))],
+            ..Default::default()
+        };
+        let terpotong = reader_article_text_capped(
+            &panjang,
+            "https://contoh.id/",
+            "",
+            false,
+            200,
+        )
+        .unwrap();
+        assert!(terpotong.len() <= 200);
+        assert!(terpotong.ends_with("Isi dipotong karena terlalu panjang.\n"));
+        // BOM tepat satu dan CRLF bersih buat Notepad:
+        // BOM lama tidak digandakan, CRLF lama tidak jadi
+        // CRCRLF, akhir berkas selalu satu CRLF.
+        let berkas = reader_text_file_content("\u{feff}Satu\r\nDua\rTiga");
+        assert_eq!(berkas, "\u{feff}Satu\r\nDua\r\nTiga\r\n");
+        assert_eq!(
+            berkas.as_bytes()[..3],
+            [0xEF, 0xBB, 0xBF],
+            "BOM UTF-8 di awal berkas"
+        );
+        assert!(!berkas.contains("\r\r\n"));
+        assert_eq!(
+            reader_text_file_content("Satu\n").matches('\u{feff}').count(),
+            1
+        );
+    }
+
+    #[test]
+    fn mode_baca_simpan_teks_nama_berkas_dan_status() {
+        // Karakter terlarang Windows dan kontrol jadi
+        // spasi yang dirapikan, ekstensi .txt tepat
+        // sekali, judul kosong/simbol/URL penuh jatuh ke
+        // nama cadangan bahasa UI, nama cadangan Windows
+        // diberi garis bawah.
+        assert_eq!(
+            reader_text_file_name("Judul: Artikel/Bagus? *2026*", false),
+            "Judul Artikel Bagus 2026.txt"
+        );
+        assert_eq!(
+            reader_text_file_name("Catatan.txt", false),
+            "Catatan.txt"
+        );
+        assert_eq!(reader_text_file_name("", false), "artikel.txt");
+        assert_eq!(reader_text_file_name("🎉🎉", true), "article.txt");
+        assert_eq!(
+            reader_text_file_name("https://contoh.id/?token=rahasia", false),
+            "artikel.txt"
+        );
+        assert_eq!(reader_text_file_name("CON", false), "CON_.txt");
+        assert!(reader_text_file_name(&"a".repeat(300), false)
+            .chars()
+            .count()
+            <= PDF_MAX_STEM_CHARS + 4);
+        assert_eq!(
+            reader_text_force_extension("C:\\Unduhan\\artikel"),
+            "C:\\Unduhan\\artikel.txt"
+        );
+        assert_eq!(
+            reader_text_force_extension("C:\\Unduhan\\artikel.md"),
+            "C:\\Unduhan\\artikel.txt"
+        );
+        assert_eq!(
+            reader_text_force_extension("C:\\Unduhan\\artikel.TXT"),
+            "C:\\Unduhan\\artikel.TXT"
+        );
+        // Batal bukan error, kosong jujur kosong, gagal
+        // tidak mengaku tersimpan.
+        assert_eq!(
+            reader_text_status_label(false, "saved", "artikel.txt"),
+            "Artikel tersimpan: artikel.txt"
+        );
+        assert_eq!(
+            reader_text_status_label(true, "cancelled", ""),
+            "Saving the article was cancelled."
+        );
+        assert_eq!(
+            reader_text_status_label(false, "empty", ""),
+            "Belum ada teks artikel yang bisa disimpan."
+        );
+        assert_eq!(
+            reader_text_status_label(false, "failed", ""),
+            "Gagal menyimpan artikel."
+        );
     }
 
     #[test]

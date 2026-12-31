@@ -11337,6 +11337,13 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
                 } else {
                     Vec::new()
                 },
+                // Tombol Simpan teks kepala panel mode baca
+                // hanya saat artikelnya benar-benar tampil;
+                // keadaan membaca/tidak tersedia tidak
+                // menjanjikan berkas.
+                reader_save: self.panel == Panel::Reader
+                    && !self.reader_unavailable
+                    && self.reader_doc.is_some(),
                 panel_highlight: if self.panel == Panel::Tabs {
                     tab_search_highlight_row(
                         &self.tab_search_ids,
@@ -11638,6 +11645,121 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
                     } else {
                         "Gagal mengekspor riwayat."
                     },
+                );
+            }
+        }
+        /// Klik tombol "Simpan teks" kepala panel mode
+        /// baca: artikel yang sedang tampil disimpan
+        /// sebagai berkas teks .txt lewat dialog simpan
+        /// native pola ekspor bookmark/riwayat, dari blok
+        /// yang sudah ada di memori panel saja, nol
+        /// proses/renderer/fetch baru. Nama bawaan dari
+        /// judul yang disanitasi, ekstensi .txt dipaksa
+        /// sekali, isi UTF-8 BOM + CRLF buat Notepad.
+        /// Batal dialog bukan error dan tidak menulis
+        /// apa pun, artikel kosong tidak dibuatkan
+        /// berkas, gagal tulis jujur gagal lewat tulis
+        /// atomik berkas sementara (berkas lama yang mau
+        /// ditimpa tetap utuh), sukses menyebut nama
+        /// berkasnya. Panel tetap terbuka apa pun
+        /// hasilnya; tidak ada jejak di riwayat/unduhan/
+        /// sesi/log selain berkas pilihan user sendiri,
+        /// termasuk tab privat/sekali pakai yang hanya
+        /// menyimpan atas klik eksplisit ini.
+        fn save_reader_text_dialog(&mut self) {
+            let en = self.store.settings.lang == "en";
+            if self.panel != Panel::Reader || self.reader_unavailable {
+                return;
+            }
+            let Some(doc) = &self.reader_doc else {
+                native::show_toast(
+                    self.hwnd,
+                    &reader_text_status_label(en, "empty", ""),
+                );
+                return;
+            };
+            use windows_sys::Win32::System::SystemInformation::GetLocalTime;
+            let mut now: windows_sys::Win32::Foundation::SYSTEMTIME =
+                unsafe { std::mem::zeroed() };
+            unsafe { GetLocalTime(&mut now) };
+            let saved_label = reader_saved_label(
+                now.wYear as u32,
+                now.wMonth as u32,
+                now.wDay as u32,
+                now.wHour as u32,
+                now.wMinute as u32,
+                en,
+            );
+            let Some(text) =
+                reader_article_text(doc, &self.reader_url, &saved_label, en)
+            else {
+                native::show_toast(
+                    self.hwnd,
+                    &reader_text_status_label(en, "empty", ""),
+                );
+                return;
+            };
+            let content = reader_text_file_content(&text);
+            let default_name = reader_text_file_name(&doc.title, en);
+            use std::os::windows::ffi::OsStrExt;
+            use windows_sys::Win32::UI::Controls::Dialogs::{
+                GetSaveFileNameW, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST,
+                OPENFILENAMEW,
+            };
+            let mut file = [0u16; 1024];
+            for (i, c) in default_name.encode_utf16().enumerate() {
+                file[i] = c;
+            }
+            let filter: Vec<u16> =
+                "Text\0*.txt\0\0".encode_utf16().collect();
+            let title: Vec<u16> = std::ffi::OsStr::new(if en {
+                "Save article as text"
+            } else {
+                "Simpan artikel sebagai teks"
+            })
+            .encode_wide()
+            .chain([0])
+            .collect();
+            let def_ext: Vec<u16> = "txt\0".encode_utf16().collect();
+            let chosen = unsafe {
+                let mut ofn: OPENFILENAMEW = std::mem::zeroed();
+                ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+                ofn.hwndOwner = self.hwnd as _;
+                ofn.lpstrFilter = filter.as_ptr();
+                ofn.lpstrFile = file.as_mut_ptr();
+                ofn.nMaxFile = file.len() as u32;
+                ofn.lpstrTitle = title.as_ptr();
+                ofn.lpstrDefExt = def_ext.as_ptr();
+                ofn.Flags = OFN_PATHMUSTEXIST | OFN_OVERWRITEPROMPT;
+                if GetSaveFileNameW(&mut ofn) != 0 {
+                    let end =
+                        file.iter().position(|c| *c == 0).unwrap_or(file.len());
+                    Some(String::from_utf16_lossy(&file[..end]))
+                } else {
+                    None
+                }
+            };
+            let Some(path) = chosen else {
+                native::show_toast(
+                    self.hwnd,
+                    &reader_text_status_label(en, "cancelled", ""),
+                );
+                return;
+            };
+            let path = PathBuf::from(reader_text_force_extension(&path));
+            if write_export_file(&path, &content) {
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                native::show_toast(
+                    self.hwnd,
+                    &reader_text_status_label(en, "saved", &name),
+                );
+            } else {
+                native::show_toast(
+                    self.hwnd,
+                    &reader_text_status_label(en, "failed", ""),
                 );
             }
         }
@@ -13140,6 +13262,7 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
                     native::scroll_reader_to_row(app.hwnd, 0);
                 }
             }
+            Action::ReaderSaveText => app.save_reader_text_dialog(),
             Action::ImportBookmarks => app.import_bookmarks_dialog(),
             Action::InstallExtension => app.install_extension_dialog(),
             Action::OpenExtensionsFolder => {
