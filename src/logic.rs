@@ -580,7 +580,7 @@ pub enum CrashAction {
 pub fn process_failed_action(kind_code: i32) -> CrashAction {
     match kind_code {
         0 => CrashAction::Rebuild,
-        1 => CrashAction::Reload,
+        1 | 6 => CrashAction::Reload,
         2 => CrashAction::Notify,
         _ => CrashAction::Ignore,
     }
@@ -15300,6 +15300,97 @@ pub fn nav_allowed(url: &str) -> bool {
         || url.eq_ignore_ascii_case("about:blank")
 }
 
+/// SourceChanged/HistoryChanged WebView2 boleh menggeser
+/// alamat tab hanya ke alamat yang memang boleh tampil:
+/// navigasi yang diizinkan `nav_allowed`, plus
+/// about:blank berfragment (rute hash halaman kosong).
+/// data:/file:/blob:/javascript: tidak pernah jadi alamat
+/// tab lewat event ini, walau halaman berhasil
+/// memicukannya.
+pub fn source_change_accepted(url: &str) -> bool {
+    nav_allowed(url)
+        || strip_prefix_ci(url, "about:blank#").is_some()
+}
+
+/// Jeda simpan sesi+riwayat sesudah rute SPA
+/// (pushState/hash) berubah: rute yang berganti cepat
+/// berurutan hanya rute terakhir yang dicatat sekali,
+/// bukan tiap langkah antaranya.
+pub const SOURCE_SAVE_DEBOUNCE_MS: u64 = 800;
+
+pub fn source_save_due(elapsed_ms: u64) -> bool {
+    elapsed_ms >= SOURCE_SAVE_DEBOUNCE_MS
+}
+
+/// Jendela gestur klik tautan buat keputusan jendela
+/// baru: satu klik asli hanya melisensi bukaan pertama
+/// dalam jendela pendek ini (pemanggil mengonsumsi
+/// gesturnya), bukan popunder berikutnya beberapa detik
+/// sesudahnya.
+pub const GESTURE_WINDOW_MS: u64 = 1000;
+
+pub fn gesture_link_fresh(age_ms: u64, link: bool) -> bool {
+    link && age_ms <= GESTURE_WINDOW_MS
+}
+
+/// Jenis tab baru dari Ctrl+T/tombol +: mewarisi jenis
+/// tab aktif, jadi tab baru dari privat tetap privat dan
+/// dari sekali pakai tetap sekali pakai. Ketikan di tab
+/// barunya tidak tercatat ke riwayat/sesi normal tanpa
+/// sadar. Nilai tak dikenal jatuh ke normal.
+pub fn inherited_tab_kind(active_kind: &str) -> &'static str {
+    match active_kind {
+        "private" => "private",
+        "sekali-pakai" => "sekali-pakai",
+        _ => "normal",
+    }
+}
+
+/// Alamat yang boleh masuk debug.log: maksimal
+/// skema+host. Path, query, fragment, userinfo, dan port
+/// tidak pernah ikut, jadi token di URL tab privat tidak
+/// bocor ke log plaintext. Skema tanpa host (data:,
+/// javascript:, about:) tinggal skemanya saja.
+pub fn log_safe_url(url: &str) -> String {
+    let u = url.trim();
+    if let Some(inner) = strip_prefix_ci(u, "view-source:") {
+        return format!("view-source:{}", log_safe_url(inner));
+    }
+    match u.split_once("://") {
+        Some((scheme, _)) => {
+            let scheme = scheme.to_ascii_lowercase();
+            match host_of(u) {
+                Some(host) => format!("{scheme}://{host}"),
+                None => format!("{scheme}://"),
+            }
+        }
+        None => match u.split_once(':') {
+            Some((scheme, _))
+                if !scheme.is_empty()
+                    && scheme
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')) =>
+            {
+                format!("{}:", scheme.to_ascii_lowercase())
+            }
+            _ => "(tanpa alamat)".to_string(),
+        },
+    }
+}
+
+/// Label toast navigasi tingkat atas yang ditolak
+/// (skema tidak diizinkan atau domain iklan saat adblock
+/// menyala). Tanpa URL: alamat dari tab privat bisa
+/// memuat token.
+pub fn nav_blocked_label(en: bool, adblock: bool) -> &'static str {
+    match (en, adblock) {
+        (true, true) => "Navigation blocked by ad blocking",
+        (true, false) => "Navigation blocked: unsupported scheme",
+        (false, true) => "Navigasi diblokir adblock",
+        (false, false) => "Navigasi diblokir: skema tidak didukung",
+    }
+}
+
 pub fn ipc_shortcut_allowed(action: &str) -> bool {
     matches!(
         action,
@@ -16623,9 +16714,10 @@ mod tests {
         assert_eq!(process_failed_action(1), CrashAction::Reload);
         // tidak responsif = beri tahu, jangan bunuh
         assert_eq!(process_failed_action(2), CrashAction::Notify);
-        // frame/GPU/utility/plugin/asing: host pulih
-        // sendiri, halaman utama tidak disentuh
-        for kind in [3, 4, 5, 6, 7, 8, 9, 99, -1] {
+        // GPU mati bisa bikin halaman hitam: muat ulang
+        assert_eq!(process_failed_action(6), CrashAction::Reload);
+        // frame/utility/plugin/asing: host pulih sendiri
+        for kind in [3, 4, 5, 7, 8, 9, 99, -1] {
             assert_eq!(process_failed_action(kind), CrashAction::Ignore, "{kind}");
         }
         assert_eq!(process_failed_name(0), "browser-process-exited");
@@ -25488,6 +25580,95 @@ mod tests {
         ] {
             assert!(!nav_allowed(no), "{no}");
         }
+    }
+
+    #[test]
+    fn source_change_hanya_alamat_yang_boleh_tampil() {
+        for ok in [
+            "https://github.com/yiaw/hampa/issues",
+            "https://www.youtube.com/watch?v=abc",
+            "view-source:https://contoh.id/",
+            "about:blank",
+            "about:blank#rute",
+        ] {
+            assert!(source_change_accepted(ok), "{ok}");
+        }
+        for no in [
+            "data:text/html,<h1>palsu</h1>",
+            "file:///C:/rahasia.txt",
+            "blob:https://contoh.id/x",
+            "javascript:alert(1)",
+            "about:config",
+            "hampa://beranda",
+            "",
+        ] {
+            assert!(!source_change_accepted(no), "{no}");
+        }
+        // Debounce simpan rute SPA: belum due sebelum
+        // jendelanya lewat, due sesudahnya.
+        assert!(!source_save_due(0));
+        assert!(!source_save_due(SOURCE_SAVE_DEBOUNCE_MS - 1));
+        assert!(source_save_due(SOURCE_SAVE_DEBOUNCE_MS));
+        assert!(source_save_due(60_000));
+    }
+
+    #[test]
+    fn gestur_tautan_hanya_jendela_pendek() {
+        assert!(gesture_link_fresh(0, true));
+        assert!(gesture_link_fresh(GESTURE_WINDOW_MS, true));
+        assert!(!gesture_link_fresh(GESTURE_WINDOW_MS + 1, true));
+        assert!(!gesture_link_fresh(5_000, true));
+        assert!(!gesture_link_fresh(0, false));
+    }
+
+    #[test]
+    fn tab_baru_warisi_jenis_tab_aktif() {
+        assert_eq!(inherited_tab_kind("normal"), "normal");
+        assert_eq!(inherited_tab_kind("private"), "private");
+        assert_eq!(inherited_tab_kind("sekali-pakai"), "sekali-pakai");
+        assert_eq!(inherited_tab_kind("aneh"), "normal");
+        assert_eq!(inherited_tab_kind(""), "normal");
+    }
+
+    #[test]
+    fn log_tidak_pernah_memuat_url_utuh() {
+        assert_eq!(
+            log_safe_url("https://user:sandi@Contoh.ID:8443/path/rahasia?token=abc#frag"),
+            "https://contoh.id"
+        );
+        assert_eq!(
+            log_safe_url("http://localhost:8080/panel?api_key=abc"),
+            "http://localhost"
+        );
+        assert_eq!(
+            log_safe_url("view-source:https://contoh.id/a?token=abc"),
+            "view-source:https://contoh.id"
+        );
+        assert_eq!(log_safe_url("data:text/html,token=abc"), "data:");
+        assert_eq!(log_safe_url("javascript:alert(document.cookie)"), "javascript:");
+        assert_eq!(log_safe_url("about:blank#token=abc"), "about:");
+        assert_eq!(log_safe_url(""), "(tanpa alamat)");
+        assert_eq!(log_safe_url("bukan alamat"), "(tanpa alamat)");
+        for u in [
+            "https://contoh.id/?access_token=rahasia",
+            "https://contoh.id/path#token=rahasia",
+        ] {
+            assert!(!log_safe_url(u).contains("rahasia"), "{u}");
+        }
+    }
+
+    #[test]
+    fn label_navigasi_terblokir_tanpa_url() {
+        assert_eq!(nav_blocked_label(false, true), "Navigasi diblokir adblock");
+        assert_eq!(
+            nav_blocked_label(false, false),
+            "Navigasi diblokir: skema tidak didukung"
+        );
+        assert_eq!(nav_blocked_label(true, true), "Navigation blocked by ad blocking");
+        assert_eq!(
+            nav_blocked_label(true, false),
+            "Navigation blocked: unsupported scheme"
+        );
     }
 
     #[test]

@@ -420,7 +420,8 @@ struct Shared {
     /// ganti nama): perubahan itu bukan ketikan pengguna.
     suppress_edit_change: bool,
     font: HFONT,
-    font_big: HFONT,
+    /// Huruf logo beranda 54px, dibuat sekali di install.
+    font_logo: HFONT,
     /// Huruf isi mode baca 18px dan judulnya 30px, dibuat
     /// sekali di install; panel lain tetap font biasa.
     font_reader: HFONT,
@@ -640,13 +641,16 @@ fn tab_rects(w: i32, n: usize, scale: f64) -> Vec<RECT> {
     if n == 0 {
         return Vec::new();
     }
-    let avail = w - s(scale, 56);
-    let tw = (avail / n as i32).clamp(s(scale, 90), s(scale, 210));
+    let avail = (w - s(scale, 56)).max(s(scale, 28));
+    // Tab menyusut di bawah 90px saat banyak: strip tidak
+    // meluap keluar layar dan tombol + tetap terjangkau.
+    let gap = if n > 8 { s(scale, 2) } else { s(scale, 4) };
+    let tw = ((avail - gap * (n as i32 - 1)) / n as i32).clamp(s(scale, 28), s(scale, 210));
     (0..n)
         .map(|i| RECT {
-            left: s(scale, 8) + i as i32 * (tw + s(scale, 4)),
+            left: s(scale, 8) + i as i32 * (tw + gap),
             top: s(scale, 6),
-            right: s(scale, 8) + i as i32 * (tw + s(scale, 4)) + tw,
+            right: s(scale, 8) + i as i32 * (tw + gap) + tw,
             bottom: s(scale, 40),
         })
         .collect()
@@ -661,23 +665,43 @@ const SHORTCUTS: &[(&str, &str, &str)] = &[
     ("Instagram", "https://instagram.com", "Ig"),
 ];
 
+/// Rect search pill beranda: kliknya memfokuskan kolom
+/// alamat asli di toolbar (satu kolom pencarian saja,
+/// pill ini pintu masuknya, bukan kolom kedua).
+fn search_rect(w: i32, h: i32, scale: f64) -> RECT {
+    let cw = s(scale, 620).min((w - s(scale, 64)).max(s(scale, 200)));
+    let hh = (h - s(scale, CHROME_H)).max(1);
+    // Jendela pendek: pill naik supaya shortcut + label +
+    // status di bawahnya tidak terpotong/tumpang tindih.
+    let top = (s(scale, CHROME_H) + hh * 52 / 100)
+        .min(h - s(scale, 44 + 88 + 34 + 48))
+        .max(s(scale, CHROME_H + 120));
+    RECT {
+        left: (w - cw) / 2,
+        top,
+        right: (w + cw) / 2,
+        bottom: top + s(scale, 48),
+    }
+}
+
+/// Shortcut beranda sebaris ikon bulat + label di bawah,
+/// di atas horizon. Rect ini area klik/hover utuh
+/// (lingkaran + label), satu sumber buat lukisan dan klik.
 fn shortcut_rects(w: i32, h: i32, scale: f64) -> Vec<RECT> {
-    let cw = s(scale, 760).min(w - s(scale, 48));
-    let x0 = (w - cw) / 2;
-    let y0 = CHROME_H + s(scale, 330).min((h - CHROME_H) / 2);
-    let cols = 3;
-    let cell_w = cw / cols;
+    let cell_w = s(scale, 104).min(((w - s(scale, 16)) / SHORTCUTS.len() as i32).max(s(scale, 48)));
+    let total = cell_w * SHORTCUTS.len() as i32;
+    let x0 = ((w - total) / 2).max(s(scale, 8));
+    let y0 = search_rect(w, h, scale).bottom + s(scale, 34);
     SHORTCUTS
         .iter()
         .enumerate()
         .map(|(i, _)| {
-            let cx = x0 + (i as i32 % cols) * cell_w;
-            let cy = y0 + (i as i32 / cols) * s(scale, 76);
+            let cx = x0 + i as i32 * cell_w;
             RECT {
-                left: cx + s(scale, 5),
-                top: cy,
-                right: cx + cell_w - s(scale, 5),
-                bottom: cy + s(scale, 66),
+                left: cx,
+                top: y0,
+                right: cx + cell_w,
+                bottom: y0 + s(scale, 88),
             }
         })
         .collect()
@@ -693,7 +717,7 @@ fn shortcut_index_at(w: i32, h: i32, scale: f64, x: i32, y: i32) -> Option<usize
 }
 
 fn panel_row_rects(w: i32, h: i32, n: usize, scale: f64, import_row: bool) -> Vec<RECT> {
-    let top = CHROME_H + s(scale, 64) + if import_row { s(scale, 44) } else { 0 };
+    let top = s(scale, CHROME_H) + s(scale, 64) + if import_row { s(scale, 44) } else { 0 };
     (0..n)
         .map(|i| RECT {
             left: s(scale, 24),
@@ -720,6 +744,20 @@ unsafe fn round_card(hdc: HDC, r: &RECT, fill_color: COLORREF, line: COLORREF) {
     let old_b = SelectObject(hdc, brush as _);
     let old_p = SelectObject(hdc, pen as _);
     RoundRect(hdc, r.left, r.top, r.right, r.bottom, 16, 16);
+    SelectObject(hdc, old_p);
+    SelectObject(hdc, old_b);
+    DeleteObject(pen as _);
+    DeleteObject(brush as _);
+}
+
+/// Elips isi prosedural (bulan, horizon, ikon bulat):
+/// nol aset gambar, brush/pen dibuat lalu dibuang.
+unsafe fn ellipse_fill(hdc: HDC, r: &RECT, fill_color: COLORREF, line: COLORREF, line_w: i32) {
+    let brush = CreateSolidBrush(fill_color);
+    let pen = CreatePen(PS_SOLID, line_w.max(1), line);
+    let old_b = SelectObject(hdc, brush as _);
+    let old_p = SelectObject(hdc, pen as _);
+    Ellipse(hdc, r.left, r.top, r.right, r.bottom);
     SelectObject(hdc, old_p);
     SelectObject(hdc, old_b);
     DeleteObject(pen as _);
@@ -1122,129 +1160,212 @@ unsafe fn paint(hwnd: HWND, sh: &Shared) {
     EndPaint(hwnd, &ps);
 }
 
+/// Beranda prosedural gaya poster: langit gradasi pita,
+/// bintang + Bima Sakti titik deterministik, bulan,
+/// logo tengah, search pill, shortcut bulat, horizon
+/// bumi. Semua GDI kode, nol aset gambar/bitmap tersimpan,
+/// jadi RAM shell tidak naik berarti. Search pill kliknya
+/// memfokuskan kolom alamat asli; shortcut klik navigasi.
 unsafe fn paint_home(hdc: HDC, w: i32, h: i32, sh: &Shared, p: &Palette) {
     let snap = &sh.snap;
     let scale = snap.scale;
-    if snap.dark {
-        // bintang statis deterministik, tanpa animasi
-        let mut seed: u32 = 1234567;
-        for _ in 0..150 {
-            seed = seed.wrapping_mul(1103515245).wrapping_add(12345);
-            let x = (seed >> 8) as i32 % w.max(1);
-            seed = seed.wrapping_mul(1103515245).wrapping_add(12345);
-            let y = CHROME_H + ((seed >> 8) as i32 % (h - CHROME_H).max(1));
-            let r = RECT { left: x, top: y, right: x + 2, bottom: y + 2 };
-            fill(hdc, &r, rgb(120, 150, 190));
-        }
-    }
-    let cw = s(scale, 760).min(w - s(scale, 48));
-    let x0 = (w - cw) / 2;
-    let y0 = CHROME_H + s(scale, 56);
-    // Bersihkan bintang di belakang kepala beranda: satu
-    // bintang deterministik jatuh persis di antara dua
-    // angka jam, terbaca koma ("1,1:09" padahal 11:09).
-    let header = RECT { left: x0, top: y0, right: x0 + cw, bottom: y0 + s(scale, 78) };
-    fill(hdc, &header, p.bg);
-    SelectObject(hdc, sh.font_big as _);
-    let title_r = RECT { left: x0, top: y0, right: x0 + s(scale, 300), bottom: y0 + s(scale, 44) };
-    text(hdc, &title_r, "Hampa", p.fg, DT_SINGLELINE | DT_VCENTER);
-    SelectObject(hdc, sh.font as _);
-    let clock_r = RECT { left: x0 + s(scale, 170), top: y0, right: x0 + cw, bottom: y0 + s(scale, 44) };
-    text(hdc, &clock_r, &clock_text(snap.lang_en), p.muted, DT_SINGLELINE | DT_VCENTER);
-    let hint = if snap.lang_en {
-        "Type a search or address in the bar above"
-    } else {
-        "Ketik pencarian atau alamat di kolom atas"
-    };
-    let hint_r = RECT { left: x0, top: y0 + s(scale, 52), right: x0 + cw, bottom: y0 + s(scale, 78) };
-    text(hdc, &hint_r, hint, p.muted, DT_SINGLELINE | DT_VCENTER);
-
-    // kartu status
-    let cards = [
-        (
-            "RAM",
-            format!("{} MB", snap.ram_mb),
-            format!("{} {} MB", if snap.lang_en { "of limit" } else { "dari batas" }, snap.ram_limit_mb),
-        ),
-        (
-            if snap.lang_en { "Open tabs" } else { "Tab terbuka" },
-            format!("{}", snap.tabs.len()),
-            if snap.lang_en { "including this tab" } else { "termasuk tab ini" }.to_string(),
-        ),
-        (
-            if snap.lang_en { "Sleeping tabs" } else { "Tab tidur" },
-            format!("{}", snap.sleeping_tabs),
-            if snap.lang_en { "renderer off, RAM free" } else { "renderer mati, RAM bebas" }.to_string(),
-        ),
-    ];
-    let card_y = y0 + s(scale, 96);
-    let card_w = cw / 3;
-    for (i, (label, value, sub)) in cards.iter().enumerate() {
-        let r = RECT {
-            left: x0 + i as i32 * card_w + s(scale, 5),
-            top: card_y,
-            right: x0 + (i as i32 + 1) * card_w - s(scale, 5),
-            bottom: card_y + s(scale, 92),
+    let top = s(scale, CHROME_H);
+    let hh = (h - top).max(1);
+    // Langit: 28 pita gradasi tegak.
+    let bands = 28;
+    for i in 0..bands {
+        let t = i as f64 / (bands - 1) as f64;
+        let c = if snap.dark {
+            rgb(
+                (3.0 + 7.0 * t) as u8,
+                (5.0 + 17.0 * t) as u8,
+                (18.0 + 38.0 * t) as u8,
+            )
+        } else {
+            rgb(
+                (196.0 + 40.0 * t) as u8,
+                (214.0 + 30.0 * t) as u8,
+                (238.0 + 14.0 * t) as u8,
+            )
         };
-        round_card(hdc, &r, p.bg2, p.line);
-        let lr = RECT { left: r.left + s(scale, 14), top: r.top + s(scale, 10), right: r.right - s(scale, 8), bottom: r.top + s(scale, 32) };
-        text(hdc, &lr, label, p.muted, DT_SINGLELINE | DT_VCENTER);
-        SelectObject(hdc, sh.font_big as _);
-        let vr = RECT { left: r.left + s(scale, 14), top: r.top + s(scale, 32), right: r.right - s(scale, 8), bottom: r.top + s(scale, 66) };
-        text(hdc, &vr, value, p.fg, DT_SINGLELINE | DT_VCENTER);
-        SelectObject(hdc, sh.font as _);
-        // Sub teks berhenti di atas jalur progress: sebelumnya
-        // bar menimpa baris "dari batas ..." di kartu RAM.
-        let sr = RECT { left: r.left + s(scale, 14), top: r.top + s(scale, 64), right: r.right - s(scale, 8), bottom: r.bottom - s(scale, 14) };
-        text(hdc, &sr, sub, p.muted, DT_SINGLELINE | DT_VCENTER);
-        if i == 0 {
-            let ratio = if snap.ram_limit_mb > 0 {
-                (snap.ram_mb as f64 / snap.ram_limit_mb as f64).clamp(0.0, 1.0)
-            } else {
-                0.0
+        let r = RECT {
+            left: 0,
+            top: top + hh * i / bands,
+            right: w,
+            bottom: top + hh * (i + 1) / bands + 1,
+        };
+        fill(hdc, &r, c);
+    }
+    if snap.dark {
+        // Bintang deterministik + Bima Sakti diagonal.
+        let mut seed: u32 = 987654321;
+        let mut rnd = move || {
+            seed = seed.wrapping_mul(1103515245).wrapping_add(12345);
+            (seed >> 8) as i32
+        };
+        for _ in 0..170 {
+            let x = rnd().rem_euclid(w.max(1));
+            let y = top + rnd().rem_euclid(hh);
+            let sz = if rnd() % 9 == 0 { 3 } else { 2 };
+            let r = RECT { left: x, top: y, right: x + sz, bottom: y + sz };
+            fill(hdc, &r, rgb(150, 180, 220));
+        }
+        for _ in 0..340 {
+            // Titik menyebar di sekitar garis diagonal
+            // (0.52w,top) -> (0.98w, top+0.62hh).
+            let t = (rnd().rem_euclid(1000)) as f64 / 1000.0;
+            let spread = (rnd().rem_euclid(181) - 90) as f64 * scale;
+            let x = (w as f64 * (0.52 + 0.46 * t) + spread) as i32;
+            let y = top + (hh as f64 * 0.62 * t + spread * 0.4) as i32;
+            if x >= 0 && x < w && y >= top && y < h {
+                let sz = if rnd() % 11 == 0 { 2 } else { 1 };
+                let r = RECT { left: x, top: y, right: x + sz, bottom: y + sz };
+                fill(hdc, &r, rgb(86, 118, 168));
+            }
+        }
+        // Bulan penuh kanan atas + kawah prosedural.
+        let mr = s(scale, 30);
+        let moon = RECT {
+            left: w - s(scale, 120),
+            top: top + s(scale, 36),
+            right: w - s(scale, 120) + mr * 2,
+            bottom: top + s(scale, 36) + mr * 2,
+        };
+        ellipse_fill(hdc, &moon, rgb(205, 216, 232), rgb(160, 175, 200), 1);
+        for (dx, dy, d) in [(14, 16, 12), (34, 30, 9), (22, 40, 7)] {
+            let cr = RECT {
+                left: moon.left + s(scale, dx),
+                top: moon.top + s(scale, dy),
+                right: moon.left + s(scale, dx + d),
+                bottom: moon.top + s(scale, dy + d),
             };
-            let track = RECT {
-                left: r.left + s(scale, 14),
-                top: r.bottom - s(scale, 10),
-                right: r.right - s(scale, 14),
-                bottom: r.bottom - s(scale, 6),
-            };
-            fill(hdc, &track, p.line);
-            let bar = RECT {
-                right: track.left + ((track.right - track.left) as f64 * ratio) as i32,
-                ..track
-            };
-            fill(hdc, &bar, p.accent);
+            ellipse_fill(hdc, &cr, rgb(178, 192, 214), rgb(178, 192, 214), 1);
         }
     }
+    // Horizon bumi: elips raksasa bawah + garis tepi aksen.
+    let horizon = RECT {
+        left: -w / 4,
+        top: h - s(scale, 64),
+        right: w + w / 4,
+        bottom: h + s(scale, 300),
+    };
+    ellipse_fill(
+        hdc,
+        &horizon,
+        if snap.dark { rgb(6, 14, 34) } else { rgb(170, 198, 228) },
+        p.accent,
+        s(scale, 2),
+    );
 
+    // Bulan sabit kecil di atas logo: lingkaran terang
+    // ditimpa lingkaran warna langit setempat.
+    let cx = w / 2;
+    let logo_top = (top + hh * 30 / 100).min(search_rect(w, h, scale).top - s(scale, 124)).max(top + s(scale, 44));
+    let cres = RECT {
+        left: cx - s(scale, 13),
+        top: logo_top - s(scale, 52),
+        right: cx + s(scale, 13),
+        bottom: logo_top - s(scale, 26),
+    };
+    ellipse_fill(hdc, &cres, p.fg, p.fg, 1);
+    let bite = RECT {
+        left: cres.left + s(scale, 9),
+        top: cres.top - s(scale, 3),
+        right: cres.right + s(scale, 9),
+        bottom: cres.bottom - s(scale, 3),
+    };
+    ellipse_fill(
+        hdc,
+        &bite,
+        if snap.dark { rgb(6, 14, 34) } else { rgb(214, 228, 246) },
+        if snap.dark { rgb(6, 14, 34) } else { rgb(214, 228, 246) },
+        1,
+    );
+
+    // Logo + tagline tengah.
+    SelectObject(hdc, sh.font_logo as _);
+    let logo_r = RECT { left: 0, top: logo_top, right: w, bottom: logo_top + s(scale, 72) };
+    text(hdc, &logo_r, "Hampa", p.fg, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
+    SelectObject(hdc, sh.font as _);
+    let tag = if snap.lang_en {
+        "A lightweight browser that stays out of your way."
+    } else {
+        "Browser ringan yang tidak mengganggu."
+    };
+    let tag_r = RECT { left: 0, top: logo_top + s(scale, 74), right: w, bottom: logo_top + s(scale, 100) };
+    text(hdc, &tag_r, tag, p.muted, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
+
+    // Search pill: kaca pembesar prosedural + placeholder.
+    let sr = search_rect(w, h, scale);
+    let hover_search = in_rect(&sr, sh.hover.0, sh.hover.1);
+    let brush = CreateSolidBrush(if snap.dark { rgb(16, 28, 56) } else { p.bg2 });
+    let pen = CreatePen(PS_SOLID, 1, if hover_search { p.accent } else { p.line });
+    let old_b = SelectObject(hdc, brush as _);
+    let old_p = SelectObject(hdc, pen as _);
+    RoundRect(hdc, sr.left, sr.top, sr.right, sr.bottom, s(scale, 48), s(scale, 48));
+    SelectObject(hdc, old_p);
+    SelectObject(hdc, old_b);
+    DeleteObject(pen as _);
+    DeleteObject(brush as _);
+    let mag_cx = sr.left + s(scale, 28);
+    let mag_cy = (sr.top + sr.bottom) / 2;
+    let mag = RECT {
+        left: mag_cx - s(scale, 7),
+        top: mag_cy - s(scale, 7),
+        right: mag_cx + s(scale, 7),
+        bottom: mag_cy + s(scale, 7),
+    };
+    let pen = CreatePen(PS_SOLID, s(scale, 2).max(1), p.muted);
+    let old_p = SelectObject(hdc, pen as _);
+    let old_b = SelectObject(hdc, GetStockObject(NULL_BRUSH) as _);
+    Ellipse(hdc, mag.left, mag.top, mag.right, mag.bottom);
+    MoveToEx(hdc, mag_cx + s(scale, 5), mag_cy + s(scale, 5), std::ptr::null_mut());
+    LineTo(hdc, mag_cx + s(scale, 11), mag_cy + s(scale, 11));
+    SelectObject(hdc, old_b);
+    SelectObject(hdc, old_p);
+    DeleteObject(pen as _);
+    let ph = if snap.lang_en { "Search the web" } else { "Cari di web" };
+    let ph_r = RECT { left: sr.left + s(scale, 48), top: sr.top, right: sr.right - s(scale, 16), bottom: sr.bottom };
+    text(hdc, &ph_r, ph, p.muted, DT_SINGLELINE | DT_VCENTER);
+
+    // Shortcut bulat sebaris + label.
     let rects = shortcut_rects(w, h, scale);
     for ((name, _, icon), r) in SHORTCUTS.iter().zip(rects.iter()) {
-        // Hover shortcut: isian lebih terang + garis aksen,
-        // sama bahasa visualnya dengan tab/toolbar, supaya
-        // kartu terasa bisa diklik sebelum kursor tangan.
         let hovered = in_rect(r, sh.hover.0, sh.hover.1);
-        if hovered {
-            round_card(hdc, r, p.field, p.accent);
-        } else {
-            round_card(hdc, r, p.bg2, p.line);
-        }
-        // Inisial dalam kotak ikon dan nama di sampingnya
-        // tengah tegak: kartu tidak lagi terasa kosong dengan
-        // huruf kecil melayang di pojok atas.
-        let ir = RECT {
-            left: r.left + s(scale, 14),
-            top: (r.top + r.bottom) / 2 - s(scale, 19),
-            right: r.left + s(scale, 52),
-            bottom: (r.top + r.bottom) / 2 + s(scale, 19),
+        let d = s(scale, 56).min((r.right - r.left - s(scale, 12)).max(s(scale, 36)));
+        let circ = RECT {
+            left: (r.left + r.right) / 2 - d / 2,
+            top: r.top,
+            right: (r.left + r.right) / 2 + d / 2,
+            bottom: r.top + d,
         };
-        round_card(hdc, &ir, p.field, p.line);
+        ellipse_fill(
+            hdc,
+            &circ,
+            if hovered { p.field } else if snap.dark { rgb(14, 26, 52) } else { p.bg2 },
+            if hovered { p.accent } else { p.line },
+            if hovered { 2 } else { 1 },
+        );
         SelectObject(hdc, sh.font_reader as _);
-        text(hdc, &ir, icon, p.accent, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
+        text(hdc, &circ, icon, p.accent, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
         SelectObject(hdc, sh.font as _);
-        let nr = RECT { left: ir.right + s(scale, 12), top: r.top, right: r.right - s(scale, 8), bottom: r.bottom };
-        text(hdc, &nr, name, p.fg, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+        let nr = RECT { left: r.left, top: circ.bottom + s(scale, 6), right: r.right, bottom: r.bottom };
+        text(hdc, &nr, name, p.fg, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_END_ELLIPSIS);
     }
+
+    // Status kecil satu baris di horizon: jam + RAM + tab.
+    let status = format!(
+        "{}  |  RAM {}/{} MB  |  {} {}  |  {} {}",
+        clock_text(snap.lang_en),
+        snap.ram_mb,
+        snap.ram_limit_mb,
+        snap.tabs.len(),
+        if snap.lang_en { "tabs" } else { "tab" },
+        snap.sleeping_tabs,
+        if snap.lang_en { "asleep" } else { "tidur" },
+    );
+    let st_r = RECT { left: 0, top: h - s(scale, 34), right: w, bottom: h - s(scale, 8) };
+    text(hdc, &st_r, &status, p.muted, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
 }
 
 /// Tinggi teks membungkus pada lebar kolom mode baca,
@@ -1497,16 +1618,16 @@ fn reader_active_toc_row(
 unsafe fn paint_reader(hdc: HDC, w: i32, h: i32, sh: &Shared, p: &Palette) {
     let snap = &sh.snap;
     let scale = snap.scale;
-    let area = RECT { left: 0, top: CHROME_H, right: w, bottom: h };
+    let area = RECT { left: 0, top: s(scale, CHROME_H), right: w, bottom: h };
     fill(hdc, &area, p.bg2);
-    let title_r = RECT { left: s(scale, 24), top: CHROME_H + s(scale, 12), right: w - s(scale, 128), bottom: CHROME_H + s(scale, 48) };
+    let title_r = RECT { left: s(scale, 24), top: s(scale, CHROME_H) + s(scale, 12), right: w - s(scale, 128), bottom: s(scale, CHROME_H) + s(scale, 48) };
     text(hdc, &title_r, &snap.panel_title, p.fg, DT_SINGLELINE | DT_VCENTER);
-    let close_r = RECT { left: w - s(scale, 112), top: CHROME_H + s(scale, 8), right: w - s(scale, 24), bottom: CHROME_H + s(scale, 52) };
+    let close_r = RECT { left: w - s(scale, 112), top: s(scale, CHROME_H) + s(scale, 8), right: w - s(scale, 24), bottom: s(scale, CHROME_H) + s(scale, 52) };
     text(hdc, &close_r, if snap.lang_en { "Close" } else { "Tutup" }, p.muted, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
 
     let col_w = s(scale, 680).min(w - s(scale, 48)).max(s(scale, 120));
     let x0 = (w - col_w) / 2;
-    let top = CHROME_H + s(scale, 64);
+    let top = s(scale, CHROME_H) + s(scale, 64);
     let gap = s(scale, 18);
     let gaps: Vec<i32> = snap
         .panel_rows
@@ -1703,14 +1824,14 @@ unsafe fn paint_reader(hdc: HDC, w: i32, h: i32, sh: &Shared, p: &Palette) {
 unsafe fn paint_qr(hdc: HDC, w: i32, h: i32, sh: &Shared, p: &Palette) {
     let snap = &sh.snap;
     let scale = snap.scale;
-    let area = RECT { left: 0, top: CHROME_H, right: w, bottom: h };
+    let area = RECT { left: 0, top: s(scale, CHROME_H), right: w, bottom: h };
     fill(hdc, &area, p.bg2);
-    let title_r = RECT { left: s(scale, 24), top: CHROME_H + s(scale, 12), right: w - s(scale, 80), bottom: CHROME_H + s(scale, 48) };
+    let title_r = RECT { left: s(scale, 24), top: s(scale, CHROME_H) + s(scale, 12), right: w - s(scale, 80), bottom: s(scale, CHROME_H) + s(scale, 48) };
     text(hdc, &title_r, &snap.panel_title, p.fg, DT_SINGLELINE | DT_VCENTER);
-    let close_r = RECT { left: w - s(scale, 64), top: CHROME_H + s(scale, 12), right: w - s(scale, 24), bottom: CHROME_H + s(scale, 48) };
+    let close_r = RECT { left: w - s(scale, 64), top: s(scale, CHROME_H) + s(scale, 12), right: w - s(scale, 24), bottom: s(scale, CHROME_H) + s(scale, 48) };
     text(hdc, &close_r, "×", p.muted, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
     let Some(qr) = &snap.qr_panel else {
-        let r = RECT { left: s(scale, 24), top: CHROME_H + s(scale, 70), right: w - s(scale, 24), bottom: CHROME_H + s(scale, 110) };
+        let r = RECT { left: s(scale, 24), top: s(scale, CHROME_H) + s(scale, 70), right: w - s(scale, 24), bottom: s(scale, CHROME_H) + s(scale, 110) };
         text(hdc, &r, if snap.lang_en { "Empty" } else { "Kosong" }, p.muted, DT_SINGLELINE | DT_VCENTER);
         return;
     };
@@ -1718,7 +1839,7 @@ unsafe fn paint_qr(hdc: HDC, w: i32, h: i32, sh: &Shared, p: &Palette) {
     let text_w = s(scale, 720).min(w - s(scale, 48)).max(s(scale, 120));
     let addr_h = wrapped_text_height(hdc, text_w, &qr.address);
     let warn_h = wrapped_text_height(hdc, text_w, warning);
-    let top = CHROME_H + s(scale, 56);
+    let top = s(scale, CHROME_H) + s(scale, 56);
     let gap = s(scale, 12);
     let avail_h = h - top - gap - addr_h - gap - warn_h - s(scale, 16);
     let avail_w = w - s(scale, 48);
@@ -1778,11 +1899,11 @@ unsafe fn paint_panel(hdc: HDC, w: i32, h: i32, sh: &Shared, p: &Palette) {
         return;
     }
     let scale = snap.scale;
-    let area = RECT { left: 0, top: CHROME_H, right: w, bottom: h };
+    let area = RECT { left: 0, top: s(scale, CHROME_H), right: w, bottom: h };
     fill(hdc, &area, p.bg2);
-    let title_r = RECT { left: s(scale, 24), top: CHROME_H + s(scale, 12), right: w - s(scale, 80), bottom: CHROME_H + s(scale, 48) };
+    let title_r = RECT { left: s(scale, 24), top: s(scale, CHROME_H) + s(scale, 12), right: w - s(scale, 80), bottom: s(scale, CHROME_H) + s(scale, 48) };
     text(hdc, &title_r, &snap.panel_title, p.fg, DT_SINGLELINE | DT_VCENTER);
-    let close_r = RECT { left: w - s(scale, 64), top: CHROME_H + s(scale, 12), right: w - s(scale, 24), bottom: CHROME_H + s(scale, 48) };
+    let close_r = RECT { left: w - s(scale, 64), top: s(scale, CHROME_H) + s(scale, 12), right: w - s(scale, 24), bottom: s(scale, CHROME_H) + s(scale, 48) };
     text(hdc, &close_r, "×", p.muted, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
     // Baris tombol atas panel: Bookmark/Ekstensi dua
     // tombol separuh lebar, Riwayat satu tombol ekspor
@@ -1810,9 +1931,9 @@ unsafe fn paint_panel(hdc: HDC, w: i32, h: i32, sh: &Shared, p: &Palette) {
         for (i, label) in labels.iter().enumerate() {
             let r = RECT {
                 left: if single || i == 0 { s(scale, 24) } else { mid + s(scale, 6) },
-                top: CHROME_H + s(scale, 56),
+                top: s(scale, CHROME_H) + s(scale, 56),
                 right: if single || i == 1 { w - s(scale, 24) } else { mid - s(scale, 6) },
-                bottom: CHROME_H + s(scale, 96),
+                bottom: s(scale, CHROME_H) + s(scale, 96),
             };
             frame(hdc, &r, p.accent);
             let lr = RECT { left: r.left + s(scale, 12), ..r };
@@ -1820,13 +1941,13 @@ unsafe fn paint_panel(hdc: HDC, w: i32, h: i32, sh: &Shared, p: &Palette) {
         }
     }
     if snap.panel_rows.is_empty() {
-        let r = RECT { left: s(scale, 24), top: CHROME_H + s(scale, 70), right: w, bottom: CHROME_H + s(scale, 110) };
+        let r = RECT { left: s(scale, 24), top: s(scale, CHROME_H) + s(scale, 70), right: w, bottom: s(scale, CHROME_H) + s(scale, 110) };
         text(hdc, &r, if snap.lang_en { "Empty" } else { "Kosong" }, p.muted, DT_SINGLELINE | DT_VCENTER);
     }
     let rects = panel_row_rects(w, h, snap.panel_rows.len(), scale, import_row);
     for (row, ((main, sub), r0)) in snap.panel_rows.iter().zip(rects.iter()).enumerate() {
         let r = &RECT { top: r0.top - scroll, bottom: r0.bottom - scroll, ..*r0 };
-        if r.bottom < CHROME_H + s(scale, 100) {
+        if r.bottom < s(scale, CHROME_H) + s(scale, 100) {
             continue;
         }
         if r.top >= h {
@@ -2618,9 +2739,9 @@ unsafe fn on_click(hwnd: HWND, x: i32, y: i32) {
         // Tombol Tutup mode baca area kliknya 88x44 sesuai
         // lukisannya; panel lain tetap tombol × lama.
         let close_r = if snap.panel == Panel::Reader {
-            RECT { left: w - s(scale, 112), top: CHROME_H + s(scale, 8), right: w - s(scale, 24), bottom: CHROME_H + s(scale, 52) }
+            RECT { left: w - s(scale, 112), top: s(scale, CHROME_H) + s(scale, 8), right: w - s(scale, 24), bottom: s(scale, CHROME_H) + s(scale, 52) }
         } else {
-            RECT { left: w - s(scale, 64), top: CHROME_H + s(scale, 12), right: w - s(scale, 24), bottom: CHROME_H + s(scale, 48) }
+            RECT { left: w - s(scale, 64), top: s(scale, CHROME_H) + s(scale, 12), right: w - s(scale, 24), bottom: s(scale, CHROME_H) + s(scale, 48) }
         };
         if in_rect(&close_r, x, y) {
             push_action(Action::PanelClose);
@@ -2631,7 +2752,7 @@ unsafe fn on_click(hwnd: HWND, x: i32, y: i32) {
             Panel::Bookmarks | Panel::Extensions | Panel::History
         ) {
             let mid = w / 2;
-            let r = RECT { left: s(scale, 24), top: CHROME_H + s(scale, 56), right: w - s(scale, 24), bottom: CHROME_H + s(scale, 96) };
+            let r = RECT { left: s(scale, 24), top: s(scale, CHROME_H) + s(scale, 56), right: w - s(scale, 24), bottom: s(scale, CHROME_H) + s(scale, 96) };
             if in_rect(&r, x, y) {
                 match (snap.panel, x < mid) {
                     (Panel::Extensions, true) => push_action(Action::InstallExtension),
@@ -2649,7 +2770,7 @@ unsafe fn on_click(hwnd: HWND, x: i32, y: i32) {
             // Judul panel yang selalu terlihat di kiri atas
             // (rect sama dengan lukisannya) balik ke atas/
             // daftar isi.
-            let title_r = RECT { left: s(scale, 24), top: CHROME_H + s(scale, 12), right: w - s(scale, 128), bottom: CHROME_H + s(scale, 48) };
+            let title_r = RECT { left: s(scale, 24), top: s(scale, CHROME_H) + s(scale, 12), right: w - s(scale, 128), bottom: s(scale, CHROME_H) + s(scale, 48) };
             if in_rect(&title_r, x, y) {
                 push_action(Action::ReaderScrollTop);
                 return;
@@ -2859,6 +2980,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     let shortcut = if sh.snap.home_active && sh.snap.panel == Panel::None {
                         shortcut_index_at(client.right, client.bottom, scale, sh.hover.0, sh.hover.1)
                             != shortcut_index_at(client.right, client.bottom, scale, x, y)
+                            || in_rect(&search_rect(client.right, client.bottom, scale), sh.hover.0, sh.hover.1)
+                                != in_rect(&search_rect(client.right, client.bottom, scale), x, y)
                     } else {
                         false
                     };
@@ -2884,7 +3007,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 cell.borrow().as_ref().map(|sh| {
                     sh.snap.home_active
                         && sh.snap.panel == Panel::None
-                        && shortcut_index_at(client.right, client.bottom, scale, x, y).is_some()
+                        && (shortcut_index_at(client.right, client.bottom, scale, x, y).is_some()
+                            || in_rect(&search_rect(client.right, client.bottom, scale), x, y))
                 }).unwrap_or(false)
             });
             if over_shortcut {
@@ -2898,6 +3022,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 for r in shortcut_rects(client.right, client.bottom, scale) {
                     InvalidateRect(hwnd, &r, 0);
                 }
+                InvalidateRect(hwnd, &search_rect(client.right, client.bottom, scale), 0);
             }
             0
         }
@@ -2938,7 +3063,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                         cell.borrow().as_ref().map(|sh| {
                             sh.snap.home_active
                                 && sh.snap.panel == Panel::None
-                                && shortcut_index_at(
+                                && (shortcut_index_at(
                                     client.right,
                                     client.bottom,
                                     sh.snap.scale,
@@ -2946,6 +3071,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                                     pt.y,
                                 )
                                 .is_some()
+                                    || in_rect(
+                                        &search_rect(client.right, client.bottom, sh.snap.scale),
+                                        pt.x,
+                                        pt.y,
+                                    ))
                         }).unwrap_or(false)
                     });
                     if over_shortcut {
@@ -2958,6 +3088,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
         WM_MOUSEWHEEL => {
             let delta = ((wparam >> 16) & 0xffff) as i16 as i32;
+            let mut client: RECT = std::mem::zeroed();
+            GetClientRect(hwnd, &mut client);
             SHARED.with(|cell| {
                 if let Some(sh) = cell.borrow_mut().as_mut() {
                     if sh.snap.panel != Panel::None {
@@ -2967,7 +3099,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                         let max = if sh.snap.panel == Panel::Reader {
                             sh.reader_scroll_max.get()
                         } else {
-                            (sh.snap.panel_rows.len() as i32 * 40).max(0)
+                            (sh.snap.panel_rows.len() as i32 * s(sh.snap.scale, 40) - (client.bottom - s(sh.snap.scale, CHROME_H + 64))).max(0)
                         };
                         sh.panel_scroll = (sh.panel_scroll - delta / 3).clamp(0, max);
                     }
@@ -3604,8 +3736,8 @@ pub fn install(hwnd_isize: isize, scale: f64, wake: Box<dyn Fn()>) {
             -s(scale, 14), 0, 0, 0, 400, 0, 0, 0, 0, 0, 0, 5, 0,
             wide("Segoe UI").as_ptr(),
         );
-        let font_big = CreateFontW(
-            -s(scale, 26), 0, 0, 0, 600, 0, 0, 0, 0, 0, 0, 5, 0,
+        let font_logo = CreateFontW(
+            -s(scale, 54), 0, 0, 0, 600, 0, 0, 0, 0, 0, 0, 5, 0,
             wide("Segoe UI").as_ptr(),
         );
         let font_reader = CreateFontW(
@@ -3684,7 +3816,7 @@ pub fn install(hwnd_isize: isize, scale: f64, wake: Box<dyn Fn()>) {
                 suggest_armed: false,
                 suppress_edit_change: false,
                 font,
-                font_big,
+                font_logo,
                 font_reader,
                 font_reader_title,
                 brush_field: CreateSolidBrush(palette(true).field),
@@ -3801,9 +3933,9 @@ pub fn sync(hwnd_isize: isize, snap: Snap) {
                 {
                     if let Some(row) = snap.panel_highlight {
                         let scale = snap.scale;
-                        let top = CHROME_H + s(scale, 64) + row as i32 * s(scale, 40);
+                        let top = s(scale, CHROME_H) + s(scale, 64) + row as i32 * s(scale, 40);
                         let bottom = top + s(scale, 40);
-                        let view_top = CHROME_H + s(scale, 64);
+                        let view_top = s(scale, CHROME_H) + s(scale, 64);
                         if top - sh.panel_scroll < view_top {
                             sh.panel_scroll = top - view_top;
                         } else if bottom - sh.panel_scroll > client_h {
@@ -3826,7 +3958,8 @@ pub fn sync(hwnd_isize: isize, snap: Snap) {
                 // jadi fokus bukan bukti mengetik; tanpa ini
                 // URL tab sebelumnya tertinggal di beranda.
                 // Mode cari halaman tab lama ikut batal.
-                let tab_changed = sh.snap.active_id != snap.active_id;
+                let tab_changed = sh.snap.active_id != snap.active_id
+                    || (sh.snap.url != snap.url && !sh.suggest_armed);
                 if tab_changed && !editing_rename {
                     sh.find_mode = false;
                     sh.suggest_armed = false;

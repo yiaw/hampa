@@ -60,6 +60,13 @@ mod app {
         SekaliPakai,
     }
     impl Kind {
+        fn from_str(s: &str) -> Kind {
+            match s {
+                "private" => Kind::Private,
+                "sekali-pakai" => Kind::SekaliPakai,
+                _ => Kind::Normal,
+            }
+        }
         fn as_str(&self) -> &'static str {
             match self {
                 Kind::Normal => "normal",
@@ -280,7 +287,20 @@ mod app {
         /// (id tab pengirim dari closure host, badan pesan).
         /// Id di dalam payload tidak pernah dipercaya.
         Ipc(u64, String),
-        Nav(u64, String),
+        /// Navigasi tingkat atas mulai: (id tab, url,
+        /// dokumen baru?). Dokumen baru mereset busy;
+        /// rute SPA sedokumen tidak, karena form/media
+        /// dokumen yang sama masih hidup.
+        Nav(u64, String, bool),
+        /// SourceChanged/HistoryChanged WebView2: (id
+        /// tab, Source sekarang, dokumen baru?). Rute
+        /// pushState/hash sedokumen datang dari sini,
+        /// bukan dari handler navigasi.
+        SourceChanged(u64, String, bool),
+        /// Navigasi tingkat atas ditolak handler: (id
+        /// tab, karena adblock?). Alamat tab tidak
+        /// berubah; penerima hanya toast tanpa URL.
+        NavBlocked(u64, bool),
         Title(u64, String),
         Loaded(u64, String),
         /// Hasil GetFavicon: (tab, token, origin saat meminta,
@@ -385,6 +405,23 @@ mod app {
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("."));
         base.join("Hampa")
+    }
+
+    /// Satu pintu debug.log: selalu append, tidak pernah
+    /// menimpa log crash/panic sebelumnya. Pemanggil
+    /// wajib hanya mengirim teks tanpa URL utuh (alamat
+    /// lewat log_safe_url: maksimal skema+host).
+    fn append_debug_log(line: &str) {
+        use std::io::Write;
+        let dir = local_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join("debug.log"))
+        {
+            let _ = writeln!(f, "{line}");
+        }
     }
     /// Waktu mulai proses ini sendiri sebagai FILETIME
     /// pembuatan proses, dibaca sekali lalu disimpan. Nol bila
@@ -852,14 +889,7 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
                         Box::new(|_hr, _ok| Ok(())),
                     ));
                     if started.is_err() {
-                        use std::io::Write;
-                        if let Ok(mut f) = std::fs::OpenOptions::new()
-                            .create(true)
-                            .append(true)
-                            .open(local_dir().join("debug.log"))
-                        {
-                            let _ = writeln!(f, "TrySuspend ditolak host");
-                        }
+                        append_debug_log("TrySuspend ditolak host");
                     }
                 } else {
                     let _ = wv3.Resume();
@@ -1291,6 +1321,66 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
         let mut token: i64 = 0;
         unsafe {
             let _ = wv15.add_FaviconChanged(&handler, &mut token);
+        }
+    }
+
+    /// Daftarkan SourceChanged + HistoryChanged satu
+    /// webview. Situs SPA (YouTube/GitHub/Gmail) pindah
+    /// rute pushState/hash tanpa navigasi dokumen baru,
+    /// jadi handler navigasi wry tidak pernah terpanggil
+    /// dan alamat tab basi. Source dibaca dari sender
+    /// saat event; IsNewDocument membedakan dokumen baru
+    /// dari rute sedokumen. HistoryChanged menutup rute
+    /// yang hanya menggeser riwayat (back/forward
+    /// sedokumen, hash) bila SourceChanged tidak datang.
+    fn install_source_watch(view: &WebView, id: u64, proxy: EventLoopProxy<UserEvent>) {
+        use webview2_com::{HistoryChangedEventHandler, SourceChangedEventHandler};
+        use windows_core::PWSTR;
+        let read_source = |sender: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2| {
+            let mut uri = PWSTR::null();
+            unsafe {
+                if sender.Source(&mut uri).is_err() {
+                    return None;
+                }
+                let url = pwstr_take(uri);
+                if url.is_empty() { None } else { Some(url) }
+            }
+        };
+        let proxy_src = proxy.clone();
+        let handler = SourceChangedEventHandler::create(Box::new(move |sender, args| {
+            let Some(sender) = sender else { return Ok(()) };
+            let mut is_new = windows_core::BOOL(0);
+            if let Some(args) = args {
+                unsafe {
+                    let _ = args.IsNewDocument(&mut is_new);
+                }
+            }
+            if let Some(url) = read_source(&sender) {
+                let _ = proxy_src.send_event(UserEvent::SourceChanged(
+                    id,
+                    url,
+                    is_new.as_bool(),
+                ));
+            }
+            Ok(())
+        }));
+        let mut token: i64 = 0;
+        unsafe {
+            let _ = view.webview().add_SourceChanged(&handler, &mut token);
+        }
+        let handler = HistoryChangedEventHandler::create(Box::new(move |sender, _args| {
+            let Some(sender) = sender else { return Ok(()) };
+            if let Some(url) = read_source(&sender) {
+                // Bukan dokumen baru menurut event ini:
+                // SourceChanged yang menentukan busy reset
+                // dan pencatatan riwayat dokumen baru.
+                let _ = proxy.send_event(UserEvent::SourceChanged(id, url, false));
+            }
+            Ok(())
+        }));
+        let mut token: i64 = 0;
+        unsafe {
+            let _ = view.webview().add_HistoryChanged(&handler, &mut token);
         }
     }
 
@@ -1765,10 +1855,9 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
             {
                 Ok(p) => p,
                 Err(e) => {
-                    let _ = std::fs::write(
-                        local_dir().join("debug.log"),
-                        format!("profil ekstensi tidak tersedia: {e}\n"),
-                    );
+                    append_debug_log(&format!(
+                        "profil ekstensi tidak tersedia: {e}"
+                    ));
                     return;
                 }
             };
@@ -1782,23 +1871,18 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
                                 e.Id(&mut id).ok().map(|_| pwstr_take(id))
                             })
                             .unwrap_or_default();
-                        use std::io::Write;
-                        if let Ok(mut f) = std::fs::OpenOptions::new()
-                            .create(true)
-                            .append(true)
-                            .open(local_dir().join("debug.log"))
-                        {
-                            let _ = writeln!(f, "ekstensi {nama} selesai kode {code:?} id {id}");
-                        }
+                        append_debug_log(&format!(
+                            "ekstensi {nama} selesai kode {code:?} id {id}"
+                        ));
                         Ok(())
                     },
                 ));
                 if let Err(e) = profile.AddBrowserExtension(&HSTRING::from(dir.as_path()), &handler)
                 {
-                    let _ = std::fs::write(
-                        local_dir().join("debug.log"),
-                        format!("ekstensi {} gagal dipasang: {e}\n", dir.display()),
-                    );
+                    append_debug_log(&format!(
+                        "ekstensi {} gagal dipasang: {e}",
+                        dir.display()
+                    ));
                 }
             }
         }
@@ -2032,6 +2116,12 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
         /// tautan asli dari klik pemutar yang membuka
         /// popunder lintas situs. Memori saja.
         last_gesture: Option<(u64, Instant, bool)>,
+        /// Simpan sesi+riwayat rute SPA yang menunggu
+        /// debounce: (id tab, url rute terakhir, sejak).
+        /// Rute baru tab yang sama mengganti entri lama,
+        /// jadi hanya rute terakhir yang dicatat sekali.
+        /// Memori saja.
+        source_save_pending: Vec<(u64, String, Instant)>,
         /// Bukaan tab latar lintas situs per tab
         /// sumber (id, waktu) buat batas rantai
         /// popunder. Memori saja, dipangkas berkala.
@@ -2459,14 +2549,17 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
                     // Putuskan dulu: navigasi ditolak tidak
                     // pernah mengubah alamat tab, jadi bilah
                     // alamat selalu menunjuk halaman yang
-                    // benar-benar tampil.
+                    // benar-benar tampil. Penolakan tetap
+                    // dikabarkan buat toast, tanpa URL.
                     if !nav_allowed(&url) {
+                        let _ = proxy2.send_event(UserEvent::NavBlocked(id, false));
                         return false;
                     }
                     if adblock.get() && is_blocked_url(&url) {
+                        let _ = proxy2.send_event(UserEvent::NavBlocked(id, true));
                         return false;
                     }
-                    let _ = proxy2.send_event(UserEvent::Nav(id, url.clone()));
+                    let _ = proxy2.send_event(UserEvent::Nav(id, url.clone(), true));
                     true
                 })
                 .with_document_title_changed_handler(move |title| {
@@ -2602,6 +2695,7 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
                     // jadi toggle berlaku ke tab hidup.
                     install_adblock(&view, self.adblock_on.clone());
                     install_favicon(&view, id, self.proxy.clone());
+                    install_source_watch(&view, id, self.proxy.clone());
                     install_cert_watch(&view, id, self.proxy.clone());
                     install_new_window_watch(&view, id, kind, self.proxy.clone());
                     install_process_failed(&view, id, self.proxy.clone());
@@ -2609,11 +2703,12 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
                     (Some(view), ctx_owned, data_dir)
                 }
                 Err(e) => {
-                    let log = local_dir().join("debug.log");
-                    let _ = std::fs::write(
-                        &log,
-                        format!("gagal buat webview tab {id} url {}: {e}\n", display_url(url)),
-                    );
+                    // Hanya skema+host: path/query/token
+                    // alamat tab privat tidak masuk log.
+                    append_debug_log(&format!(
+                        "gagal buat webview tab {id} url {}: {e}",
+                        log_safe_url(url)
+                    ));
                     (None, ctx_owned, data_dir)
                 }
             }
@@ -2689,6 +2784,23 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
                 }
             }
             self.save_session();
+        }
+
+        /// Tab baru Ctrl+T/tombol +: mewarisi jenis tab
+        /// aktif (privat tetap privat, sekali pakai tetap
+        /// sekali pakai), bukan selalu Normal.
+        fn new_tab_inherited(
+            &mut self,
+            window: &tao::window::Window,
+            w: f64,
+            h: f64,
+        ) {
+            let kind = self
+                .tabs
+                .get(self.active)
+                .map(|t| Kind::from_str(inherited_tab_kind(t.kind.as_str())))
+                .unwrap_or(Kind::Normal);
+            self.new_tab(window, kind, HOME_URL, w, h, true);
         }
 
         /// Duplikat tab aktif tepat di kanannya: jenis, URL, judul,
@@ -3043,7 +3155,7 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
                     // memorinya Normal dan tidak di-suspend.
                     let pip_owner = self.pip_tab == Some(tab.id);
                     let low = i != self.active && !pip_owner;
-                    let suspend = i != self.active && !pip_owner;
+                    let suspend = false; // latar tidak dibekukan: media/chat tetap jalan, tidur idle yang melepas renderer
                     // Hanya terapkan saat keadaan berubah. Tick
                     // berkala yang memanggil set_visible/
                     // set_bounds/Resume ulang tiap detik membuat
@@ -3252,18 +3364,10 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
             w: f64,
             h: f64,
         ) {
-            use std::io::Write;
-            if let Ok(mut f) = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(local_dir().join("debug.log"))
-            {
-                let _ = writeln!(
-                    f,
-                    "process-failed tab {tab_id} {} exit {exit_code}",
-                    process_failed_name(kind_code)
-                );
-            }
+            append_debug_log(&format!(
+                "process-failed tab {tab_id} {} exit {exit_code}",
+                process_failed_name(kind_code)
+            ));
             let Some(index) = self.tabs.iter().position(|t| t.id == tab_id)
             else {
                 return;
@@ -3339,6 +3443,26 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
                     // ekstensi harus dipasang lagi di
                     // environment baru.
                     self.extensions_loaded = false;
+                    if kind_code == 0 {
+                        // Proses browser environment ini mati:
+                        // context lama tidak dipakai lagi dan
+                        // semua view sejenis ikut dibuang,
+                        // bangun malas saat diaktifkan.
+                        match self.tabs[index].kind {
+                            Kind::Normal => self.shared_ctx = None,
+                            Kind::Private => self.private_ctx = None,
+                            Kind::SekaliPakai => {}
+                        }
+                        let kind = self.tabs[index].kind;
+                        for tab in self.tabs.iter_mut() {
+                            if tab.kind == kind {
+                                tab.view = None;
+                                tab.restore_scroll = tab.scroll_y > 0.0;
+                            }
+                        }
+                    }
+                    self.tabs[index].restore_scroll =
+                        self.tabs[index].scroll_y > 0.0;
                     self.tabs[index].view = None;
                     if is_active {
                         self.activate(window, index, w, h);
@@ -6643,6 +6767,22 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
             }
             let url = normalize_input_with(input, &self.store.settings.search_engine);
             let index = self.active;
+            // Tujuan yang pasti ditolak handler navigasi
+            // (skema tidak diizinkan / domain iklan saat
+            // adblock menyala) ditolak di tempat: alamat
+            // tab tidak di-commit, sesi tidak ditulis,
+            // toast penolakan tanpa URL.
+            if url != HOME_URL
+                && (!nav_allowed(&url)
+                    || (self.adblock_on.get() && is_blocked_url(&url)))
+            {
+                let en = self.store.settings.lang == "en";
+                native::show_toast(
+                    self.hwnd,
+                    nav_blocked_label(en, nav_allowed(&url)),
+                );
+                return;
+            }
             self.close_panel();
             if url == HOME_URL {
                 // Pulang ke beranda native: renderer dimatikan,
@@ -6659,17 +6799,24 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
                 return;
             }
             if self.tabs[index].view.is_none() {
+                // Beranda/tab tidur: alamat tujuan sudah
+                // lolos cek blokir di atas dan jadi alamat
+                // bangunnya; Nav meng-commit ulang yang
+                // sama saat navigasi benar-benar mulai.
                 self.tabs[index].url = url;
                 self.activate(window, index, w, h);
                 return;
             }
-            self.tabs[index].url = url.clone();
+            // Webview hidup: jangan commit alamat sebelum
+            // Nav. Kalau navigasi ditolak/redirect gagal,
+            // bilah alamat tetap menunjuk halaman yang
+            // benar-benar tampil; Nav yang meng-commit
+            // dan Loaded yang menyimpan sesi.
             if let Some(view) = &self.tabs[index].view {
                 let _ = view.load_url(&url);
                 let _ = view.focus();
             }
             self.layout(w, h);
-            self.save_session();
         }
 
         /// Simpan gagal harus bunyi, bukan diam: toast
@@ -6699,6 +6846,72 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
         fn save_bookmarks(&mut self) {
             let ok = self.store.save_bookmarks();
             self.note_save(ok);
+        }
+
+        /// Jadwalkan simpan sesi+riwayat rute SPA satu
+        /// tab sesudah debounce. Hanya tab normal
+        /// http/https; privat/sekali pakai tidak pernah
+        /// masuk riwayat/sesi lewat rute SPA.
+        fn schedule_source_save(&mut self, tab_id: u64, url: &str) {
+            let normal = self
+                .tabs
+                .iter()
+                .find(|t| t.id == tab_id)
+                .map(|t| t.kind == Kind::Normal)
+                .unwrap_or(false);
+            if !normal
+                || !(url.starts_with("http://") || url.starts_with("https://"))
+            {
+                return;
+            }
+            self.source_save_pending.retain(|(id, _, _)| *id != tab_id);
+            self.source_save_pending
+                .push((tab_id, canonical_url(url), Instant::now()));
+        }
+
+        /// Tulis rute SPA yang debounce-nya sudah lewat
+        /// (atau semua bila `semua`, mis. jendela mau
+        /// tutup): riwayat sekali per rute terakhir +
+        /// sesi. Entri basi (tab tutup, alamat sudah
+        /// bergeser lagi, skip_history_once muatan awal
+        /// belum terkonsumsi Loaded) dibuang tanpa
+        /// mencatat.
+        fn flush_source_saves(&mut self, semua: bool) {
+            if self.source_save_pending.is_empty() {
+                return;
+            }
+            let mut due: Vec<(u64, String)> = Vec::new();
+            self.source_save_pending.retain(|(id, url, sejak)| {
+                if semua || source_save_due(sejak.elapsed().as_millis() as u64) {
+                    due.push((*id, url.clone()));
+                    false
+                } else {
+                    true
+                }
+            });
+            if due.is_empty() {
+                return;
+            }
+            let mut recorded = false;
+            for (tab_id, url) in due {
+                let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id) else {
+                    continue;
+                };
+                if tab.kind != Kind::Normal
+                    || tab.url != url
+                    || tab.skip_history_once
+                {
+                    continue;
+                }
+                let title = tab.title.clone();
+                self.store.add_history(&title, &url, now_unix());
+                recorded = true;
+            }
+            if recorded {
+                let ok = self.store.save_history();
+                self.note_save(ok);
+            }
+            self.save_session();
         }
 
         fn save_session(&mut self) {
@@ -11381,8 +11594,18 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
 
     pub fn run() {
         std::panic::set_hook(Box::new(|info| {
-            let log = local_dir().join("debug.log");
-            let _ = std::fs::write(&log, format!("panic: {info}\n"));
+            // Append, jangan timpa log crash sebelumnya.
+            // Hanya lokasi: payload panic bisa memuat URL
+            // utuh/query/token dari alamat tab privat.
+            match info.location() {
+                Some(loc) => append_debug_log(&format!(
+                    "panic di {}:{}:{}",
+                    loc.file(),
+                    loc.line(),
+                    loc.column()
+                )),
+                None => append_debug_log("panic tanpa lokasi"),
+            }
         }));
         // Folder yatim tab sekali pakai dibersihkan sebelum
         // sesi dipulihkan dan sebelum tab apa pun dibuat.
@@ -11458,6 +11681,7 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
             reader_seq: 0,
             ipc_tokens: Vec::new(),
             last_gesture: None,
+            source_save_pending: Vec::new(),
             background_opens: Vec::new(),
             crash_recoveries: Vec::new(),
             reader_link_rows: Vec::new(),
@@ -11648,6 +11872,7 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
                     event: WindowEvent::CloseRequested,
                     ..
                 } => {
+                    app.flush_source_saves(true);
                     app.save_session_clean();
                     *control_flow = ControlFlow::Exit;
                 }
@@ -11672,6 +11897,7 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
                 // berhenti saat idle dan angka RAM stuck.
                 Event::MainEventsCleared
                 | Event::NewEvents(StartCause::ResumeTimeReached { .. }) => {
+                    app.flush_source_saves(false);
                     if pending_wake {
                         pending_wake = false;
                         let i = app.active;
@@ -11758,7 +11984,7 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
                     handle_action(app, window, action, w, h);
                 }
             }
-            UserEvent::Nav(id, url) => {
+            UserEvent::Nav(id, url, new_document) => {
                 let mut save_lru = false;
                 // Favicon: origin beda dibersihkan ke penanda
                 // netral saat navigasi mulai (hasil terbang jadi
@@ -11805,6 +12031,14 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
                 }
                 if let Some(tab) = app.tabs.iter_mut().find(|t| t.id == id) {
                     tab.url = canonical_url(&url);
+                    // Dokumen baru: busy halaman lama
+                    // (form kotor/media) tidak bocor ke
+                    // halaman berikutnya. Rute SPA
+                    // sedokumen tidak mereset: dokumennya
+                    // sama, busy-nya masih sah.
+                    if new_document {
+                        tab.busy = false;
+                    }
                     // Zoom per situs diterapkan saat navigasi
                     // mulai (event ini), bukan sesudah tampil:
                     // tab normal ke origin lain memakai zoom
@@ -11937,6 +12171,58 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
                         app.pip_pending = None;
                     }
                 }
+            }
+            UserEvent::SourceChanged(id, url, new_document) => {
+                // Rute SPA / Source bergeser: alamat yang
+                // tidak boleh tampil tidak pernah jadi
+                // alamat tab.
+                if !source_change_accepted(&url) {
+                    return;
+                }
+                let sekarang = app
+                    .tabs
+                    .iter()
+                    .find(|t| t.id == id)
+                    .map(|t| t.url.clone());
+                let Some(sekarang) = sekarang else { return };
+                if sekarang == canonical_url(&url) {
+                    // HistoryChanged bisa mendahului
+                    // SourceChanged dokumen baru: busy
+                    // halaman lama tetap wajib direset.
+                    if new_document {
+                        if let Some(tab) =
+                            app.tabs.iter_mut().find(|t| t.id == id)
+                        {
+                            tab.busy = false;
+                        }
+                    }
+                    return;
+                }
+                // Satu jalur commit yang sama dengan
+                // navigasi dokumen: alamat, favicon
+                // origin, zoom, error sertifikat, dan
+                // panel basi (reader/QR/info situs/PiP)
+                // semuanya ikut bergeser.
+                handle_event(
+                    app,
+                    window,
+                    UserEvent::Nav(id, url.clone(), new_document),
+                    w,
+                    h,
+                );
+                if !new_document {
+                    // Rute pushState/hash sedokumen tidak
+                    // memicu Loaded: riwayat+sesi dicatat
+                    // lewat debounce, rute terakhir saja.
+                    app.schedule_source_save(id, &url);
+                }
+            }
+            UserEvent::NavBlocked(_id, adblock) => {
+                // Alamat tab tidak berubah (handler sudah
+                // menolak sebelum commit); user tetap
+                // dikabari, tanpa URL di toast.
+                let en = app.store.settings.lang == "en";
+                native::show_toast(app.hwnd, nav_blocked_label(en, adblock));
             }
             UserEvent::SiteCookies(token, id, _url, result) => {
                 // Hasil cookie host divalidasi token + id
@@ -12118,14 +12404,21 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
                             .find(|t| t.id == source_id)
                             .map(|t| t.url.clone())
                             .unwrap_or_default();
-                        let gesture_on_link = app
-                            .last_gesture
-                            .filter(|(tab, at, _)| {
-                                *tab == source_id
-                                    && at.elapsed() < Duration::from_secs(5)
-                            })
-                            .map(|(_, _, link)| link)
-                            .unwrap_or(false);
+                        // Gestur dikonsumsi bukaan pertama
+                        // dari tab sumbernya dan hanya sah
+                        // dalam jendela pendek: satu klik
+                        // tautan asli tidak melisensi
+                        // popunder berikutnya.
+                        let gesture_on_link = match app.last_gesture {
+                            Some((tab, at, link)) if tab == source_id => {
+                                app.last_gesture = None;
+                                gesture_link_fresh(
+                                    at.elapsed().as_millis() as u64,
+                                    link,
+                                )
+                            }
+                            _ => false,
+                        };
                         let now = Instant::now();
                         app.background_opens.retain(|(_, at)| {
                             now.duration_since(*at) < Duration::from_secs(30)
@@ -12642,7 +12935,7 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
         match action {
             Action::Activate(i) => app.activate(window, i, w, h),
             Action::Close(i) => app.close_tab(window, i, w, h),
-            Action::NewTab => app.new_tab(window, Kind::Normal, HOME_URL, w, h, true),
+            Action::NewTab => app.new_tab_inherited(window, w, h),
             Action::Back => app.history_nav_active(true),
             Action::Forward => app.history_nav_active(false),
             Action::Reload => app.reload_active(window, false, w, h),
@@ -12893,7 +13186,7 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
             return;
         }
         match action {
-            "new" => app.new_tab(window, Kind::Normal, HOME_URL, w, h, true),
+            "new" => app.new_tab_inherited(window, w, h),
             "newSekaliPakai" => app.new_tab(window, Kind::SekaliPakai, HOME_URL, w, h, true),
             "newPriv" => app.new_tab(window, Kind::Private, HOME_URL, w, h, true),
             // Menu saja, sengaja tanpa shortcut keyboard.

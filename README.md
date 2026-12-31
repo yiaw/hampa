@@ -14,6 +14,14 @@ all: the engine starts only when the first site opens.
 
 ## Status
 
+> [!WARNING]
+> The latest published release (v0.19.40) lags behind the `main` branch
+> and does not yet include everything described below — in particular
+> crash recovery, the current popunder defense, and DPAPI-protected
+> profile storage landed on `main` after that release. The feature
+> list describes `main`; build from source if you need those fixes
+> before the next release is cut.
+
 Hampa is pre-1.0 (0.19.x) and developed in the open. The core browser is
 usable, but it has not yet earned a "daily driver" claim: some paths are
 covered by unit tests and a Windows cross-compile check only, without a
@@ -47,16 +55,16 @@ cargo xwin build --release --target x86_64-pc-windows-msvc   # cross-compile fro
 ## Why it stays light
 
 - **Native shell, lazy engine.** The home page and interface run with no
-  WebView2 process. One shared WebView2 environment serves normal and
+  web-engine process. One shared engine environment serves normal and
   private tabs and is created on the first site, not at startup.
-- **Sleeping tabs.** Background tabs are suspended (WebView2 `TrySuspend`
+- **Sleeping tabs.** Background tabs are suspended (engine suspend
   plus a low memory target), then put to sleep after the configured idle
   time (default 10 minutes): the renderer is shut down and only the URL
   and title are kept. At most 3 tabs stay awake; under memory pressure
   the least recently used background tab sleeps first. Clicking a tab
   wakes it at its previous scroll position.
 - **Honest RAM meter.** The toolbar shows the private memory of Hampa's
-  own process tree only — not every WebView2 process on the system.
+  own process tree only — not every engine process on the system.
   Clicking the meter sleeps the other tabs.
 
 Measured on 26 December 2026
@@ -79,7 +87,7 @@ benchmark.
 - Tabs: pinned tabs, named groups with collapse, duplicate, reopen closed
   tab/group, session restore with background tabs asleep, per-site zoom,
   tab mute, find in page.
-- Private tabs (Ctrl+Shift+N, WebView2 incognito, no history) and
+- Private tabs (Ctrl+Shift+N, incognito, no history) and
   disposable tabs (Ctrl+Shift+E: isolated data folder deleted on close,
   auto-close timer). Links opened from a private or disposable tab stay
   in that kind, so history and cookies never leak into the normal
@@ -97,7 +105,7 @@ benchmark.
   background opens are blocked. Clicked links and same-site opens
   behave normally.
 - Crash recovery: if a tab's renderer dies the page reloads; if the
-  WebView2 browser process dies the active tab is rebuilt from its
+  browser engine process dies the active tab is rebuilt from its
   saved URL instead of staying black, and background tabs rebuild when
   activated. Repeated crashes stop auto-recovering and offer Ctrl+R.
 - Reader mode, picture-in-picture, print to PDF, screenshot, QR code for
