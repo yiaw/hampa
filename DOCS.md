@@ -1,7 +1,7 @@
 # Hampa documentation
 
 Detail moved out of the README so the front page stays short. This
-describes the current `main` branch and the v0.19.45 release.
+describes the current `main` branch and the v0.19.46 release.
 
 ## Install detail
 
