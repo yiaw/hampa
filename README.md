@@ -56,7 +56,10 @@ bookmarks and history, ad and tracker blocking, popup and popunder
 defense, crash recovery, reader mode, picture-in-picture, downloads,
 unpacked-folder extensions, and Indonesian and English UI. Reader
 mode can save the article as a plain-text file for offline reading,
-or copy it to the clipboard.
+or copy it to the clipboard. Site information in the menu shows the
+real host and connection type of the active tab, including local and
+internal pages; an encrypted connection does not prove a site is
+honest, and certificate details are not shown.
 
 Full feature list, how it works, measurements, and limitations:
 [DOCS.md](DOCS.md).

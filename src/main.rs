@@ -10398,13 +10398,31 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
                     let cert_error = self
                         .site_info_tab
                         .and_then(|id| self.cert_error_for(id, &url));
-                    let security = classify_site_security(&url, cert_error);
+                    let info = site_security_info(&url, cert_error);
+                    let security = info.security;
                     let origin = site_origin(&url);
                     let mut rows: Vec<(String, String)> = Vec::new();
                     rows.push((
-                        site_security_label(security, en),
+                        site_security_headline(&info, en),
                         site_security_detail_label(security, en).into(),
                     ));
+                    // Host IDN unicode tidak punya origin
+                    // ketat buat izin/cookie, tapi identitas
+                    // aslinya tetap disebut apa adanya di
+                    // sini tanpa path/query/token.
+                    if origin.is_none() {
+                        if let Some(host) = &info.host {
+                            let host = clean_untrusted_text(host, 128);
+                            rows.push((
+                                format!("{}://{}", info.scheme, host),
+                                if en {
+                                    format!("Scheme {} \u{b7} host {}", info.scheme, host)
+                                } else {
+                                    format!("Skema {} \u{b7} host {}", info.scheme, host)
+                                },
+                            ));
+                        }
+                    }
                     if let Some(origin) = &origin {
                         let (scheme, authority) =
                             origin.split_once("://").unwrap_or(("", ""));
@@ -10445,7 +10463,7 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
                         ));
                     }
                     match security {
-                        SiteSecurity::Encrypted => rows.push((
+                        SiteSecurity::Encrypted | SiteSecurity::LocalHttps => rows.push((
                             if en {
                                 "Certificate details are not available from the host".into()
                             } else {
@@ -10479,7 +10497,7 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
                             },
                             String::new(),
                         )),
-                        SiteSecurity::NotAvailable => {}
+                        SiteSecurity::InternalPage | SiteSecurity::NotAvailable => {}
                     }
                     if origin.is_some() {
                         let session_note =

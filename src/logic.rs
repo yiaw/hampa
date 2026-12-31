@@ -14856,63 +14856,260 @@ pub enum SiteSecurity {
     /// HTTP ke localhost/IP privat: tetap tidak
     /// terenkripsi, tidak disebut aman.
     LocalHttp,
+    /// HTTPS ke localhost/IP privat: terenkripsi, tapi
+    /// lokal tidak otomatis berarti aman.
+    LocalHttps,
     /// Host menangkap error sertifikat buat host ini;
     /// kode kategori COREWEBVIEW2_WEB_ERROR_STATUS.
     InvalidCertificate(i32),
-    /// Beranda native/skema non-http(s): tidak ada
-    /// koneksi situs yang bisa dilaporkan.
+    /// Halaman file:/data:/about: bukan situs web, tidak
+    /// ada koneksi jaringan yang bisa dilaporkan.
+    InternalPage,
+    /// Beranda native/skema lain: tidak ada koneksi
+    /// situs yang bisa dilaporkan.
     NotAvailable,
+}
+
+/// Hasil parse info keamanan: klasifikasi plus skema dan
+/// host asli (userinfo dibuang, port nonstandar disebut
+/// terpisah). Path/query/fragment tidak pernah ikut,
+/// jadi token di URL tidak tampil di panel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SiteSecurityInfo {
+    pub security: SiteSecurity,
+    pub scheme: String,
+    pub host: Option<String>,
+    pub port: Option<u16>,
+}
+
+/// Lingkup host lokal: perangkat ini (loopback/localhost)
+/// atau jaringan lokal (IP privat/link-local/ULA).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalScope {
+    Device,
+    Network,
+}
+
+pub fn local_host_scope(host: &str) -> Option<LocalScope> {
+    let h = host.trim().trim_start_matches('[').trim_end_matches(']');
+    let h = h.to_ascii_lowercase();
+    if h == "localhost" || h.ends_with(".localhost") {
+        return Some(LocalScope::Device);
+    }
+    if let Ok(ip) = h.parse::<std::net::Ipv4Addr>() {
+        if ip.is_loopback() || ip.is_unspecified() {
+            return Some(LocalScope::Device);
+        }
+        if ip.is_private() || ip.is_link_local() {
+            return Some(LocalScope::Network);
+        }
+        return None;
+    }
+    if let Ok(ip) = h.parse::<std::net::Ipv6Addr>() {
+        if ip.is_loopback() || ip.is_unspecified() {
+            return Some(LocalScope::Device);
+        }
+        let seg = ip.segments();
+        if (seg[0] & 0xfe00) == 0xfc00 || (seg[0] & 0xffc0) == 0xfe80 {
+            return Some(LocalScope::Network);
+        }
+    }
+    None
 }
 
 /// Host lokal/privat buat label HTTP: localhost (termasuk
 /// subdomain .localhost), loopback, dan rentang IP privat
 /// RFC1918 + link-local + ULA/loopback IPv6. Hostname
-/// publik yang kebetulan mirip IP tidak lolos parse.
+/// publik yang kebetulan mirip IP tidak lolos parse, dan
+/// nama yang hanya mengandung kata localhost (mis.
+/// localhost.evil.example) bukan lokal.
 pub fn is_local_host(host: &str) -> bool {
-    let h = host.trim().trim_start_matches('[').trim_end_matches(']');
-    let h = h.to_ascii_lowercase();
-    if h == "localhost" || h.ends_with(".localhost") {
-        return true;
+    local_host_scope(host).is_some()
+}
+
+/// Parse skema+host asli buat info keamanan. Userinfo
+/// dibuang lewat '@' terakhir di authority, jadi
+/// https://bank.example@evil.example host-nya
+/// evil.example. Host IDN unicode dan punycode xn--
+/// diterima apa adanya (huruf kecil saja); ini hanya
+/// buat tampilan klasifikasi, kunci origin/izin/cookie
+/// tetap site_origin yang ketat. Port nonstandar
+/// disebut, port bawaan skema tidak. Path, query, dan
+/// fragment tidak pernah ikut hasil.
+pub fn site_security_info(url: &str, cert_error: Option<i32>) -> SiteSecurityInfo {
+    let none = |scheme: &str| SiteSecurityInfo {
+        security: SiteSecurity::NotAvailable,
+        scheme: scheme.to_string(),
+        host: None,
+        port: None,
+    };
+    let u = url.trim();
+    let Some((raw_scheme, rest)) = u.split_once(':') else {
+        return none("");
+    };
+    let scheme = raw_scheme.to_ascii_lowercase();
+    if scheme.is_empty()
+        || !scheme
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    {
+        return none("");
     }
-    if let Ok(ip) = h.parse::<std::net::Ipv4Addr>() {
-        return ip.is_loopback()
-            || ip.is_private()
-            || ip.is_link_local()
-            || ip.is_unspecified();
+    if matches!(scheme.as_str(), "file" | "data" | "about") {
+        // Isi data:/path file: bisa sensitif dan bukan
+        // identitas situs; cukup skemanya yang disebut.
+        return SiteSecurityInfo {
+            security: SiteSecurity::InternalPage,
+            scheme,
+            host: None,
+            port: None,
+        };
     }
-    if let Ok(ip) = h.parse::<std::net::Ipv6Addr>() {
-        let seg = ip.segments();
-        return ip.is_loopback()
-            || ip.is_unspecified()
-            || (seg[0] & 0xfe00) == 0xfc00
-            || (seg[0] & 0xffc0) == 0xfe80;
+    if scheme != "http" && scheme != "https" {
+        return none(&scheme);
     }
-    false
+    let Some(rest) = rest.strip_prefix("//") else {
+        return none(&scheme);
+    };
+    let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or("");
+    let hostport = authority.rsplit('@').next().unwrap_or("");
+    if hostport.is_empty() || hostport.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return none(&scheme);
+    }
+    let (host, port) = if let Some(after_bracket) = hostport.strip_prefix('[') {
+        let Some((inside, after)) = after_bracket.split_once(']') else {
+            return none(&scheme);
+        };
+        if inside.parse::<std::net::Ipv6Addr>().is_err() {
+            return none(&scheme);
+        }
+        let port = if after.is_empty() {
+            None
+        } else {
+            match after.strip_prefix(':').and_then(parse_origin_port) {
+                Some(p) => Some(p),
+                None => return none(&scheme),
+            }
+        };
+        (inside.to_ascii_lowercase(), port)
+    } else {
+        let (host, port) = match hostport.split_once(':') {
+            Some((h, p)) => {
+                if p.contains(':') {
+                    return none(&scheme);
+                }
+                match parse_origin_port(p) {
+                    Some(port) => (h, Some(port)),
+                    None => return none(&scheme),
+                }
+            }
+            None => (hostport, None),
+        };
+        let host = host.strip_suffix('.').unwrap_or(host).to_lowercase();
+        if host.is_empty()
+            || host.len() > 253
+            || host.starts_with('.')
+            || host.ends_with('.')
+            || host.contains("..")
+            || !host
+                .chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, '-' | '.' | '_'))
+        {
+            return none(&scheme);
+        }
+        (host, port)
+    };
+    let default_port = if scheme == "https" { 443 } else { 80 };
+    let port = port.filter(|p| *p != default_port);
+    let local = is_local_host(&host);
+    let security = match (scheme.as_str(), cert_error, local) {
+        ("https", Some(code), _) => SiteSecurity::InvalidCertificate(code),
+        ("https", None, true) => SiteSecurity::LocalHttps,
+        ("https", None, false) => SiteSecurity::Encrypted,
+        ("http", _, true) => SiteSecurity::LocalHttp,
+        _ => SiteSecurity::InsecureHttp,
+    };
+    SiteSecurityInfo {
+        security,
+        scheme,
+        host: Some(host),
+        port,
+    }
 }
 
 /// Klasifikasi keamanan dari URL tab aktif dan kode error
 /// sertifikat terakhir dari host buat host yang sama
 /// (None bila host tidak melaporkan apa-apa). Error
-/// sertifikat hanya berlaku di HTTPS; skema lain jujur
-/// tidak tersedia.
+/// sertifikat mengalahkan label HTTPS; skema file/data/
+/// about halaman internal, bukan situs web.
 pub fn classify_site_security(url: &str, cert_error: Option<i32>) -> SiteSecurity {
-    let Some(origin) = site_origin(url) else {
-        return SiteSecurity::NotAvailable;
+    site_security_info(url, cert_error).security
+}
+
+/// Judul baris utama panel Info situs: fakta koneksi
+/// plus host asli hasil parse, tidak pernah kata
+/// aman/tepercaya dari skema saja. HTTPS lokal dan HTTP
+/// lokal dibedakan perangkat ini vs jaringan lokal.
+pub fn site_security_headline(info: &SiteSecurityInfo, en: bool) -> String {
+    let host = info.host.as_deref().unwrap_or("");
+    let shown = match info.port {
+        Some(p) if host.contains(':') => format!("[{host}]:{p}"),
+        Some(p) => format!("{host}:{p}"),
+        None if host.contains(':') => format!("[{host}]"),
+        None => host.to_string(),
     };
-    let (scheme, authority) = origin.split_once("://").unwrap_or(("", ""));
-    let host = if let Some(rest) = authority.strip_prefix('[') {
-        rest.split(']').next().unwrap_or("")
-    } else {
-        authority.split(':').next().unwrap_or("")
-    };
-    match scheme {
-        "https" => match cert_error {
-            Some(code) => SiteSecurity::InvalidCertificate(code),
-            None => SiteSecurity::Encrypted,
+    let scope = local_host_scope(host);
+    match (info.security, en) {
+        (SiteSecurity::Encrypted, false) => {
+            format!("Koneksi HTTPS terenkripsi ke {shown}")
+        }
+        (SiteSecurity::Encrypted, true) => {
+            format!("Encrypted HTTPS connection to {shown}")
+        }
+        (SiteSecurity::LocalHttps, false) => match scope {
+            Some(LocalScope::Network) => {
+                format!("HTTPS ke jaringan lokal \u{2014} {shown}")
+            }
+            _ => format!("HTTPS ke perangkat ini \u{2014} {shown}"),
         },
-        "http" if is_local_host(host) => SiteSecurity::LocalHttp,
-        "http" => SiteSecurity::InsecureHttp,
-        _ => SiteSecurity::NotAvailable,
+        (SiteSecurity::LocalHttps, true) => match scope {
+            Some(LocalScope::Network) => {
+                format!("HTTPS to a local-network address \u{2014} {shown}")
+            }
+            _ => format!("HTTPS to this device \u{2014} {shown}"),
+        },
+        (SiteSecurity::InsecureHttp, false) => {
+            format!("Tidak terenkripsi (HTTP) \u{2014} {shown}")
+        }
+        (SiteSecurity::InsecureHttp, true) => {
+            format!("Not encrypted (HTTP) \u{2014} {shown}")
+        }
+        (SiteSecurity::LocalHttp, false) => match scope {
+            Some(LocalScope::Network) => {
+                format!("HTTP di jaringan lokal, tidak terenkripsi \u{2014} {shown}")
+            }
+            _ => {
+                format!("HTTP di perangkat ini, tidak terenkripsi \u{2014} {shown}")
+            }
+        },
+        (SiteSecurity::LocalHttp, true) => match scope {
+            Some(LocalScope::Network) => {
+                format!("Local-network HTTP, not encrypted \u{2014} {shown}")
+            }
+            _ => format!("HTTP on this device, not encrypted \u{2014} {shown}"),
+        },
+        (SiteSecurity::InvalidCertificate(_), _) => {
+            format!("{} \u{2014} {shown}", site_security_label(info.security, en))
+        }
+        (SiteSecurity::InternalPage, false) => format!(
+            "Halaman internal/khusus ({}:), bukan situs web",
+            info.scheme
+        ),
+        (SiteSecurity::InternalPage, true) => format!(
+            "Internal/special page ({}:), not a website",
+            info.scheme
+        ),
+        (SiteSecurity::NotAvailable, _) => site_security_label(info.security, en),
     }
 }
 
@@ -14924,11 +15121,11 @@ pub fn classify_site_security(url: &str, cert_error: Option<i32>) -> SiteSecurit
 /// label panelnya.
 pub fn address_security_icon(security: SiteSecurity) -> &'static str {
     match security {
-        SiteSecurity::Encrypted => "encrypted",
+        SiteSecurity::Encrypted | SiteSecurity::LocalHttps => "encrypted",
         SiteSecurity::InsecureHttp => "insecure",
         SiteSecurity::LocalHttp => "local",
         SiteSecurity::InvalidCertificate(_) => "invalid-cert",
-        SiteSecurity::NotAvailable => "none",
+        SiteSecurity::InternalPage | SiteSecurity::NotAvailable => "none",
     }
 }
 
@@ -14995,6 +15192,18 @@ pub fn site_security_label(security: SiteSecurity, en: bool) -> String {
         (SiteSecurity::LocalHttp, true) => {
             "Local HTTP, not encrypted".into()
         }
+        (SiteSecurity::LocalHttps, false) => {
+            "HTTPS lokal, terenkripsi".into()
+        }
+        (SiteSecurity::LocalHttps, true) => {
+            "Local HTTPS, encrypted".into()
+        }
+        (SiteSecurity::InternalPage, false) => {
+            "Halaman internal/khusus, bukan situs web".into()
+        }
+        (SiteSecurity::InternalPage, true) => {
+            "Internal/special page, not a website".into()
+        }
         (SiteSecurity::InvalidCertificate(code), false) => {
             match cert_error_category(code, false) {
                 Some(cat) => {
@@ -15028,10 +15237,10 @@ pub fn site_security_label(security: SiteSecurity, en: bool) -> String {
 pub fn site_security_detail_label(security: SiteSecurity, en: bool) -> &'static str {
     match (security, en) {
         (SiteSecurity::Encrypted, false) => {
-            "Data antara kamu dan situs ini terenkripsi. Ini tidak menjamin situsnya jujur."
+            "Data antara kamu dan situs ini terenkripsi. Ini tidak menjamin situsnya jujur atau pemiliknya pihak yang diklaim halaman. Detail dan status verifikasi sertifikat tidak tersedia di panel ini."
         }
         (SiteSecurity::Encrypted, true) => {
-            "Data between you and this site is encrypted. This does not guarantee the site is honest."
+            "Data between you and this site is encrypted. This does not guarantee the site is honest or owned by whoever the page claims. Certificate details and verification status are not available in this panel."
         }
         (SiteSecurity::InsecureHttp, false) => {
             "Data yang kamu kirim ke situs ini bisa dibaca atau diubah pihak lain di jaringan. Jangan masukkan kata sandi atau data penting."
@@ -15044,6 +15253,18 @@ pub fn site_security_detail_label(security: SiteSecurity, en: bool) -> &'static 
         }
         (SiteSecurity::LocalHttp, true) => {
             "A local or private-network address, still not encrypted. This is not a guarantee the connection is safe."
+        }
+        (SiteSecurity::LocalHttps, false) => {
+            "Koneksi ke alamat lokal terenkripsi. Lokal tidak otomatis berarti aman, dan detail sertifikat tidak tersedia di panel ini."
+        }
+        (SiteSecurity::LocalHttps, true) => {
+            "The connection to this local address is encrypted. Local does not automatically mean safe, and certificate details are not available in this panel."
+        }
+        (SiteSecurity::InternalPage, false) => {
+            "Tidak ada koneksi situs yang bisa dilaporkan. Ini bukan jaminan isi halamannya aman."
+        }
+        (SiteSecurity::InternalPage, true) => {
+            "There is no site connection to report. This is not a guarantee the page content is safe."
         }
         (SiteSecurity::InvalidCertificate(_), false) => {
             "Koneksi tidak bisa dipastikan aman. Jangan masukkan kata sandi atau data penting."
@@ -15061,9 +15282,11 @@ pub fn site_security_detail_label(security: SiteSecurity, en: bool) -> &'static 
 }
 
 /// Keadaan item menu Info situs tab aktif, pola yang
-/// sama dengan mode baca/PiP: "ok" hanya halaman
-/// http/https yang webview-nya hidup (tab privat dan
-/// Sekali Pakai termasuk, izin profilnya tidak ikut
+/// sama dengan mode baca/PiP: "ok" halaman http/https
+/// dan internal file/data/about yang webview-nya hidup
+/// (tab privat dan Sekali Pakai termasuk, izin
+/// profilnya tidak ikut ditampilkan; halaman internal
+/// hanya diklasifikasi dari skema, isinya tidak
 /// ditampilkan). Beranda native "home" tidak pernah
 /// membuat WebView2, tab tanpa webview "sleeping"
 /// tidak dibangunkan diam-diam, skema lain "invalid".
@@ -15075,10 +15298,9 @@ pub fn site_info_menu_state(url: &str, has_view: bool) -> &'static str {
     if !has_view {
         return "sleeping";
     }
-    if site_origin(url).is_some() {
-        "ok"
-    } else {
-        "invalid"
+    match site_security_info(url, None).security {
+        SiteSecurity::NotAvailable => "invalid",
+        _ => "ok",
     }
 }
 
@@ -25518,10 +25740,18 @@ mod tests {
         );
         // Beranda native dan skema lain: tidak tersedia,
         // tidak pernah disebut terenkripsi/aman.
-        for url in [HOME_URL, "about:blank", "file:///C:/x.html", ""] {
+        for url in [HOME_URL, ""] {
             assert_eq!(
                 classify_site_security(url, None),
                 SiteSecurity::NotAvailable,
+                "{url}"
+            );
+        }
+        // file/data/about: halaman internal, bukan situs.
+        for url in ["about:blank", "file:///C:/x.html", "data:text/html,halo"] {
+            assert_eq!(
+                classify_site_security(url, None),
+                SiteSecurity::InternalPage,
                 "{url}"
             );
         }
@@ -25530,6 +25760,103 @@ mod tests {
             site_origin("https://user:rahasia@example.com:8443/x?y=1"),
             Some("https://example.com:8443".into())
         );
+    }
+
+    #[test]
+    fn info_keamanan_host_asli_dan_kasus_tepi() {
+        // Userinfo menipu: host asli yang disebut, nama
+        // sebelum @ tidak pernah jadi host di headline.
+        let info = site_security_info(
+            "https://login.bank-contoh.id@evil.example/login?token=rahasia",
+            None,
+        );
+        assert_eq!(info.security, SiteSecurity::Encrypted);
+        assert_eq!(info.host.as_deref(), Some("evil.example"));
+        let headline = site_security_headline(&info, false);
+        assert!(headline.contains("evil.example"), "{headline}");
+        assert!(!headline.contains("bank-contoh"), "{headline}");
+        assert!(!headline.contains("rahasia"), "{headline}");
+        // Nama mengandung localhost bukan lokal.
+        assert_eq!(
+            classify_site_security("http://localhost.evil.example/", None),
+            SiteSecurity::InsecureHttp
+        );
+        assert_eq!(
+            classify_site_security("http://evil-localhost.example/", None),
+            SiteSecurity::InsecureHttp
+        );
+        // Lingkup lokal: perangkat ini vs jaringan lokal,
+        // HTTP dan HTTPS dibedakan, lokal HTTPS bukan
+        // label publik dan tetap tidak disebut aman.
+        for url in ["http://localhost/", "http://127.0.0.1/", "http://[::1]/"] {
+            let info = site_security_info(url, None);
+            assert_eq!(info.security, SiteSecurity::LocalHttp, "{url}");
+            assert_eq!(
+                local_host_scope(info.host.as_deref().unwrap()),
+                Some(LocalScope::Device),
+                "{url}"
+            );
+            assert!(
+                site_security_headline(&info, false).contains("perangkat ini"),
+                "{url}"
+            );
+        }
+        let lan = site_security_info("http://192.168.1.1/admin", None);
+        assert_eq!(
+            local_host_scope(lan.host.as_deref().unwrap()),
+            Some(LocalScope::Network)
+        );
+        assert!(site_security_headline(&lan, false).contains("jaringan lokal"));
+        let local_https = site_security_info("https://localhost:8443/", None);
+        assert_eq!(local_https.security, SiteSecurity::LocalHttps);
+        assert_eq!(local_https.port, Some(8443));
+        assert!(site_security_headline(&local_https, false)
+            .contains("localhost:8443"));
+        assert!(site_security_detail_label(SiteSecurity::LocalHttps, false)
+            .contains("tidak otomatis berarti aman"));
+        // Sertifikat bermasalah mengalahkan HTTPS lokal juga.
+        assert_eq!(
+            classify_site_security("https://localhost/", Some(5)),
+            SiteSecurity::InvalidCertificate(5)
+        );
+        // Port bawaan tidak disebut, nonstandar disebut.
+        assert_eq!(
+            site_security_info("https://example.com:443/", None).port,
+            None
+        );
+        assert_eq!(
+            site_security_info("http://example.com:8080/", None).port,
+            Some(8080)
+        );
+        // Punycode dan IDN unicode apa adanya.
+        assert_eq!(
+            site_security_info("https://xn--nxasmq6b.example/", None)
+                .host
+                .as_deref(),
+            Some("xn--nxasmq6b.example")
+        );
+        let idn = site_security_info("https://m\u{fc}nchen.example/", None);
+        assert_eq!(idn.security, SiteSecurity::Encrypted);
+        assert_eq!(idn.host.as_deref(), Some("m\u{fc}nchen.example"));
+        // Internal: skema saja, isi/path tidak bocor.
+        for (url, scheme) in [
+            ("file:///C:/rahasia/dokumen.html", "file"),
+            ("data:text/html,kode-rahasia", "data"),
+            ("about:blank", "about"),
+        ] {
+            let info = site_security_info(url, None);
+            assert_eq!(info.security, SiteSecurity::InternalPage, "{url}");
+            assert_eq!(info.scheme, scheme, "{url}");
+            assert_eq!(info.host, None, "{url}");
+            let headline = site_security_headline(&info, false);
+            assert!(headline.contains(scheme), "{headline}");
+            assert!(!headline.contains("rahasia"), "{headline}");
+        }
+        // Label jujur: HTTPS tidak pernah aman/tepercaya,
+        // status sertifikat disebut tidak tersedia.
+        let detail = site_security_detail_label(SiteSecurity::Encrypted, false);
+        assert!(detail.contains("tidak menjamin situsnya jujur"));
+        assert!(detail.contains("status verifikasi sertifikat tidak tersedia"));
     }
 
     #[test]
@@ -25952,9 +26279,14 @@ mod tests {
         assert_eq!(site_info_menu_state("http://192.168.1.1/", true), "ok");
         assert_eq!(site_info_menu_label("ok", false), "Info situs");
         assert_eq!(site_info_menu_label("ok", true), "Site information");
+        // Halaman internal boleh dibuka panelnya buat
+        // klasifikasi skema saja; tab tidur tetap tidak
+        // dibangunkan, skema asing tetap invalid.
         for url in ["about:blank", "data:text/html,halo", "file:///C:/a.html"] {
-            assert_eq!(site_info_menu_state(url, true), "invalid", "{url}");
+            assert_eq!(site_info_menu_state(url, true), "ok", "{url}");
+            assert_eq!(site_info_menu_state(url, false), "sleeping", "{url}");
         }
+        assert_eq!(site_info_menu_state("javascript:alert(1)", true), "invalid");
         assert!(site_info_menu_label("invalid", false)
             .contains("tidak tersedia di halaman ini"));
         // HTTPS terenkripsi tanpa klaim situs jujur;
