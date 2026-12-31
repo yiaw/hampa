@@ -895,7 +895,17 @@ unsafe fn paint(hwnd: HWND, sh: &Shared) {
     let tabs = tab_rects(w, snap.tabs.len(), scale);
     for (i, (tab, r)) in snap.tabs.iter().zip(tabs.iter()).enumerate() {
         let hovered = in_rect(r, sh.hover.0, sh.hover.1);
-        round_card(mem, r, if hovered && i != snap.active { p.field } else { p.bg2 }, p.line);
+        // Tab aktif harus terbaca sekilas: isian lebih terang
+        // dan garis aksen, tab lain menyatu latar. Sebelumnya
+        // semua tab isian sama, bedanya cuma garis atas tipis.
+        let (fill_c, line_c) = if i == snap.active {
+            (p.field, p.accent)
+        } else if hovered {
+            (p.bg2, p.line)
+        } else {
+            (p.bg, p.line)
+        };
+        round_card(mem, r, fill_c, line_c);
         if i == snap.active {
             let top = RECT { left: r.left + s(scale, 8), right: r.right - s(scale, 8), bottom: r.top + s(scale, 3), ..*r };
             fill(mem, &top, p.accent);
@@ -986,6 +996,9 @@ unsafe fn paint(hwnd: HWND, sh: &Shared) {
     let bar = RECT { left: 0, top: s(scale, 40), right: w, bottom: s(scale, CHROME_H) };
     fill(mem, &bar, p.bg2);
     let rects = toolbar_rects(w, scale);
+    // Ikon toolbar pakai font 18px: glyph 14px terbaca
+    // mungil di area klik 38px dan kalah dari chip RAM.
+    SelectObject(mem, sh.font_reader as _);
     let glyphs = ["←", "→", "↻", "⌂"];
     for (i, g) in glyphs.iter().enumerate() {
         if in_rect(&rects[i], sh.hover.0, sh.hover.1) {
@@ -993,6 +1006,7 @@ unsafe fn paint(hwnd: HWND, sh: &Shared) {
         }
         text(mem, &rects[i], g, p.fg, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
     }
+    SelectObject(mem, sh.font as _);
     let er = base_edit_rect(w, scale);
     let pill = RECT { left: er.left - s(scale, 6), top: s(scale, 46), right: er.right + s(scale, 2), bottom: s(scale, 82) };
     round_card(mem, &pill, p.field, p.line);
@@ -1034,6 +1048,7 @@ unsafe fn paint(hwnd: HWND, sh: &Shared) {
             DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
         );
     }
+    SelectObject(mem, sh.font_reader as _);
     text(
         mem,
         &rects[4],
@@ -1041,12 +1056,15 @@ unsafe fn paint(hwnd: HWND, sh: &Shared) {
         if snap.bookmarked { p.accent } else { p.fg },
         DT_SINGLELINE | DT_VCENTER | DT_CENTER,
     );
+    SelectObject(mem, sh.font as _);
     round_card(mem, &rects[5], p.bg2, p.line);
+    // Meter RAM informasi latar, bukan aksi: teks redup
+    // supaya tidak jadi elemen paling mencolok di toolbar.
     text(
         mem,
         &rects[5],
         &format!("RAM {} MB", snap.ram_mb),
-        p.accent,
+        p.muted,
         DT_SINGLELINE | DT_VCENTER | DT_CENTER,
     );
     let dl = if snap.downloads_active > 0 {
@@ -1054,8 +1072,10 @@ unsafe fn paint(hwnd: HWND, sh: &Shared) {
     } else {
         "↓".to_string()
     };
+    SelectObject(mem, sh.font_reader as _);
     text(mem, &rects[6], &dl, p.fg, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
     text(mem, &rects[7], "⋮", p.fg, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
+    SelectObject(mem, sh.font as _);
 
     if snap.panel != Panel::None {
         paint_panel(mem, w, h, sh, &p);
@@ -1151,7 +1171,9 @@ unsafe fn paint_home(hdc: HDC, w: i32, h: i32, sh: &Shared, p: &Palette) {
         let vr = RECT { left: r.left + s(scale, 14), top: r.top + s(scale, 32), right: r.right - s(scale, 8), bottom: r.top + s(scale, 66) };
         text(hdc, &vr, value, p.fg, DT_SINGLELINE | DT_VCENTER);
         SelectObject(hdc, sh.font as _);
-        let sr = RECT { left: r.left + s(scale, 14), top: r.top + s(scale, 66), right: r.right - s(scale, 8), bottom: r.bottom - s(scale, 4) };
+        // Sub teks berhenti di atas jalur progress: sebelumnya
+        // bar menimpa baris "dari batas ..." di kartu RAM.
+        let sr = RECT { left: r.left + s(scale, 14), top: r.top + s(scale, 64), right: r.right - s(scale, 8), bottom: r.bottom - s(scale, 14) };
         text(hdc, &sr, sub, p.muted, DT_SINGLELINE | DT_VCENTER);
         if i == 0 {
             let ratio = if snap.ram_limit_mb > 0 {
@@ -1159,11 +1181,16 @@ unsafe fn paint_home(hdc: HDC, w: i32, h: i32, sh: &Shared, p: &Palette) {
             } else {
                 0.0
             };
-            let bar = RECT {
+            let track = RECT {
                 left: r.left + s(scale, 14),
                 top: r.bottom - s(scale, 10),
-                right: r.left + s(scale, 14) + ((r.right - r.left - s(scale, 28)) as f64 * ratio) as i32,
-                bottom: r.bottom - s(scale, 5),
+                right: r.right - s(scale, 14),
+                bottom: r.bottom - s(scale, 6),
+            };
+            fill(hdc, &track, p.line);
+            let bar = RECT {
+                right: track.left + ((track.right - track.left) as f64 * ratio) as i32,
+                ..track
             };
             fill(hdc, &bar, p.accent);
         }
@@ -1172,10 +1199,21 @@ unsafe fn paint_home(hdc: HDC, w: i32, h: i32, sh: &Shared, p: &Palette) {
     let rects = shortcut_rects(w, h, scale);
     for ((name, _, icon), r) in SHORTCUTS.iter().zip(rects.iter()) {
         round_card(hdc, r, p.bg2, p.line);
-        let ir = RECT { left: r.left + s(scale, 12), top: r.top + s(scale, 10), right: r.left + s(scale, 52), bottom: r.top + s(scale, 40) };
-        text(hdc, &ir, icon, p.accent, DT_SINGLELINE | DT_VCENTER);
-        let nr = RECT { left: r.left + s(scale, 12), top: r.top + s(scale, 38), right: r.right - s(scale, 8), bottom: r.bottom - s(scale, 4) };
-        text(hdc, &nr, name, p.fg, DT_SINGLELINE | DT_VCENTER);
+        // Inisial dalam kotak ikon dan nama di sampingnya
+        // tengah tegak: kartu tidak lagi terasa kosong dengan
+        // huruf kecil melayang di pojok atas.
+        let ir = RECT {
+            left: r.left + s(scale, 14),
+            top: (r.top + r.bottom) / 2 - s(scale, 19),
+            right: r.left + s(scale, 52),
+            bottom: (r.top + r.bottom) / 2 + s(scale, 19),
+        };
+        round_card(hdc, &ir, p.field, p.line);
+        SelectObject(hdc, sh.font_reader as _);
+        text(hdc, &ir, icon, p.accent, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
+        SelectObject(hdc, sh.font as _);
+        let nr = RECT { left: ir.right + s(scale, 12), top: r.top, right: r.right - s(scale, 8), bottom: r.bottom };
+        text(hdc, &nr, name, p.fg, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
     }
 }
 
