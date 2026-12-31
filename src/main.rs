@@ -44,7 +44,7 @@ mod app {
     use std::path::{Path, PathBuf};
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
     use tao::dpi::{LogicalPosition, LogicalSize};
-    use tao::event::{Event, WindowEvent};
+    use tao::event::{Event, StartCause, WindowEvent};
     use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
     use tao::platform::windows::WindowExtWindows;
     use tao::window::WindowBuilder;
@@ -2100,6 +2100,14 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
         /// `pip_pending` = (token, id tab, URL) permintaan
         /// menu yang sedang terbang.
         pip_tab: Option<u64>,
+        /// Keadaan layout terakhir per tab: (ptr webview,
+        /// tampil, memori rendah, suspend, lebar, tinggi).
+        /// Tick 1 detik tidak boleh memanggil set_visible/
+        /// set_bounds/Resume/TrySuspend ulang tanpa perubahan:
+        /// itu yang bikin kursor tangan di atas link berkedip
+        /// tiap detik. Webview baru (crash recovery/bangun)
+        /// ptr-nya beda, jadi selalu diterapkan sekali.
+        layout_cache: std::collections::HashMap<u64, (usize, bool, bool, bool, u64, u64)>,
         pip_token: u64,
         /// URL tab pemilik PiP saat masuk; navigasi ke URL
         /// lain membersihkan status, navigasi sehalaman tidak.
@@ -3023,28 +3031,49 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
 
         fn layout(&mut self, w: f64, h: f64) {
             let rect = self.content_rect(w, h);
+            let alive: Vec<u64> = self.tabs.iter().map(|t| t.id).collect();
+            self.layout_cache.retain(|id, _| alive.contains(id));
             for (i, tab) in self.tabs.iter().enumerate() {
                 if let Some(view) = &tab.view {
                     let show = i == self.active && self.panel == Panel::None;
-                    let _ = view.set_visible(show);
                     // Tab pemilik picture-in-picture dikecualikan
                     // dari perlakuan latar selama PiP aktif
                     // menurut status terakhir dari halaman:
                     // pindah tab boleh, PiP tetap jalan, jadi
                     // memorinya Normal dan tidak di-suspend.
                     let pip_owner = self.pip_tab == Some(tab.id);
+                    let low = i != self.active && !pip_owner;
+                    let suspend = i != self.active && !pip_owner;
+                    // Hanya terapkan saat keadaan berubah. Tick
+                    // berkala yang memanggil set_visible/
+                    // set_bounds/Resume ulang tiap detik membuat
+                    // kursor tangan di atas link berkedip.
+                    use windows_core::Interface;
+                    let state = (
+                        view.webview().as_raw() as usize,
+                        show,
+                        low,
+                        suspend,
+                        w.to_bits(),
+                        h.to_bits(),
+                    );
+                    if self.layout_cache.get(&tab.id) == Some(&state) {
+                        continue;
+                    }
+                    self.layout_cache.insert(tab.id, state);
+                    let _ = view.set_visible(show);
                     // Tab latar: target memori Low WebView2, state
                     // tetap hidup tapi renderer melepas cache-nya.
-                    let _ = view.set_memory_usage_level(if i == self.active || pip_owner {
-                        MemoryUsageLevel::Normal
-                    } else {
+                    let _ = view.set_memory_usage_level(if low {
                         MemoryUsageLevel::Low
+                    } else {
+                        MemoryUsageLevel::Normal
                     });
                     // Tab latar di-suspend beneran (TrySuspend):
                     // renderer dibekukan, state halaman tetap,
                     // RAM-nya dilepas. Tab aktif dan pemilik PiP
                     // dibangunkan/tidak dibekukan.
-                    suspend_view(view, i != self.active && !pip_owner);
+                    suspend_view(view, suspend);
                     if show {
                         let _ = view.set_bounds(rect);
                     }
@@ -11440,6 +11469,7 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
             reader_fold_rows: Vec::new(),
             reader_fold_overrides: Vec::new(),
             pip_tab: None,
+            layout_cache: Default::default(),
             pip_token: 0,
             pip_url: String::new(),
             pip_pending: None,
@@ -11636,7 +11666,12 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
                     app.layout(win_w, win_h);
                     app.sync();
                 }
-                Event::MainEventsCleared => {
+                // Bangun WaitUntil datang sebagai ResumeTimeReached,
+                // bukan MainEventsCleared: tanpa ini tick 1 detik
+                // (meter RAM, tidur tab, kedaluwarsa sekali pakai)
+                // berhenti saat idle dan angka RAM stuck.
+                Event::MainEventsCleared
+                | Event::NewEvents(StartCause::ResumeTimeReached { .. }) => {
                     if pending_wake {
                         pending_wake = false;
                         let i = app.active;

@@ -2779,7 +2779,21 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 }).unwrap_or(false)
             });
             if changed {
-                InvalidateRect(hwnd, std::ptr::null(), 0);
+                // Hover hanya mengubah strip chrome; invalidate
+                // penuh menimpa area WebView2 dan kursor link
+                // berkedip.
+                let mut client: RECT = std::mem::zeroed();
+                GetClientRect(hwnd, &mut client);
+                let scale = SHARED.with(|cell| {
+                    cell.borrow().as_ref().map(|sh| sh.snap.scale).unwrap_or(1.0)
+                });
+                let strip = RECT {
+                    left: 0,
+                    top: 0,
+                    right: client.right,
+                    bottom: s(scale, CHROME_H),
+                };
+                InvalidateRect(hwnd, &strip, 0);
             }
             0
         }
@@ -3548,6 +3562,20 @@ pub fn take_actions() -> Vec<Action> {
 /// selama pengguna sedang mengetik di kolom alamat.
 pub fn sync(hwnd_isize: isize, snap: Snap) {
     unsafe {
+        // Transisi panel/beranda ke halaman tetap invalidate
+        // penuh sekali supaya lukisan panel lama terhapus.
+        let was_full = SHARED.with(|cell| {
+            cell.borrow()
+                .as_ref()
+                .map(|sh| sh.snap.panel != Panel::None || sh.snap.home_active)
+                .unwrap_or(true)
+        });
+        let chrome_only = !was_full
+            && hampa::logic::chrome_only_invalidate(
+                snap.panel != Panel::None,
+                snap.home_active,
+            );
+        let snap_scale = snap.scale;
         let hwnd = hwnd_isize as HWND;
         let mut client = RECT { left: 0, top: 0, right: 0, bottom: 0 };
         GetClientRect(hwnd, &mut client);
@@ -3715,7 +3743,22 @@ pub fn sync(hwnd_isize: isize, snap: Snap) {
         } else {
             layout_edit(hwnd);
         }
-        InvalidateRect(hwnd, std::ptr::null(), 0);
+        if chrome_only {
+            // Halaman WebView2 tampil: tick 1 detik hanya
+            // melukis ulang strip chrome (tab bar, bilah
+            // alamat, meter RAM, toast). Invalidate penuh
+            // menimpa area konten dan kursor tangan di atas
+            // link berkedip jadi panah tiap tick.
+            let strip = RECT {
+                left: 0,
+                top: 0,
+                right: client.right,
+                bottom: s(snap_scale, CHROME_H),
+            };
+            InvalidateRect(hwnd, &strip, 0);
+        } else {
+            InvalidateRect(hwnd, std::ptr::null(), 0);
+        }
     }
 }
 

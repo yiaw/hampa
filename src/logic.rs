@@ -14117,6 +14117,17 @@ pub fn sync_address_text(tab_changed: bool, edit_focused: bool, restore: bool) -
     tab_changed || restore || !edit_focused
 }
 
+/// Sync berkala (tick 1 detik) hanya boleh menginvalidate
+/// strip chrome bila halaman WebView2 yang tampil: panel
+/// native dan beranda dilukis induk sampai bawah, jadi
+/// keduanya tetap invalidate penuh. Invalidate penuh tiap
+/// detik di atas halaman membuat lukisan induk menimpa
+/// area konten dan kursor tangan di atas link berkedip
+/// balik jadi panah tiap tick.
+pub fn chrome_only_invalidate(panel_open: bool, home_active: bool) -> bool {
+    !panel_open && !home_active
+}
+
 /// Kategori error sertifikat dari kode
 /// COREWEBVIEW2_WEB_ERROR_STATUS host; kode di luar
 /// daftar sertifikat tidak diberi kategori karangan.
@@ -24003,6 +24014,12 @@ mod tests {
         assert!(!sync_address_text(false, true, false));
         assert!(sync_address_text(false, true, true));
         assert!(sync_address_text(false, false, false));
+        // Tick berkala di atas halaman hanya strip chrome,
+        // supaya kursor link tidak berkedip; panel/beranda
+        // lukisan induk penuh tetap invalidate penuh.
+        assert!(chrome_only_invalidate(false, false));
+        assert!(!chrome_only_invalidate(true, false));
+        assert!(!chrome_only_invalidate(false, true));
         // Gembok hanya HTTPS bersih; HTTP dan sertifikat
         // bermasalah peringatan; beranda tanpa ikon.
         assert_eq!(
