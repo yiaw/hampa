@@ -15471,6 +15471,109 @@ pub fn copy_full_address_failure_toast(en: bool) -> &'static str {
     }
 }
 
+/// Nilai + jumlah dibuang baris "Salin alamat bersih"
+/// panel Info situs: inti clean_address yang sama dengan
+/// menu Salin alamat bersih (parameter pelacak dan
+/// rahasia bernama dikenal dibuang, userinfo dibuang
+/// seluruhnya), bukan daftar kedua yang bisa beda.
+/// Path, query, dan fragment lain dipertahankan apa
+/// adanya, jadi rahasia di path atau di nama parameter
+/// yang tidak dikenal tetap ikut tersalin: barisnya
+/// wajib jujur soal itu sebelum klik dan tidak pernah
+/// menjanjikan alamatnya aman. Hanya http/https berhost
+/// sah (gerbang yang sama dengan Salin alamat lengkap:
+/// host angka bertitik tidak sah, punycode rusak, port
+/// tidak sah ditolak); file/data/about/blob/beranda/
+/// skema lain None, barisnya nonaktif beralasan dan
+/// clipboard tidak diubah. Spasi/karakter kontrol di
+/// mana pun menolak alamatnya. Judul baris dan toast
+/// tidak menampilkan nilainya; toast sesudah memakai
+/// clean_address_toast yang menyebut jumlah dibuang.
+/// Murni membaca URL di memori: nol proses, renderer,
+/// atau fetch baru.
+pub fn copy_clean_address_value(url: &str) -> Option<(String, usize)> {
+    if url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+    // Gerbang kesahihan yang sama dengan Salin alamat
+    // lengkap; nilainya sendiri tidak dipakai supaya
+    // alamat bersih tetap hasil inti clean_address.
+    copy_origin_value(url)?;
+    // Skema tidak peka huruf besar/kecil, sedangkan inti
+    // clean_address hanya menerima awalan huruf kecil:
+    // normalkan skemanya saja, sisa alamat persis.
+    let (scheme, rest) = url.split_once("://")?;
+    let normalized = format!("{}://{rest}", scheme.to_ascii_lowercase());
+    clean_address(&normalized)
+}
+
+/// Judul + rincian baris "Salin alamat bersih": judul
+/// tidak menampilkan nilainya (path/query lain bisa
+/// memuat rahasia), jadi rincian sebelum klik yang
+/// wajib jujur: hanya parameter pelacak/rahasia yang
+/// dikenal dan userinfo yang dibuang, path dan
+/// parameter lain tetap ikut, jadi rahasia di path atau
+/// nama parameter tak dikenal tetap tersalin dan ini
+/// bukan jaminan aman (toast sesudah klik saja tidak
+/// cukup). Di tab privat/sekali pakai rincian juga
+/// menyebut clipboard sistem tetap bisa dibaca aplikasi
+/// lain walau penyalinannya in-process. Tanpa alamat
+/// sah baris tetap tampil nonaktif beralasan, bukan
+/// hilang diam-diam atau menyalin alamat basi.
+pub fn copy_clean_address_row(
+    value: Option<&str>,
+    en: bool,
+    private: bool,
+) -> (String, String) {
+    match value {
+        Some(_) => {
+            let mut detail = if en {
+                "Only known tracking/sensitive parameters and userinfo are removed \u{2014} the path and other query/fragment parts stay, so secrets in the path or under unknown parameter names still copy; not a safety guarantee."
+                    .to_string()
+            } else {
+                "Hanya parameter pelacak/rahasia yang dikenal dan userinfo yang dibuang \u{2014} path dan parameter lain tetap ikut, jadi rahasia di path atau nama parameter tak dikenal tetap tersalin; bukan jaminan aman."
+                    .to_string()
+            };
+            if private {
+                detail.push_str(if en {
+                    " Other apps can still read the current clipboard."
+                } else {
+                    " Aplikasi lain tetap dapat membaca clipboard saat ini."
+                });
+            }
+            (
+                if en {
+                    "Copy clean address".into()
+                } else {
+                    "Salin alamat bersih".into()
+                },
+                detail,
+            )
+        }
+        None => (
+            if en {
+                "Copy clean address".into()
+            } else {
+                "Salin alamat bersih".into()
+            },
+            if en {
+                "Clean address is not available for this page.".into()
+            } else {
+                "Alamat bersih tidak tersedia untuk halaman ini.".into()
+            },
+        ),
+    }
+}
+
+/// Toast gagal salin alamat bersih, tanpa memuat alamat.
+pub fn copy_clean_address_failure_toast(en: bool) -> &'static str {
+    if en {
+        "Failed to copy clean address"
+    } else {
+        "Gagal menyalin alamat bersih"
+    }
+}
+
 /// Keadaan ikon keamanan bilah alamat dari klasifikasi
 /// yang sama dengan panel Info situs: gembok hanya buat
 /// HTTPS tanpa error sertifikat host, peringatan buat
@@ -26572,6 +26675,125 @@ mod tests {
         assert_eq!(
             copy_full_address_failure_toast(true),
             "Failed to copy full address"
+        );
+    }
+
+    #[test]
+    fn salin_alamat_bersih_panel_info_situs() {
+        // Inti clean_address yang sama dengan menu:
+        // parameter pelacak + rahasia bernama dikenal dan
+        // userinfo dibuang, jumlahnya dilaporkan buat
+        // toast, parameter lain/path/fragment tetap.
+        let (value, removed) = copy_clean_address_value(
+            "https://user:sandi@contoh.id:8443/a/b?utm_source=x&token=RAHASIA&id=7#bab",
+        )
+        .unwrap();
+        assert_eq!(value, "https://contoh.id:8443/a/b?id=7#bab");
+        assert_eq!(removed, 2);
+        assert_eq!(
+            copy_clean_address_value(
+                "https://bank.example:443@evil.example/login?fbclid=abc&next=a@b"
+            ),
+            Some((
+                "https://evil.example/login?next=a@b".to_string(),
+                1
+            ))
+        );
+        // Sudah bersih: nilai utuh, jumlah nol, toast
+        // jujur tidak ada yang dibuang. Skema huruf besar
+        // dinormalkan, sisa alamat persis.
+        assert_eq!(
+            copy_clean_address_value("HTTPS://Example.COM/A?B=1#C"),
+            Some(("https://Example.COM/A?B=1#C".to_string(), 0))
+        );
+        assert!(clean_address_toast(0, false).contains("tidak ada"));
+        assert!(clean_address_toast(removed, false).contains('2'));
+        // Keterangan SEBELUM klik wajib jujur hanya yang
+        // dikenal dibuang, path/parameter lain tetap
+        // ikut, rahasia di path/nama tak dikenal tetap
+        // tersalin, bukan jaminan aman; judul tidak
+        // menampilkan nilainya.
+        let (title, detail) =
+            copy_clean_address_row(Some(&value), false, false);
+        assert_eq!(title, "Salin alamat bersih");
+        assert!(!title.contains("contoh"), "{title}");
+        assert!(
+            detail.contains(
+                "Hanya parameter pelacak/rahasia yang dikenal dan userinfo yang dibuang"
+            ),
+            "{detail}"
+        );
+        assert!(
+            detail.contains("path dan parameter lain tetap ikut"),
+            "{detail}"
+        );
+        assert!(
+            detail.contains(
+                "rahasia di path atau nama parameter tak dikenal tetap tersalin; bukan jaminan aman"
+            ),
+            "{detail}"
+        );
+        assert!(!detail.contains("clipboard"), "{detail}");
+        let (title, detail) =
+            copy_clean_address_row(Some(&value), true, false);
+        assert_eq!(title, "Copy clean address");
+        assert!(
+            detail.contains(
+                "Only known tracking/sensitive parameters and userinfo are removed"
+            ),
+            "{detail}"
+        );
+        assert!(
+            detail.contains("not a safety guarantee"),
+            "{detail}"
+        );
+        // Tab privat: rincian jujur clipboard sistem bisa
+        // dibaca aplikasi lain.
+        let (_, detail) = copy_clean_address_row(Some(&value), false, true);
+        assert!(detail.contains("dapat membaca clipboard"), "{detail}");
+        // Tanpa alamat http/https sah: tidak ada nilai,
+        // baris nonaktif beralasan dua bahasa, alamat di
+        // dalam blob: tidak diambil, spasi/karakter
+        // kontrol ditolak.
+        for url in [
+            "file:///C:/x.html",
+            "data:text/html,halo",
+            "about:blank",
+            "blob:https://example.com/550e8400-e29b-41d4-a716-446655440000",
+            HOME_URL,
+            "",
+            "ftp://example.com/x",
+            "https://example.com:99999/x",
+            "https:///x",
+            "https://999.1.1.1/x",
+            "https://xn--a.example/",
+            "https://contoh.id/a b?x=1",
+            "https://contoh.id/a\nhttps://jahat.example/",
+        ] {
+            assert_eq!(copy_clean_address_value(url), None, "{url}");
+        }
+        assert_eq!(
+            copy_clean_address_row(None, false, false),
+            (
+                "Salin alamat bersih".to_string(),
+                "Alamat bersih tidak tersedia untuk halaman ini."
+                    .to_string()
+            )
+        );
+        assert_eq!(
+            copy_clean_address_row(None, true, false),
+            (
+                "Copy clean address".to_string(),
+                "Clean address is not available for this page.".to_string()
+            )
+        );
+        assert_eq!(
+            copy_clean_address_failure_toast(false),
+            "Gagal menyalin alamat bersih"
+        );
+        assert_eq!(
+            copy_clean_address_failure_toast(true),
+            "Failed to copy clean address"
         );
     }
 

@@ -86,8 +86,11 @@ design, not a current benchmark.
 - Reader mode (including saving the article as a plain-text file
   or copying it to the clipboard),
   picture-in-picture, print to PDF, screenshot, QR code for the
-  current address, copy clean/Markdown links with tracking
-  parameters removed.
+  current address, copy clean/Markdown links with known
+  tracking/sensitive parameters removed (the path and other
+  parameters stay, so a clean copy is not a safety guarantee;
+  the same clean copy is also a row in site information, after
+  Copy full address).
 - Site permission prompts decided per origin and stored only in
   Hampa's own settings; private and disposable tabs are always asked
   and never stored.

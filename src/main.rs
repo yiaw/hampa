@@ -2334,6 +2334,13 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
         /// nonaktif beralasan dan tidak masuk peta klik
         /// ini.
         site_info_copy_full_address_row: Option<usize>,
+        /// Baris "Salin alamat bersih" render terakhir
+        /// panel Info situs, tepat sesudah baris "Salin
+        /// alamat lengkap"; hanya terisi bila halaman
+        /// punya alamat http/https sah, selain itu tampil
+        /// nonaktif beralasan dan tidak masuk peta klik
+        /// ini.
+        site_info_copy_clean_address_row: Option<usize>,
         /// Jenis izin yang baru dicabut dari panel Info
         /// situs ini: barisnya tetap tampil berlabel
         /// "Tanya dulu" di panel yang sama, urutan jenis
@@ -5220,6 +5227,7 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
             self.site_info_copy_host_row = None;
             self.site_info_copy_origin_row = None;
             self.site_info_copy_full_address_row = None;
+            self.site_info_copy_clean_address_row = None;
             self.site_info_revoked.clear();
         }
 
@@ -5322,9 +5330,18 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
         /// termasuk path/query/fragment, hanya userinfo
         /// dibuang (logic::copy_full_address_value;
         /// keterangan barisnya memperingatkan itu sebelum
-        /// klik karena query bisa berisi token),
-        /// ketiganya lewat jalur clipboard in-process
-        /// yang sama dengan salin alamat, termasuk tab
+        /// klik karena query bisa berisi token), dan
+        /// baris "Salin alamat bersih" sesudahnya
+        /// menyalin alamat yang sama lewat inti
+        /// clean_address menu (logic::
+        /// copy_clean_address_value: hanya parameter
+        /// pelacak/rahasia yang dikenal dan userinfo
+        /// dibuang, path dan parameter lain tetap ikut,
+        /// keterangan barisnya jujur soal itu sebelum
+        /// klik dan toast sesudah menyebut jumlah
+        /// dibuang), keempatnya lewat jalur clipboard
+        /// in-process yang sama dengan salin alamat,
+        /// termasuk tab
         /// privat/sekali pakai atas klik eksplisit ini;
         /// nilai dihitung dari URL panel yang sama
         /// dengan yang tampil, dan baris basi (tab aktif
@@ -5332,17 +5349,21 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
         /// navigasi, atau jenisnya berubah sesudah panel
         /// dibuka) tidak menyalin nilai lama. Toast host/
         /// origin menyebut nilai persis yang tersalin,
-        /// toast alamat lengkap menyebut alamat lengkap
-        /// tersalin tanpa menampilkan nilainya, kegagalan
-        /// dilaporkan jujur tanpa mengklaim tersalin.
+        /// toast alamat lengkap/bersih tidak menampilkan
+        /// nilainya (bersih menyebut jumlah dibuang),
+        /// kegagalan dilaporkan jujur tanpa mengklaim
+        /// tersalin.
         /// Nol proses/renderer baru, tanpa shortcut tab
         /// baru. Baris lain tidak navigasi dan tidak
         /// menyalin apa pun.
         fn click_site_info_row(&mut self, row: usize) {
+            let copy_clean_address =
+                self.site_info_copy_clean_address_row == Some(row);
             let copy_full_address =
                 self.site_info_copy_full_address_row == Some(row);
             let copy_origin = self.site_info_copy_origin_row == Some(row);
-            if copy_full_address
+            if copy_clean_address
+                || copy_full_address
                 || copy_origin
                 || self.site_info_copy_host_row == Some(row)
             {
@@ -5358,7 +5379,15 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
                 {
                     return;
                 }
-                let value = if copy_full_address {
+                let mut clean_removed = 0;
+                let value = if copy_clean_address {
+                    copy_clean_address_value(&self.site_info_url).map(
+                        |(value, removed)| {
+                            clean_removed = removed;
+                            value
+                        },
+                    )
+                } else if copy_full_address {
                     copy_full_address_value(&self.site_info_url)
                 } else if copy_origin {
                     copy_origin_value(&self.site_info_url)
@@ -5370,7 +5399,9 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
                 };
                 let private = self.site_info_kind != Kind::Normal;
                 if native::copy_to_clipboard(self.hwnd, &value, private) {
-                    let toast = if copy_full_address {
+                    let toast = if copy_clean_address {
+                        clean_address_toast(clean_removed, en)
+                    } else if copy_full_address {
                         copy_full_address_toast(en).to_string()
                     } else if copy_origin {
                         copy_origin_toast(&value, en)
@@ -5381,7 +5412,9 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
                 } else {
                     native::show_toast(
                         self.hwnd,
-                        if copy_full_address {
+                        if copy_clean_address {
+                            copy_clean_address_failure_toast(en)
+                        } else if copy_full_address {
                             copy_full_address_failure_toast(en)
                         } else if copy_origin {
                             copy_origin_failure_toast(en)
@@ -10496,6 +10529,7 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
                     self.site_info_copy_host_row = None;
                     self.site_info_copy_origin_row = None;
                     self.site_info_copy_full_address_row = None;
+                    self.site_info_copy_clean_address_row = None;
                     let url = self.site_info_url.clone();
                     let cert_error = self
                         .site_info_tab
@@ -10615,6 +10649,30 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
                     }
                     rows.push(copy_full_address_row(
                         copy_full_address.as_deref(),
+                        en,
+                        self.site_info_kind != Kind::Normal,
+                    ));
+                    // Baris "Salin alamat bersih" tepat
+                    // sesudah "Salin alamat lengkap":
+                    // keterangan sebelum klik jujur hanya
+                    // parameter pelacak/rahasia yang
+                    // dikenal dan userinfo dibuang, path
+                    // dan parameter lain tetap ikut jadi
+                    // bukan jaminan aman; judul tidak
+                    // menampilkan nilainya. Halaman tanpa
+                    // alamat http/https sah barisnya tampil
+                    // nonaktif beralasan dan tidak masuk
+                    // peta klik.
+                    let copy_clean_address =
+                        copy_clean_address_value(&url);
+                    if copy_clean_address.is_some() {
+                        self.site_info_copy_clean_address_row =
+                            Some(rows.len());
+                    }
+                    rows.push(copy_clean_address_row(
+                        copy_clean_address
+                            .as_ref()
+                            .map(|(value, _)| value.as_str()),
                         en,
                         self.site_info_kind != Kind::Normal,
                     ));
@@ -12206,6 +12264,7 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
             site_info_copy_host_row: None,
             site_info_copy_origin_row: None,
             site_info_copy_full_address_row: None,
+            site_info_copy_clean_address_row: None,
             site_info_revoked: Vec::new(),
             qr_tab: None,
             qr_address: String::new(),

@@ -69,9 +69,14 @@ form, and pages without an HTTP/HTTPS origin show the row disabled
 with the reason. The Copy full address row below it copies the
 tab's address exactly as it is, including path, query, and
 fragment — only userinfo is removed, and its label warns before
-the click that the query can contain tokens. Copying a host, an
-origin, or a full address is not proof that a site is safe,
-official, or trusted.
+the click that the query can contain tokens. The Copy clean
+address row below that removes only known tracking/sensitive
+parameters and userinfo; the path and other query/fragment
+parts stay, so secrets in the path or under unknown parameter
+names still copy, and its label says so before the click — it
+is not a safety guarantee. Copying a host, an origin, or an
+address is not proof that a site is safe, official, or
+trusted.
 
 Full feature list, how it works, measurements, and limitations:
 [DOCS.md](DOCS.md).
