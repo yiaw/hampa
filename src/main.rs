@@ -846,7 +846,7 @@ mod app {
 document.addEventListener('keydown',function(e){{if(!e.isTrusted)return;var k=(e.key||'').toLowerCase();var c=null;var t=e.target;var ed=t&&(t.tagName==='INPUT'||t.tagName==='TEXTAREA'||t.tagName==='SELECT'||t.isContentEditable);
 var sel=false;try{{if(ed){{if(typeof t.selectionStart==='number'&&typeof t.selectionEnd==='number')sel=t.selectionStart!==t.selectionEnd;else{{var gs=window.getSelection&&window.getSelection();sel=!!(gs&&gs.toString());}}}}}}catch(_){{sel=false;}}
 if(e.altKey&&!e.ctrlKey&&!e.shiftKey&&!e.metaKey&&!(e.getModifierState&&e.getModifierState('AltGraph'))&&!ed&&(k==='arrowleft'||k==='arrowright'))c=k==='arrowleft'?'back':'forward';
-else if(e.ctrlKey&&e.shiftKey&&k==='e')c='newSekaliPakai';else if(e.ctrlKey&&e.shiftKey&&k==='n')c='newPriv';
+else if(e.ctrlKey&&e.shiftKey&&!e.altKey&&!e.metaKey&&!e.repeat&&k==='a')c='tabSearch';else if(e.ctrlKey&&e.shiftKey&&k==='e')c='newSekaliPakai';else if(e.ctrlKey&&e.shiftKey&&k==='n')c='newPriv';
 else if(e.ctrlKey&&e.shiftKey&&k==='t')c='reopen';else if(e.ctrlKey&&e.shiftKey&&k==='c'&&!sel)c='copyAddress';else if(e.ctrlKey&&e.shiftKey&&k==='v'&&!ed)c='pasteGo';else if(e.ctrlKey&&!e.shiftKey&&!e.altKey&&!e.metaKey&&k==='u'&&!ed)c='viewSource';else if(e.ctrlKey&&e.shiftKey&&k==='k')c='duplicate';else if(e.ctrlKey&&e.shiftKey&&k==='o')c='bookmarks';else if(e.ctrlKey&&e.shiftKey&&k==='d')c='bookmarkAll';else if(e.ctrlKey&&e.shiftKey&&k==='p')c='pin';else if(e.ctrlKey&&e.shiftKey&&k==='g')c='newGroup';else if(e.ctrlKey&&e.shiftKey&&k==='l')c='toggleCollapse';else if(e.ctrlKey&&e.shiftKey&&k==='pageup')c='moveLeft';else if(e.ctrlKey&&e.shiftKey&&k==='pagedown')c='moveRight';
 else if(e.ctrlKey&&!e.shiftKey&&!e.altKey&&!e.metaKey&&k==='pageup')c='cyclePrev';else if(e.ctrlKey&&!e.shiftKey&&!e.altKey&&!e.metaKey&&k==='pagedown')c='cycle';
 else if(e.ctrlKey&&e.shiftKey&&k==='r')c='hardReload';else if(e.ctrlKey&&k==='r')c='reload';else if(k==='f5')c=e.ctrlKey?'hardReload':'reload';
@@ -854,7 +854,7 @@ else if(e.ctrlKey&&!e.altKey&&!e.metaKey&&!e.repeat&&k==='t')c='new';else if(e.c
 else if(e.ctrlKey&&k==='tab')c=e.shiftKey?'cyclePrev':'cycle';
 else if(e.ctrlKey&&!e.altKey&&!e.metaKey&&!e.repeat&&k==='l')c='addr';else if(e.ctrlKey&&k==='d')c='bookmark';
 else if(e.ctrlKey&&k==='h')c='history';else if(e.ctrlKey&&k==='j')c='downloads';
-else if(e.ctrlKey&&k==='f')c='find';else if(e.ctrlKey&&k==='p')c='print';else if(e.ctrlKey&&k==='m')c='mute';
+else if(e.ctrlKey&&!e.shiftKey&&!e.altKey&&!e.metaKey&&k==='f')c='find';else if(e.ctrlKey&&k==='p')c='print';else if(e.ctrlKey&&k==='m')c='mute';
 else if(e.ctrlKey&&!e.shiftKey&&!e.altKey&&!e.metaKey&&k>='1'&&k<='9')c='jump'+k;
 else if(e.key==='Escape'&&document.readyState!=='complete'&&!document.fullscreenElement)c='stop';
 else if(e.key==='F11')c='fullscreen';
@@ -9793,7 +9793,7 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
                             (if en { "Encrypted DNS (applies on restart)" } else { "DNS terenkripsi (berlaku sesudah dibuka ulang)" }.into(), s.dns.clone()),
                             (if en { "Search engine (private tabs use the same choice)" } else { "Mesin pencari (tab privat ikut pilihan ini)" }.into(), search_engine_label(&s.search_engine).into()),
                             (if en { "Block ads/trackers" } else { "Blokir iklan/tracker" }.into(), on(s.adblock)),
-                            (if en { "Profile (applies on restart)" } else { "Profil (berlaku sesudah dibuka ulang)" }.into(), s.profile.clone()),
+                            (if en { "Profile (applies on restart)" } else { "Profil (berlaku sesudah dibuka ulang)" }.into(), if self.profile == s.profile { self.profile.clone() } else if en { format!("active: {} \u{b7} on restart: {}", self.profile, s.profile) } else { format!("aktif: {} \u{b7} sesudah dibuka ulang: {}", self.profile, s.profile) }),
                             (if en { "Extensions (unpacked, restart)" } else { "Ekstensi (folder unpacked, buka ulang)" }.into(), on(s.extensions)),
                             (if en { "Manage extensions (install, permissions, on/off per extension)" } else { "Kelola ekstensi (pasang, izin, aktif/nonaktif per ekstensi)" }.into(), format!("{} {}", scan_extensions().len(), if en { "installed" } else { "terpasang" })),
                             (if en { "Save passwords and autofill forms (private and Single-use tabs are always off; turning this off does not delete what is already saved)" } else { "Simpan kata sandi dan isi otomatis formulir (tab privat dan Sekali Pakai selalu mati; mematikan tidak menghapus yang sudah tersimpan)" }.into(), on(s.password_autofill)),
@@ -9809,7 +9809,7 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
                                 } else if self.store.clear_site_data_pending() {
                                     if en { "Site data marked for deletion: it clears when the first site tab opens".into() } else { "Data situs ditandai buat dihapus: dibersihkan saat tab situs pertama dibuka".into() }
                                 } else if en { "Clear cookies, cache and site storage for this profile only (bookmarks and downloads are kept)".into() } else { "Hapus cookie, cache, dan penyimpanan situs profil ini saja (bookmark dan unduhan tetap tersimpan)".into() },
-                                self.store.settings.profile.clone(),
+                                self.profile.clone(),
                             ),
                             (if en { "Always show international addresses as punycode (xn--); off shows Unicode only when the homograph guard is sure" } else { "Selalu tampilkan alamat internasional sebagai punycode (xn--); mati berarti Unicode hanya bila penjaga homograf yakin aman" }.into(), on(s.always_punycode)),
                         ],
@@ -11544,6 +11544,7 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
                 ram_limit_mb: self.store.settings.memory_limit_mb,
                 dark: self.store.settings.dark,
                 lang_en: self.store.settings.lang == "en",
+                profile: self.profile.clone(),
                 bookmarked: active_tab.map(|t| self.store.is_bookmarked(&t.url)).unwrap_or(false),
                 home_active: active_tab.map(|t| t.url == HOME_URL).unwrap_or(true),
                 loading: active_tab.map(|t| t.loading).unwrap_or(false),
@@ -13725,8 +13726,19 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
                     "window.find({})",
                     serde_json::to_string(q).unwrap_or_else(|_| "\"\"".into())
                 );
+                // Fokus tetap di kolom cari: Enter lagi
+                // hasil berikut, Esc keluar.
                 let _ = view.evaluate_script(&js);
-                let _ = view.focus();
+            }
+            return;
+        }
+        if let Some(q) = action.strip_prefix("findprev:") {
+            if let Some(view) = app.tabs.get(app.active).and_then(|t| t.view.as_ref()) {
+                let js = format!(
+                    "window.find({}, false, true)",
+                    serde_json::to_string(q).unwrap_or_else(|_| "\"\"".into())
+                );
+                let _ = view.evaluate_script(&js);
             }
             return;
         }
@@ -13841,7 +13853,7 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
             "downloads" => app.set_panel(Panel::Downloads),
             "settings" => app.set_panel(Panel::Settings),
             "extensions" => app.set_panel(Panel::Extensions),
-            // Menu saja, sengaja tanpa shortcut keyboard.
+            // Menu + Ctrl+Shift+A.
             "tabSearch" => app.open_tab_search(),
             // Menu saja, tanpa shortcut tab baru.
             "reader" => app.open_reader(),

@@ -241,6 +241,9 @@ pub struct Snap {
     pub ram_limit_mb: u64,
     pub dark: bool,
     pub lang_en: bool,
+    /// Nama profil yang sedang aktif jalan (bukan pilihan
+    /// berikutnya di Pengaturan), buat kepala menu.
+    pub profile: String,
     pub bookmarked: bool,
     pub home_active: bool,
     pub loading: bool,
@@ -384,6 +387,7 @@ impl Default for Snap {
             ram_limit_mb: 1024,
             dark: true,
             lang_en: false,
+            profile: String::new(),
             bookmarked: false,
             home_active: true,
             loading: false,
@@ -453,6 +457,8 @@ struct Shared {
     font_reader_title: HFONT,
     brush_field: HBRUSH,
     find_mode: bool,
+    /// Kueri cari halaman terakhir, memori saja.
+    find_query: String,
     /// Gulir maksimum panel mode baca hasil ukur lukisan
     /// terakhir (tinggi isi membungkus tidak tetap), dipakai
     /// roda mouse dan tombol gulir. Cell karena paint
@@ -2701,6 +2707,7 @@ unsafe fn show_menu(hwnd: HWND, x: i32, y: i32, lang_en: bool, close_others: usi
     );
     let mut items: Vec<(String, String, u32, bool)> = if lang_en {
         vec![
+            ("New tab\tCtrl+T".into(), "new".into(), 219, true),
             ("New single-use tab\tCtrl+Shift+E".into(), "newSekaliPakai".into(), 1, true),
             ("New private tab\tCtrl+Shift+N".into(), "newPriv".into(), 2, true),
             (open_private_label(lang_en, open_private), "openPrivate".into(), 208, open_private == "ok"),
@@ -2711,7 +2718,7 @@ unsafe fn show_menu(hwnd: HWND, x: i32, y: i32, lang_en: bool, close_others: usi
             ("Bookmark all tabs\tCtrl+Shift+D".into(), "bookmarkAll".into(), 16, true),
             ("History\tCtrl+H".into(), "history".into(), 4, true),
             ("Downloads\tCtrl+J".into(), "downloads".into(), 5, true),
-            ("Search open tabs".into(), "tabSearch".into(), 30, true),
+            ("Search open tabs\tCtrl+Shift+A".into(), "tabSearch".into(), 30, true),
             (reader_label(lang_en, reader_menu), "reader".into(), 200, reader_menu == "ok"),
             (hampa::logic::pip_menu_label(pip_menu, lang_en).into(), "pip".into(), 201, pip_menu == "ok" || pip_menu == "active"),
             (hampa::logic::site_info_menu_label(site_info_menu, lang_en).into(), "siteInfo".into(), 202, site_info_menu == "ok"),
@@ -2748,6 +2755,7 @@ unsafe fn show_menu(hwnd: HWND, x: i32, y: i32, lang_en: bool, close_others: usi
         ]
     } else {
         vec![
+            ("Tab baru\tCtrl+T".into(), "new".into(), 219, true),
             ("Tab Sekali Pakai baru\tCtrl+Shift+E".into(), "newSekaliPakai".into(), 1, true),
             ("Tab privat baru\tCtrl+Shift+N".into(), "newPriv".into(), 2, true),
             (open_private_label(lang_en, open_private), "openPrivate".into(), 208, open_private == "ok"),
@@ -2758,7 +2766,7 @@ unsafe fn show_menu(hwnd: HWND, x: i32, y: i32, lang_en: bool, close_others: usi
             ("Bookmark semua tab\tCtrl+Shift+D".into(), "bookmarkAll".into(), 16, true),
             ("Riwayat\tCtrl+H".into(), "history".into(), 4, true),
             ("Unduhan\tCtrl+J".into(), "downloads".into(), 5, true),
-            ("Cari tab terbuka".into(), "tabSearch".into(), 30, true),
+            ("Cari tab terbuka\tCtrl+Shift+A".into(), "tabSearch".into(), 30, true),
             (reader_label(lang_en, reader_menu), "reader".into(), 200, reader_menu == "ok"),
             (hampa::logic::pip_menu_label(pip_menu, lang_en).into(), "pip".into(), 201, pip_menu == "ok" || pip_menu == "active"),
             (hampa::logic::site_info_menu_label(site_info_menu, lang_en).into(), "siteInfo".into(), 202, site_info_menu == "ok"),
@@ -2867,7 +2875,24 @@ unsafe fn show_menu(hwnd: HWND, x: i32, y: i32, lang_en: bool, close_others: usi
     if close_others > 0 {
         items.insert(3, (others_label, "closeOthers".into(), 18, true));
     }
+    // Kepala menu: profil aktif yang sedang jalan, supaya
+    // user selalu tahu sedang di profil mana (Chrome
+    // menampilkannya di toolbar). Nonaktif, bukan aksi.
+    let profile = SHARED.with(|cell| {
+        cell.borrow().as_ref().map(|sh| sh.snap.profile.clone()).unwrap_or_default()
+    });
+    if !profile.is_empty() {
+        let head = if lang_en { format!("Profile: {profile}") } else { format!("Profil aktif: {profile}") };
+        AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, wide(&head).as_ptr());
+        AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+    }
     for (label, _, id, enabled) in &items {
+        // Pemisah kelompok: pustaka, halaman, salin, cetak,
+        // ekstensi/pengaturan. Menu 44 item tanpa kelompok
+        // wajib gulir di 1080p.
+        if matches!(*id, 3 | 6 | 26 | 10 | 15) {
+            AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+        }
         let flags = if *enabled { MF_STRING } else { MF_STRING | MF_GRAYED };
         AppendMenuW(menu, flags, *id as usize, wide(label).as_ptr());
     }
@@ -3250,9 +3275,15 @@ fn shortcut_for(vk: u32, lparam: LPARAM) -> Option<&'static str> {
     if matches!(vk, 0x54 | 0x57 | 0x4C) && !shift && (alt_down() || meta_down() || repeat) {
         return None;
     }
+    // Ctrl+Shift+A cari tab: tanpa Alt/Meta/repeat, tahan
+    // tombol tidak mengosongkan kueri beruntun.
+    if vk == 0x41 && shift && (alt_down() || meta_down() || repeat) {
+        return None;
+    }
     match (vk, shift) {
         (0x21, false) => Some("cyclePrev"), // Ctrl+PageUp
         (0x22, false) => Some("cycle"),     // Ctrl+PageDown
+        (0x41, true) => Some("tabSearch"), // Ctrl+Shift+A
         (0x45, true) => Some("newSekaliPakai"),
         (0x4E, true) => Some("newPriv"),
         (0x54, true) => Some("reopen"),
@@ -3858,8 +3889,13 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
                 }
                 let (find, rename) = SHARED.with(|cell| {
                     cell.borrow_mut().as_mut().map(|sh| {
+                        // Mode cari tetap hidup sesudah Enter:
+                        // Enter berikutnya hasil berikut,
+                        // Shift+Enter hasil sebelum, Esc keluar.
                         let f = sh.find_mode;
-                        sh.find_mode = false;
+                        if f {
+                            sh.find_query = text.clone();
+                        }
                         (f, sh.rename_mode.take())
                     }).unwrap_or((false, None))
                 });
@@ -3871,7 +3907,11 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
                     });
                     set_edit_text(hwnd, &url);
                 } else if find {
-                    push_action(Action::Shortcut(format!("findq:{text}")));
+                    if shift_down() {
+                        push_action(Action::Shortcut(format!("findprev:{text}")));
+                    } else {
+                        push_action(Action::Shortcut(format!("findq:{text}")));
+                    }
                 } else {
                     push_action(Action::Navigate(text));
                 }
@@ -3951,6 +3991,7 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
                     }).unwrap_or((false, String::new()))
                 });
                 if batal.0 {
+                    SendMessageW(hwnd, 0x1501, 1, wide("").as_ptr() as LPARAM);
                     set_edit_text(hwnd, &batal.1);
                 } else {
                     push_action(Action::Shortcut("stop".to_string()));
@@ -3960,8 +4001,9 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
             _ => {
                 if ctrl_down() {
                     match wparam as u32 {
-                        0x41 => {
-                            // Ctrl+A
+                        0x41 if !shift_down() => {
+                            // Ctrl+A polos; Ctrl+Shift+A jatuh
+                            // ke shortcut_for (cari tab).
                             SendMessageW(hwnd, 0x00B1, 0, -1);
                             return 0;
                         }
@@ -4005,6 +4047,15 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
                                     }).unwrap_or(false)
                                 });
                                 if editor_khusus && action != "addr" {
+                                    // Ctrl+F saat mode cari aktif:
+                                    // seleksi ulang kueri, bukan
+                                    // ditelan diam.
+                                    let in_find = SHARED.with(|cell| {
+                                        cell.borrow().as_ref().map(|sh| sh.find_mode).unwrap_or(false)
+                                    });
+                                    if in_find && action == "find" {
+                                        push_action(Action::Shortcut(action.to_string()));
+                                    }
                                     return 0;
                                 }
                                 // Editor fokus (kolom alamat,
@@ -4205,6 +4256,7 @@ pub fn install(hwnd_isize: isize, scale: f64, wake: Box<dyn Fn()>) {
                 font_reader_title,
                 brush_field: CreateSolidBrush(palette(true).field),
                 find_mode: false,
+                find_query: String::new(),
                 reader_scroll_max: std::cell::Cell::new(0),
                 reader_click_rects: RefCell::new(Vec::new()),
                 reader_row_tops: RefCell::new(Vec::new()),
@@ -4490,6 +4542,7 @@ pub fn sync(hwnd_isize: isize, snap: Snap) {
                 )
                 && edit_text(edit) != url
             {
+                SendMessageW(edit, 0x1501, 1, wide("").as_ptr() as LPARAM);
                 set_edit_text(edit, &url);
             }
             if changed && !list.is_null() {
@@ -4582,8 +4635,24 @@ pub fn scroll_reader_to_row(hwnd_isize: isize, row: usize) -> bool {
 
 pub fn focus_addr(select: bool) {
     unsafe {
-        let edit = SHARED.with(|cell| cell.borrow().as_ref().map(|sh| sh.edit));
+        // Ctrl+L keluar dari mode cari dulu: ketikan alamat
+        // tidak boleh terbajak jadi pencarian.
+        let (edit, restore) = SHARED.with(|cell| {
+            cell.borrow_mut().as_mut().map(|sh| {
+                let restore = if sh.find_mode {
+                    sh.find_mode = false;
+                    Some(sh.snap.url.clone())
+                } else {
+                    None
+                };
+                (Some(sh.edit), restore)
+            }).unwrap_or((None, None))
+        });
         if let Some(edit) = edit {
+            if let Some(url) = restore {
+                SendMessageW(edit, 0x1501, 1, wide("").as_ptr() as LPARAM);
+                set_edit_text(edit, &url);
+            }
             SetFocus(edit);
             if select {
                 SendMessageW(edit, 0x00B1, 0, -1);
@@ -4624,7 +4693,7 @@ pub fn begin_tab_search() {
 }
 
 pub fn set_find_mode() {
-    let edit = SHARED.with(|cell| {
+    let (edit, query, lang_en) = SHARED.with(|cell| {
         let mut borrow = cell.borrow_mut();
         borrow.as_mut().map(|sh| {
             sh.find_mode = true;
@@ -4632,15 +4701,20 @@ pub fn set_find_mode() {
             sh.bookmark_search = false;
             sh.history_search = false;
             sh.reading_search = false;
-            sh.edit
-        })
+            (sh.edit, sh.find_query.clone(), sh.snap.lang_en)
+        }).unwrap_or((std::ptr::null_mut(), String::new(), false))
     });
-    if let Some(edit) = edit {
+    if !edit.is_null() {
         unsafe {
-            // Mode cari: saran alamat tidak tampil.
+            // Mode cari: saran alamat tidak tampil. Kueri
+            // terakhir diisi lagi dan terseleksi, cue banner
+            // menandai mode ini bukan kolom alamat.
             hide_suggestions(true);
-            set_edit_text(edit, "");
+            let cue = if lang_en { "Find in page\u{2026}" } else { "Cari di halaman\u{2026}" };
+            SendMessageW(edit, 0x1501, 1, wide(cue).as_ptr() as LPARAM);
+            set_edit_text(edit, &query);
             SetFocus(edit);
+            SendMessageW(edit, 0x00B1, 0, -1);
         }
     }
 }
