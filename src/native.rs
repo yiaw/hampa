@@ -3722,6 +3722,24 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
         // daftar saran tutup dan tidak muncul lagi sendiri.
         // Klik saran tidak memicu ini: daftar NOACTIVATE.
         hide_suggestions(true);
+        // Mode cari ikut keluar dan kolom alamat pulih ke
+        // URL: klik kolom lagi lalu Enter harus navigasi,
+        // bukan pencarian halaman yang menjebak.
+        let restore = SHARED.with(|cell| {
+            cell.borrow_mut().as_mut().and_then(|sh| {
+                if sh.find_mode {
+                    sh.find_mode = false;
+                    sh.find_query = edit_text(hwnd);
+                    Some(sh.snap.url.clone())
+                } else {
+                    None
+                }
+            })
+        });
+        if let Some(url) = restore {
+            clear_find_cue(hwnd);
+            set_edit_text(hwnd, &url);
+        }
     }
     if msg == WM_KEYDOWN && matches!(wparam as u32, 0x26 | 0x28)
         && !ctrl_down() && !alt_down() && !shift_down() && !meta_down()
@@ -3934,6 +3952,7 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
                 if let Some((list, query)) = saran {
                     if !list.is_null() && IsWindowVisible(list) != 0 {
                         hide_suggestions(true);
+                        clear_find_cue(hwnd);
                         set_edit_text(hwnd, &query);
                         let end = query.encode_utf16().count() as isize;
                         SendMessageW(hwnd, 0x00B1, end as WPARAM, end as LPARAM);
@@ -3991,7 +4010,7 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
                     }).unwrap_or((false, String::new()))
                 });
                 if batal.0 {
-                    SendMessageW(hwnd, 0x1501, 1, wide("").as_ptr() as LPARAM);
+                    clear_find_cue(hwnd);
                     set_edit_text(hwnd, &batal.1);
                 } else {
                     push_action(Action::Shortcut("stop".to_string()));
@@ -4039,24 +4058,31 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
                                 // ditelan supaya tidak membuang teks
                                 // editor yang belum disimpan, mis.
                                 // Ctrl+F saat ganti nama grup.
-                                let editor_khusus = SHARED.with(|cell| {
+                                let (editor_khusus, in_find) = SHARED.with(|cell| {
                                     cell.borrow().as_ref().map(|sh| {
-                                        sh.rename_mode.is_some() || sh.bookmark_edit
+                                        (sh.rename_mode.is_some() || sh.bookmark_edit
                                             || sh.bookmark_search || sh.history_search
-                                            || sh.reading_search || sh.find_mode
-                                    }).unwrap_or(false)
+                                            || sh.reading_search, sh.find_mode)
+                                    }).unwrap_or((false, false))
                                 });
                                 if editor_khusus && action != "addr" {
-                                    // Ctrl+F saat mode cari aktif:
-                                    // seleksi ulang kueri, bukan
-                                    // ditelan diam.
-                                    let in_find = SHARED.with(|cell| {
-                                        cell.borrow().as_ref().map(|sh| sh.find_mode).unwrap_or(false)
-                                    });
-                                    if in_find && action == "find" {
-                                        push_action(Action::Shortcut(action.to_string()));
-                                    }
                                     return 0;
+                                }
+                                if in_find && action != "find" {
+                                    // Shortcut browser keluar dari
+                                    // mode cari persisten (Ctrl+T/W,
+                                    // Ctrl+Shift+A, Ctrl+Tab...):
+                                    // kueri disimpan, kolom pulih.
+                                    let text = edit_text(hwnd);
+                                    let url = SHARED.with(|cell| {
+                                        cell.borrow_mut().as_mut().map(|sh| {
+                                            sh.find_mode = false;
+                                            sh.find_query = text;
+                                            sh.snap.url.clone()
+                                        }).unwrap_or_default()
+                                    });
+                                    clear_find_cue(hwnd);
+                                    set_edit_text(hwnd, &url);
                                 }
                                 // Editor fokus (kolom alamat,
                                 // ganti nama grup, kolom cari):
@@ -4542,7 +4568,7 @@ pub fn sync(hwnd_isize: isize, snap: Snap) {
                 )
                 && edit_text(edit) != url
             {
-                SendMessageW(edit, 0x1501, 1, wide("").as_ptr() as LPARAM);
+                clear_find_cue(edit);
                 set_edit_text(edit, &url);
             }
             if changed && !list.is_null() {
@@ -4633,6 +4659,10 @@ pub fn scroll_reader_to_row(hwnd_isize: isize, row: usize) -> bool {
     digulir
 }
 
+unsafe fn clear_find_cue(edit: HWND) {
+    SendMessageW(edit, 0x1501, 1, wide("").as_ptr() as LPARAM);
+}
+
 pub fn focus_addr(select: bool) {
     unsafe {
         // Ctrl+L keluar dari mode cari dulu: ketikan alamat
@@ -4650,7 +4680,7 @@ pub fn focus_addr(select: bool) {
         });
         if let Some(edit) = edit {
             if let Some(url) = restore {
-                SendMessageW(edit, 0x1501, 1, wide("").as_ptr() as LPARAM);
+                clear_find_cue(edit);
                 set_edit_text(edit, &url);
             }
             SetFocus(edit);
@@ -4686,6 +4716,7 @@ pub fn begin_tab_search() {
     if let Some(edit) = edit {
         unsafe {
             hide_suggestions(true);
+            clear_find_cue(edit);
             set_edit_text(edit, "");
             SetFocus(edit);
         }
@@ -4697,6 +4728,7 @@ pub fn set_find_mode() {
         let mut borrow = cell.borrow_mut();
         borrow.as_mut().map(|sh| {
             sh.find_mode = true;
+            sh.rename_mode = None;
             sh.bookmark_edit = false;
             sh.bookmark_search = false;
             sh.history_search = false;
@@ -4740,6 +4772,7 @@ pub fn set_rename_mode(old: &str) {
         unsafe {
             // Mode ganti nama grup: saran alamat tidak tampil.
             hide_suggestions(true);
+            clear_find_cue(edit);
             set_edit_text(edit, old);
             SetFocus(edit);
             SendMessageW(edit, 0x00B1, 0, -1);
@@ -4772,6 +4805,7 @@ pub fn set_bookmark_edit_mode(text: &str) {
     if let Some(edit) = edit {
         unsafe {
             hide_suggestions(true);
+            clear_find_cue(edit);
             set_edit_text(edit, text);
             SetFocus(edit);
             SendMessageW(edit, 0x00B1, 0, -1);
@@ -4793,6 +4827,7 @@ pub fn clear_bookmark_edit_mode() {
     if let Some((edit, url)) = got {
         unsafe {
             hide_suggestions(true);
+            clear_find_cue(edit);
             set_edit_text(edit, &url);
         }
     }
@@ -4825,6 +4860,7 @@ pub fn begin_bookmark_search(query: &str) {
     if let Some(edit) = edit {
         unsafe {
             hide_suggestions(true);
+            clear_find_cue(edit);
             set_edit_text(edit, query);
             SetFocus(edit);
             SendMessageW(edit, 0x00B1, 0, -1);
@@ -4851,6 +4887,7 @@ pub fn end_bookmark_search() {
     if let Some((edit, url)) = got {
         unsafe {
             hide_suggestions(true);
+            clear_find_cue(edit);
             set_edit_text(edit, &url);
         }
     }
@@ -4883,6 +4920,7 @@ pub fn begin_history_search(query: &str) {
     if let Some(edit) = edit {
         unsafe {
             hide_suggestions(true);
+            clear_find_cue(edit);
             set_edit_text(edit, query);
             SetFocus(edit);
             SendMessageW(edit, 0x00B1, 0, -1);
@@ -4909,6 +4947,7 @@ pub fn end_history_search() {
     if let Some((edit, url)) = got {
         unsafe {
             hide_suggestions(true);
+            clear_find_cue(edit);
             set_edit_text(edit, &url);
         }
     }
@@ -4941,6 +4980,7 @@ pub fn begin_reading_search(query: &str) {
     if let Some(edit) = edit {
         unsafe {
             hide_suggestions(true);
+            clear_find_cue(edit);
             set_edit_text(edit, query);
             SetFocus(edit);
             SendMessageW(edit, 0x00B1, 0, -1);
@@ -4991,6 +5031,7 @@ pub fn end_reading_search() {
     if let Some((edit, url)) = got {
         unsafe {
             hide_suggestions(true);
+            clear_find_cue(edit);
             set_edit_text(edit, &url);
         }
     }
