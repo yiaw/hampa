@@ -54,6 +54,7 @@ function New-Shortcut($path) {
     $link.TargetPath = $exe
     $link.WorkingDirectory = $dir
     $link.Description = "Hampa - lightweight Windows browser"
+    $link.IconLocation = "$exe,0"
     $link.Save()
 }
 if (-not $NoDesktopShortcut) {

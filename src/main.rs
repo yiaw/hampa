@@ -12895,6 +12895,7 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
         let scale = window.scale_factor();
         let (mut win_w, mut win_h) = (size.width as f64 / scale, size.height as f64 / scale);
         let hwnd = window.hwnd();
+        native::set_window_icon(hwnd);
 
         // UI native dipasang sebelum tab apa pun: tidak ada WebView2
         // yang dibuat sampai situs pertama dibuka.

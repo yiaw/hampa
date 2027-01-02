@@ -4985,6 +4985,38 @@ unsafe fn layout_edit(hwnd: HWND) {
     }
 }
 
+/// Pasang ikon Hampa ke jendela (taskbar, Alt-Tab, caption).
+/// Ikon diambil dari resource exe sendiri (ditanam build.rs
+/// dari assets/hampa.ico), jadi satu sumber buat Explorer,
+/// shortcut, dan jendela. Gagal diam: jendela tetap jalan,
+/// Windows jatuh ke ikon exe.
+pub fn set_window_icon(hwnd_isize: isize) {
+    use windows_sys::Win32::System::LibraryLoader::GetModuleFileNameW;
+    use windows_sys::Win32::UI::Shell::ExtractIconExW;
+    unsafe {
+        let hwnd = hwnd_isize as HWND;
+        let mut path = [0u16; 1024];
+        let len = GetModuleFileNameW(std::ptr::null_mut(), path.as_mut_ptr(), path.len() as u32);
+        if len == 0 || len as usize >= path.len() {
+            return;
+        }
+        let mut big: HICON = std::ptr::null_mut();
+        let mut small: HICON = std::ptr::null_mut();
+        let got = ExtractIconExW(path.as_ptr(), 0, &mut big, &mut small, 1);
+        if got == 0 {
+            return;
+        }
+        // WM_SETICON: kepemilikan ikon pindah ke jendela,
+        // jangan DestroyIcon sesudahnya.
+        if !big.is_null() {
+            SendMessageW(hwnd, WM_SETICON, ICON_BIG as WPARAM, big as LPARAM);
+        }
+        if !small.is_null() {
+            SendMessageW(hwnd, WM_SETICON, ICON_SMALL as WPARAM, small as LPARAM);
+        }
+    }
+}
+
 /// Pasang UI native ke jendela tao. wake dipanggil tiap aksi masuk.
 pub fn install(hwnd_isize: isize, scale: f64, wake: Box<dyn Fn()>) {
     unsafe {
