@@ -30,7 +30,7 @@ windows-core = "0.62"
 # langsung hanya buat tipe IStream stream favicon.
 windows = { version = "0.62", default-features = false, features = ["Win32_System_Com_StructuredStorage", "Win32_System_Memory"] }
 wry = { version = "0.58", default-features = false }
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_Graphics_GdiPlus",
