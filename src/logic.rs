@@ -3261,6 +3261,17 @@ pub fn unchanged_display_enter(input: &str, stored_url: &str, always_punycode: b
     shown != stored_url.trim() && input.trim() == shown
 }
 
+/// Teks kolom alamat buat URL tab aktif: tab beranda
+/// kosong seperti tab baru browser lain (placeholder
+/// yang tampil, bukan hampa://beranda), alamat lain
+/// persis display_url_with. Alamat tersimpan tidak
+/// berubah; Enter kosong tetap jatuh ke beranda lewat
+/// normalize_input.
+pub fn address_bar_text(url: &str, always_punycode: bool) -> String {
+    let shown = display_url_with(url, always_punycode);
+    if shown == HOME_URL { String::new() } else { shown }
+}
+
 /// Alamat yang boleh ditampilkan di address bar. Data URL internal
 /// (hasil load_html home) tidak pernah ditampilkan apa adanya.
 pub fn display_url(url: &str) -> String {
@@ -18193,6 +18204,14 @@ mod tests {
         assert_eq!(display_url("https://example.com/x"), "https://example.com/x");
         assert_eq!(canonical_url(data), HOME_URL);
         assert_eq!(canonical_url("https://example.com"), "https://example.com");
+    }
+
+    #[test]
+    fn kolom_alamat_beranda_kosong() {
+        for u in ["hampa://beranda", "hampa://home", "about:blank", "", "data:text/html,x"] {
+            assert_eq!(address_bar_text(u, false), "", "{u}");
+        }
+        assert_eq!(address_bar_text("https://example.com/x", false), "https://example.com/x");
     }
 
     #[test]

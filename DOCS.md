@@ -1,7 +1,7 @@
 # Hampa documentation
 
 Detail moved out of the README so the front page stays short. This
-describes the current `main` branch and the v0.19.57 release.
+describes the current `main` branch and the v0.19.59 release.
 
 ## Install detail
 
@@ -149,7 +149,12 @@ current. The toolbar meter shows the live number on your machine.
   clock-tinted sky. The six home shortcuts
   (YouTube, Google, GitHub, Wikipedia, DuckDuckGo, Instagram) show
   each site's real icon, bundled in the executable so the home page
-  needs no network; a letter marker remains the fallback.
+  needs no network; a letter marker remains the fallback. The home
+  "Search the web" pill is a real form: clicking it moves the native
+  edit control into the pill, typing shows there, Enter searches,
+  Esc cancels. On the home tab the address bar itself is empty with
+  a placeholder, like a new tab in other browsers; the internal
+  home address is never shown.
 - Address-bar hygiene: embedded passwords are never shown on reading
   surfaces or copied, deceptive user names get a persistent real-host
   marker, and internationalized hosts are stored as canonical

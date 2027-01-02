@@ -466,6 +466,22 @@ struct Shared {
     font_reader_title: HFONT,
     brush_field: HBRUSH,
     find_mode: bool,
+    /// True selama kolom EDIT asli tinggal di pill
+    /// "Cari di web" beranda: klik pill memindahkan
+    /// EDIT ke pill (ketikan tampil di pill, Enter
+    /// mencari, Esc batal), bukan sekadar lukisan
+    /// yang memfokuskan kolom alamat atas.
+    home_search: bool,
+    /// True selama teks EDIT adalah placeholder semu
+    /// ("Cari di web..." di pill/kolom alamat beranda
+    /// kosong; cue banner tidak tampil tanpa manifest
+    /// comctl32 v6). Ketikan pertama menggantinya,
+    /// Enter membacanya sebagai kosong, salin/pilih
+    /// semua ditahan, warna teks redup.
+    edit_placeholder: bool,
+    /// EDIT kosong menurut perubahan terakhir, buat
+    /// placeholder muncul lagi sesudah teks dihapus.
+    edit_empty: bool,
     /// Kueri cari halaman terakhir, memori saja.
     find_query: String,
     /// Gulir maksimum panel mode baca hasil ukur lukisan
@@ -856,9 +872,9 @@ const SHORTCUTS: &[(&str, &str, &str, &[u8])] = &[
     ("Instagram", "https://instagram.com", "Ig", include_bytes!("../assets/icons/instagram.png")),
 ];
 
-/// Rect search pill beranda: kliknya memfokuskan kolom
-/// alamat asli di toolbar (satu kolom pencarian saja,
-/// pill ini pintu masuknya, bukan kolom kedua).
+/// Rect search pill beranda: kliknya memindahkan kolom
+/// EDIT asli masuk ke pill ini (satu kontrol EDIT yang
+/// sama, ketikan tampil di pill, Enter mencari).
 fn search_rect(w: i32, h: i32, scale: f64) -> RECT {
     let cw = s(scale, 620).min((w - s(scale, 64)).max(s(scale, 200)));
     let hh = (h - s(scale, CHROME_H)).max(1);
@@ -2028,7 +2044,7 @@ unsafe fn paint_home(hdc: HDC, w: i32, h: i32, sh: &Shared, p: &Palette) {
 
     // Search pill: kaca pembesar prosedural + placeholder.
     let sr = search_rect(w, h, scale);
-    let hover_search = in_rect(&sr, sh.hover.0, sh.hover.1);
+    let hover_search = sh.home_search || in_rect(&sr, sh.hover.0, sh.hover.1);
     let brush = CreateSolidBrush(p.field);
     let pen = CreatePen(PS_SOLID, 1, if hover_search { p.accent } else { p.line });
     let old_b = SelectObject(hdc, brush as _);
@@ -2055,9 +2071,14 @@ unsafe fn paint_home(hdc: HDC, w: i32, h: i32, sh: &Shared, p: &Palette) {
     SelectObject(hdc, old_b);
     SelectObject(hdc, old_p);
     DeleteObject(pen as _);
-    let ph = if snap.lang_en { "Search the web" } else { "Cari di web" };
-    let ph_r = RECT { left: sr.left + s(scale, 48), top: sr.top, right: sr.right - s(scale, 16), bottom: sr.bottom };
-    text(hdc, &ph_r, ph, p.muted, DT_SINGLELINE | DT_VCENTER);
+    // Selama form pill aktif EDIT asli yang tampil di
+    // sini (cue banner-nya placeholder yang sama);
+    // placeholder lukisan hanya saat form belum dibuka.
+    if !sh.home_search {
+        let ph = if snap.lang_en { "Search the web" } else { "Cari di web" };
+        let ph_r = RECT { left: sr.left + s(scale, 48), top: sr.top, right: sr.right - s(scale, 16), bottom: sr.bottom };
+        text(hdc, &ph_r, ph, p.muted, DT_SINGLELINE | DT_VCENTER);
+    }
 
     // Shortcut bulat sebaris + label.
     let rects = shortcut_rects(w, h, scale);
@@ -2774,6 +2795,7 @@ unsafe fn set_edit_text(edit: HWND, text: &str) {
     SHARED.with(|cell| {
         if let Some(sh) = cell.borrow_mut().as_mut() {
             sh.suppress_edit_change = true;
+            sh.edit_empty = text.is_empty();
         }
     });
     SetWindowTextW(edit, wide(text).as_ptr());
@@ -2977,10 +2999,11 @@ unsafe fn layout_suggestions(hwnd: HWND, show: bool) {
                 sh.snap.suggestions.len(),
                 sh.snap.address_warning.clone(),
                 sh.snap.security.clone(),
+                sh.home_search && sh.snap.home_active && sh.snap.panel == Panel::None,
             )
         })
     });
-    let Some((list, scale, count, warning, security)) = got else { return };
+    let Some((list, scale, count, warning, security, home_search)) = got else { return };
     if list.is_null() || count == 0 {
         return;
     }
@@ -2990,7 +3013,11 @@ unsafe fn layout_suggestions(hwnd: HWND, show: bool) {
     }
     let mut client: RECT = std::mem::zeroed();
     GetClientRect(hwnd, &mut client);
-    let er = edit_rect(client.right, scale, &warning, &security);
+    let er = if home_search {
+        search_rect(client.right, client.bottom, scale)
+    } else {
+        edit_rect(client.right, scale, &warning, &security)
+    };
     let mut pt = windows_sys::Win32::Foundation::POINT {
         x: er.left,
         y: er.bottom + s(scale, 2),
@@ -3752,6 +3779,10 @@ unsafe fn on_click(hwnd: HWND, x: i32, y: i32) {
         return;
     }
     if snap.home_active {
+        if in_rect(&search_rect(w, h, scale), x, y) {
+            begin_home_search(hwnd);
+            return;
+        }
         let rects = shortcut_rects(w, h, scale);
         for ((_, url, _, _), r) in SHORTCUTS.iter().zip(rects.iter()) {
             if in_rect(r, x, y) {
@@ -3759,6 +3790,7 @@ unsafe fn on_click(hwnd: HWND, x: i32, y: i32) {
                 return;
             }
         }
+        end_home_search(hwnd);
         SetFocus(edit);
     }
 }
@@ -4249,6 +4281,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                         return 0;
                     }
                     let text = edit_text(lparam as HWND);
+                    SHARED.with(|cell| {
+                        if let Some(sh) = cell.borrow_mut().as_mut() {
+                            sh.edit_empty = text.is_empty();
+                        }
+                    });
                     if tab_search {
                         // Panel cari tab/bookmark/riwayat/daftar bacaan: ketikan
                         // menyaring daftar di main, bukan saran
@@ -4348,7 +4385,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             SHARED.with(|cell| {
                 if let Some(sh) = cell.borrow().as_ref() {
                     let p = palette_theme(&sh.snap.theme);
-                    SetTextColor(wparam as HDC, p.fg);
+                    SetTextColor(wparam as HDC, if sh.edit_placeholder && msg == WM_CTLCOLOREDIT { p.muted } else { p.fg });
                     SetBkColor(wparam as HDC, p.field);
                     return sh.brush_field as LRESULT;
                 }
@@ -4384,6 +4421,35 @@ unsafe fn edit_selection(hwnd: HWND) -> (u32, u32) {
 
 unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let old = SHARED.with(|cell| cell.borrow().as_ref().map(|sh| sh.old_edit_proc).unwrap_or(0));
+    // Placeholder semu: ketikan pertama menggantinya,
+    // Backspace/Delete/pilih-semua/salin/potong tidak
+    // pernah menyentuh teks placeholder, tempel
+    // menggantinya utuh.
+    let placeholder = SHARED.with(|cell| {
+        cell.borrow().as_ref().map(|sh| sh.edit_placeholder).unwrap_or(false)
+    });
+    if placeholder {
+        if msg == WM_CHAR {
+            let ch = wparam as u32;
+            if ch == 0x08 {
+                return 0;
+            }
+            if ch >= 0x20 {
+                clear_placeholder(hwnd);
+            }
+        } else if msg == WM_KEYDOWN {
+            match wparam as u32 {
+                0x2E => return 0, // Delete
+                0x41 | 0x43 | 0x58 if ctrl_down() => return 0, // Ctrl+A/C/X
+                0x56 if ctrl_down() => {
+                    clear_placeholder(hwnd);
+                }
+                _ => {}
+            }
+        } else if msg == WM_PASTE {
+            clear_placeholder(hwnd);
+        }
+    }
     if msg == WM_SYSKEYDOWN && matches!(wparam as u32, 0x25 | 0x27) {
         // Di editor teks (kolom alamat, ganti nama grup, kolom
         // cari — satu kontrol EDIT yang sama) Alt+Left/
@@ -4426,6 +4492,12 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
         if let Some(url) = restore {
             clear_find_cue(hwnd);
             set_edit_text(hwnd, &url);
+        }
+        // Fokus pindah dari form pill: EDIT pulang ke
+        // kolom alamat atas, ketikan tetap di kolom itu.
+        let parent = GetParent(hwnd);
+        if !parent.is_null() {
+            end_home_search(parent);
         }
     }
     if msg == WM_KEYDOWN && matches!(wparam as u32, 0x26 | 0x28)
@@ -4575,13 +4647,17 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
                 if let Some((list, url)) = chosen {
                     if !list.is_null() && IsWindowVisible(list) != 0 {
                         hide_suggestions(true);
+                        let parent = GetParent(hwnd);
+                        if !parent.is_null() {
+                            end_home_search(parent);
+                        }
                         push_action(Action::Navigate(url));
                         return 0;
                     }
                 }
                 hide_suggestions(true);
                 // Enter: navigasi / cari / langkah edit bookmark
-                let text = edit_text(hwnd);
+                let text = if placeholder { String::new() } else { edit_text(hwnd) };
                 let edit_bookmark = SHARED.with(|cell| {
                     cell.borrow().as_ref().map(|sh| sh.bookmark_edit).unwrap_or(false)
                 });
@@ -4618,6 +4694,10 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
                         push_action(Action::Shortcut(format!("findq:{text}")));
                     }
                 } else {
+                    let parent = GetParent(hwnd);
+                    if !parent.is_null() {
+                        end_home_search(parent);
+                    }
                     push_action(Action::Navigate(text));
                 }
                 return 0;
@@ -4645,6 +4725,21 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
                         SendMessageW(hwnd, 0x00B1, end as WPARAM, end as LPARAM);
                         return 0;
                     }
+                }
+                // Esc di form pill beranda: batal, EDIT
+                // pulang ke kolom alamat atas kosong
+                // ber-placeholder, fokus tetap di situ.
+                let home_search = SHARED.with(|cell| {
+                    cell.borrow().as_ref().map(|sh| sh.home_search).unwrap_or(false)
+                });
+                if home_search {
+                    let parent = GetParent(hwnd);
+                    if !parent.is_null() {
+                        end_home_search(parent);
+                    }
+                    clear_placeholder(hwnd);
+                    set_edit_text(hwnd, "");
+                    return 0;
                 }
                 // Esc saat cari bookmark: keluar saringan,
                 // main membersihkan kueri dan panel kembali
@@ -4858,13 +4953,27 @@ unsafe fn layout_edit(hwnd: HWND) {
                 sh.snap.scale,
                 sh.snap.address_warning.clone(),
                 sh.snap.security.clone(),
+                sh.home_search && sh.snap.home_active && sh.snap.panel == Panel::None,
             )
         })
     });
-    if let Some((edit, scale, warning, security)) = got {
+    if let Some((edit, scale, warning, security, home_search)) = got {
         let mut client: RECT = std::mem::zeroed();
         GetClientRect(hwnd, &mut client);
-        let r = edit_rect(client.right, scale, &warning, &security);
+        let r = if home_search {
+            // EDIT tinggal di dalam pill, sesudah ikon
+            // kaca pembesar lukisan, tinggi teks di tengah.
+            let sr = search_rect(client.right, client.bottom, scale);
+            let eh = s(scale, 24);
+            RECT {
+                left: sr.left + s(scale, 48),
+                top: (sr.top + sr.bottom - eh) / 2,
+                right: sr.right - s(scale, 16),
+                bottom: (sr.top + sr.bottom + eh) / 2,
+            }
+        } else {
+            edit_rect(client.right, scale, &warning, &security)
+        };
         // Lebar persis rect-nya: lantai 40px lama membuat
         // kolom alamat menimpa tombol menu di jendela
         // sangat sempit, padahal rect sudah dijamin tidak
@@ -4969,6 +5078,9 @@ pub fn install(hwnd_isize: isize, scale: f64, wake: Box<dyn Fn()>) {
                 font_reader_title,
                 brush_field: CreateSolidBrush(palette_theme("malam").field),
                 find_mode: false,
+                home_search: false,
+                edit_placeholder: false,
+                edit_empty: true,
                 find_query: String::new(),
                 reader_scroll_max: std::cell::Cell::new(0),
                 reader_click_rects: RefCell::new(Vec::new()),
@@ -5222,6 +5334,9 @@ pub fn sync(hwnd_isize: isize, snap: Snap) {
                 // Mode cari halaman tab lama ikut batal.
                 let tab_changed = sh.snap.active_id != snap.active_id
                     || (sh.snap.url != snap.url && !sh.suggest_armed);
+                if !snap.home_active || snap.panel != Panel::None || tab_changed {
+                    sh.home_search = false;
+                }
                 if tab_changed && !editing_rename {
                     sh.find_mode = false;
                     sh.suggest_armed = false;
@@ -5252,14 +5367,20 @@ pub fn sync(hwnd_isize: isize, snap: Snap) {
                     restore_addr,
                     sh.snap.lang_en,
                     tab_changed,
+                    sh.home_search,
+                    sh.snap.home_active,
+                    sh.find_mode,
+                    sh.edit_placeholder,
                 )
             })
         });
-        if let Some((edit, list, url, editing_rename, editor_mode, changed, suggestions, armed, dark_changed, restore_addr, en, tab_changed)) = got {
+        if let Some((edit, list, url, editing_rename, editor_mode, changed, suggestions, armed, dark_changed, restore_addr, en, tab_changed, home_search, home_active, find_mode, was_placeholder)) = got {
             if dark_changed && !list.is_null() && IsWindowVisible(list) != 0 {
                 InvalidateRect(list, std::ptr::null(), 1);
             }
             if (!editing_rename || restore_addr)
+                && !home_search
+                && !(was_placeholder && home_active && !editor_mode)
                 && hampa::logic::sync_address_text(
                     tab_changed,
                     GetFocus() == edit,
@@ -5269,6 +5390,49 @@ pub fn sync(hwnd_isize: isize, snap: Snap) {
             {
                 clear_find_cue(edit);
                 set_edit_text(edit, &url);
+            }
+            // Placeholder semu: pill aktif kosong atau
+            // kolom alamat tab beranda kosong, seperti
+            // tab baru browser lain. Mode cari/editor
+            // tidak pernah ditimpa placeholder.
+            let placeholder_text = if home_search {
+                Some(if en { "Search the web" } else { "Cari di web" })
+            } else if home_active && !editor_mode {
+                Some(if en { "Search the web or type an address" } else { "Cari di web atau ketik alamat" })
+            } else {
+                None
+            };
+            let (is_placeholder, is_empty) = SHARED.with(|cell| {
+                cell.borrow().as_ref().map(|sh| (sh.edit_placeholder, sh.edit_empty)).unwrap_or((false, true))
+            });
+            match placeholder_text {
+                Some(ph) if is_placeholder || is_empty => {
+                    if edit_text(edit) != ph {
+                        set_edit_text(edit, ph);
+                        SendMessageW(edit, 0x00B1, 0, 0);
+                    }
+                    SHARED.with(|cell| {
+                        if let Some(sh) = cell.borrow_mut().as_mut() {
+                            sh.edit_placeholder = true;
+                        }
+                    });
+                }
+                Some(_) => {}
+                None => {
+                    if is_placeholder {
+                        SHARED.with(|cell| {
+                            if let Some(sh) = cell.borrow_mut().as_mut() {
+                                sh.edit_placeholder = false;
+                            }
+                        });
+                        if edit_text(edit) != url && !editor_mode && !find_mode {
+                            set_edit_text(edit, &url);
+                        }
+                    }
+                    if !find_mode && !editor_mode {
+                        clear_find_cue(edit);
+                    }
+                }
             }
             if changed && !list.is_null() {
                 SendMessageW(list, LB_RESETCONTENT, 0, 0);
@@ -5362,8 +5526,81 @@ unsafe fn clear_find_cue(edit: HWND) {
     SendMessageW(edit, 0x1501, 1, wide("").as_ptr() as LPARAM);
 }
 
+/// Buang placeholder semu sebelum ketikan/tempelan
+/// masuk; true bila placeholder memang lagi tampil.
+unsafe fn clear_placeholder(edit: HWND) -> bool {
+    let was = SHARED.with(|cell| {
+        cell.borrow_mut().as_mut().map(|sh| {
+            let was = sh.edit_placeholder;
+            sh.edit_placeholder = false;
+            was
+        }).unwrap_or(false)
+    });
+    if was {
+        set_edit_text(edit, "");
+    }
+    was
+}
+
+
+/// Buka form pill beranda: EDIT asli pindah masuk pill,
+/// teks dikosongkan, cue "Cari di web". Sudah aktif:
+/// klik ikon kaca pembesar hanya memfokuskan lagi,
+/// ketikan yang sudah ada tidak dibuang.
+unsafe fn begin_home_search(hwnd: HWND) {
+    let got = SHARED.with(|cell| {
+        cell.borrow_mut().as_mut().map(|sh| {
+            let already = sh.home_search;
+            sh.home_search = true;
+            sh.find_mode = false;
+            (sh.edit, already, sh.snap.lang_en)
+        })
+    });
+    if let Some((edit, already, en)) = got {
+        if !already {
+            SHARED.with(|cell| {
+                if let Some(sh) = cell.borrow_mut().as_mut() {
+                    sh.edit_placeholder = true;
+                }
+            });
+            set_edit_text(edit, if en { "Search the web" } else { "Cari di web" });
+            SendMessageW(edit, 0x00B1, 0, 0);
+        }
+        layout_edit(hwnd);
+        SetFocus(edit);
+        InvalidateRect(hwnd, std::ptr::null(), 0);
+    }
+}
+
+/// Tutup form pill: EDIT kembali ke kolom alamat atas.
+/// Teks tidak disentuh di sini; pemanggil yang membatalkan
+/// (Esc/klik luar) mengosongkannya, Enter membiarkan
+/// navigasi yang menggantinya lewat sync.
+unsafe fn end_home_search(hwnd: HWND) {
+    let was = SHARED.with(|cell| {
+        cell.borrow_mut().as_mut().map(|sh| {
+            let was = sh.home_search;
+            sh.home_search = false;
+            was
+        }).unwrap_or(false)
+    });
+    if was {
+        layout_edit(hwnd);
+        InvalidateRect(hwnd, std::ptr::null(), 0);
+    }
+}
+
 pub fn focus_addr(select: bool) {
     unsafe {
+        // Ctrl+L/fokus alamat selalu kolom atas, bukan pill.
+        let parent = SHARED.with(|cell| {
+            cell.borrow().as_ref().map(|sh| GetParent(sh.edit))
+        });
+        if let Some(parent) = parent {
+            if !parent.is_null() {
+                end_home_search(parent);
+            }
+        }
         // Ctrl+L keluar dari mode cari dulu: ketikan alamat
         // tidak boleh terbajak jadi pencarian.
         let (edit, restore) = SHARED.with(|cell| {
@@ -5383,8 +5620,13 @@ pub fn focus_addr(select: bool) {
                 set_edit_text(edit, &url);
             }
             SetFocus(edit);
-            if select {
+            let placeholder = SHARED.with(|cell| {
+                cell.borrow().as_ref().map(|sh| sh.edit_placeholder).unwrap_or(false)
+            });
+            if select && !placeholder {
                 SendMessageW(edit, 0x00B1, 0, -1);
+            } else if placeholder {
+                SendMessageW(edit, 0x00B1, 0, 0);
             }
         }
     }
@@ -5400,6 +5642,7 @@ pub fn begin_tab_search() {
         let mut borrow = cell.borrow_mut();
         borrow.as_mut().map(|sh| {
             sh.find_mode = false;
+            sh.home_search = false;
             sh.rename_mode = None;
             sh.bookmark_edit = false;
             sh.bookmark_search = false;
@@ -5427,6 +5670,7 @@ pub fn set_find_mode() {
         let mut borrow = cell.borrow_mut();
         borrow.as_mut().map(|sh| {
             sh.find_mode = true;
+            sh.home_search = false;
             sh.rename_mode = None;
             sh.bookmark_edit = false;
             sh.bookmark_search = false;
@@ -5460,6 +5704,7 @@ pub fn set_rename_mode(old: &str) {
         borrow.as_mut().map(|sh| {
             sh.rename_mode = Some(old.to_string());
             sh.find_mode = false;
+            sh.home_search = false;
             sh.bookmark_edit = false;
             sh.bookmark_search = false;
             sh.history_search = false;

@@ -12106,7 +12106,7 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
                     .collect(),
                 active: active_tampil,
                 active_id: active_tab.map(|t| t.id).unwrap_or(0),
-                url: active_tab.map(|t| display_url_with(&t.url, self.store.settings.always_punycode)).unwrap_or_default(),
+                url: active_tab.map(|t| address_bar_text(&t.url, self.store.settings.always_punycode)).unwrap_or_default(),
                 security,
                 ram_mb: self.ram,
                 ram_limit_mb: self.store.settings.memory_limit_mb,
