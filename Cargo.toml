@@ -25,7 +25,7 @@ serde_json = { version = "1", features = ["raw_value"] }
 [target.'cfg(windows)'.dependencies]
 tao = "0.38"
 webview2-com = "0.39"
-windows-core = "0.62"
+windows-core = "0.101"
 # Sudah ada di pohon dependensi lewat webview2-com; dipakai
 # langsung hanya buat tipe IStream stream favicon.
 windows = { version = "0.62", default-features = false, features = ["Win32_System_Com_StructuredStorage", "Win32_System_Memory"] }
