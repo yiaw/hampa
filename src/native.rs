@@ -547,7 +547,9 @@ struct Shared {
     wallpaper_cache: RefCell<Option<(String, u64, i128, isize)>>,
     /// Cache ikon pintasan terdecode (bitmap GDI+ per
     /// SHORTCUTS, 0 = gagal, huruf fallback). Didecode
-    /// sekali dari byte bundel, hidup selama proses.
+    /// sekali dari byte bundel saat beranda tampil,
+    /// dibuang saat beranda tidak tampil supaya bitmap
+    /// tidak menahan RAM selama browsing.
     shortcut_icon_cache: RefCell<Option<Vec<isize>>>,
 }
 
@@ -841,7 +843,8 @@ fn tab_strip(w: i32, n: usize, active: usize, scale: f64, caption_w: i32) -> Tab
 
 /// Pintasan beranda tetap: nama, alamat, huruf fallback,
 /// dan favicon asli situs yang dibundel di exe (total
-/// ~6,6 KB). Dibundel, bukan diunduh: beranda tampil
+/// ~6,2 KB, PNG terkompres lossless, piksel persis
+/// aslinya). Dibundel, bukan diunduh: beranda tampil
 /// utuh seketika dan offline, nol jaringan, nol cache
 /// disk yang bisa basi. Decode gagal jatuh ke huruf.
 const SHORTCUTS: &[(&str, &str, &str, &[u8])] = &[
@@ -1414,10 +1417,12 @@ unsafe fn paint(hwnd: HWND, sh: &Shared) {
         } else if snap.home_active {
             paint_home(mem, w, h, sh, &p);
         } else {
-            // Beranda tidak tampil: bitmap wallpaper
-            // tidak menahan RAM selama browsing; kembali
-            // ke beranda decode ulang sekali.
+            // Beranda tidak tampil: bitmap wallpaper dan
+            // ikon pintasan tidak menahan RAM selama
+            // browsing; kembali ke beranda decode ulang
+            // sekali.
             evict_wallpaper_cache(sh);
+            evict_shortcut_icon_cache(sh);
         }
     }
 
@@ -1579,6 +1584,15 @@ pub unsafe fn decode_image_owned(bytes: &[u8]) -> (isize, u32, u32) {
             let _ = GdipDisposeImage(owned as *mut GpImage);
         }
         (0, iw, ih)
+    }
+}
+
+/// Buang cache ikon pintasan terdecode bila ada.
+unsafe fn evict_shortcut_icon_cache(sh: &Shared) {
+    if let Some(old) = sh.shortcut_icon_cache.borrow_mut().take() {
+        for ptr in old {
+            dispose_image(ptr);
+        }
     }
 }
 
