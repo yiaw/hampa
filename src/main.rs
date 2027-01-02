@@ -76,6 +76,53 @@ mod app {
         }
     }
 
+    /// Keadaan adblock satu tab, dipegang bersama Tab
+    /// dan closure handler webview-nya: host halaman
+    /// yang sedang tampil (diperbarui handler navigasi
+    /// tiap dokumen baru, buat memeriksa pengecualian
+    /// per situs tanpa membaca store dari handler) dan
+    /// jumlah permintaan yang benar-benar diblokir
+    /// interceptor pada dokumen itu (reset tiap
+    /// navigasi dokumen baru). Memori saja, tidak
+    /// masuk sesi/riwayat/disk, termasuk tab privat.
+    #[derive(Clone)]
+    struct TabAdblock {
+        host: std::rc::Rc<std::cell::RefCell<String>>,
+        blocked: std::rc::Rc<std::cell::Cell<u64>>,
+        /// Izin satu kali buat dokumen tujuan domain
+        /// terblokir yang dibuka dari situs dikecualikan
+        /// (klik tautan/popup): handler navigasi
+        /// meloloskannya berdasar situs sumber, lalu
+        /// interceptor dokumennya sendiri tidak boleh
+        /// memblokir ulang sesudah host tab berpindah ke
+        /// tujuan. Interceptor menghabiskan izin ini
+        /// pada permintaan dokumen pertama host itu;
+        /// subresource dan iframe berikutnya tetap
+        /// dinilai biasa. Navigasi lain menghapusnya.
+        allow_first_document:
+            std::rc::Rc<std::cell::RefCell<Option<String>>>,
+        /// Tab benar-benar sudah mendarat di host-nya
+        /// lewat navigasi yang lolos, bukan host awal
+        /// tab baru/duplikat/bangun tidur yang baru
+        /// disiapkan make_view. Reload/navigasi sesitus
+        /// di halaman domain terblokir hanya boleh
+        /// berdasar tanda ini.
+        landed: std::rc::Rc<std::cell::Cell<bool>>,
+    }
+    impl TabAdblock {
+        fn new(url: &str) -> TabAdblock {
+            TabAdblock {
+                host: std::rc::Rc::new(std::cell::RefCell::new(
+                    host_of(url).unwrap_or_default(),
+                )),
+                blocked: std::rc::Rc::new(std::cell::Cell::new(0)),
+                allow_first_document:
+                    std::rc::Rc::new(std::cell::RefCell::new(None)),
+                landed: std::rc::Rc::new(std::cell::Cell::new(false)),
+            }
+        }
+    }
+
     struct Tab {
         id: u64,
         kind: Kind,
@@ -120,6 +167,9 @@ mod app {
         /// Watermark token favicon: hasil GetFavicon dengan
         /// token <= ini basi (navigasi beda origin menaikkannya).
         favicon_watermark: u64,
+        /// Host halaman tampil + penghitung blokir
+        /// dokumen ini, bersama handler webview tab ini.
+        adblock: TabAdblock,
     }
 
     /// Tab normal yang baru ditutup, buat Ctrl+Shift+T.
@@ -1908,12 +1958,6 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
         done
     }
 
-    /// Adblock subresource: interceptor WebResourceRequested
-    /// memblokir script/gambar/fetch/iframe dari domain iklan &
-    /// tracker dengan respons 403 kosong, sebelum jaringan.
-    /// Filter per domain terblokir saja, jadi permintaan situs
-    /// biasa tidak pernah masuk handler (RAM/CPU tetap hemat).
-
     /// Pasang ekstensi aktif ke profil WebView2 lewat API resmi
     /// AddBrowserExtension. Gagal per ekstensi dicatat, tidak
     /// menjatuhkan tab. Dipanggil sekali sebelum navigasi pertama
@@ -1966,7 +2010,25 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
         }
     }
 
-    fn install_adblock(view: &WebView, on: std::rc::Rc<std::cell::Cell<bool>>) -> bool {
+    /// Adblock subresource: interceptor WebResourceRequested
+    /// memblokir script/gambar/fetch/iframe dari domain iklan &
+    /// tracker dengan respons 403 kosong, sebelum jaringan.
+    /// Filter per domain terblokir saja, jadi permintaan situs
+    /// biasa tidak pernah masuk handler (RAM/CPU tetap hemat).
+    /// Pengecualian per situs diperiksa dari host halaman
+    /// tab ini (TabAdblock, diperbarui handler navigasi)
+    /// melawan cermin daftar profil aktif; pemanggil tab
+    /// privat/Sekali Pakai memberi daftar kosong supaya
+    /// pengecualian tersimpan tidak berlaku di sana.
+    /// Penghitung tab naik hanya sesudah respons blokir
+    /// benar-benar terpasang, bukan saat permintaan sekadar
+    /// cocok daftar.
+    fn install_adblock(
+        view: &WebView,
+        on: std::rc::Rc<std::cell::Cell<bool>>,
+        exceptions: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
+        state: TabAdblock,
+    ) -> bool {
         use webview2_com::Microsoft::Web::WebView2::Win32::{
             COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT,
         };
@@ -1992,12 +2054,32 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
                     let mut uri = PWSTR::null();
                     req.Uri(&mut uri)?;
                     let url = pwstr_take(uri);
-                    if on.get()
-                        && should_block_subresource(
-                            &url,
-                            ctx == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT,
-                        )
-                    {
+                    // Dokumen tujuan yang diloloskan dari
+                    // situs dikecualikan: izin satu kali
+                    // dihabiskan di sini apa pun keadaan
+                    // sakelar/pengecualian sekarang, supaya
+                    // izin sisa tidak bisa dipakai dokumen
+                    // lain sesudah pengecualian dicabut.
+                    if ctx == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT {
+                        let mut allow = state.allow_first_document.borrow_mut();
+                        if allow.is_some()
+                            && *allow == host_of(&url)
+                        {
+                            *allow = None;
+                            return Ok(());
+                        }
+                    }
+                    if !adblock_active_for_host(
+                        on.get(),
+                        &exceptions.borrow(),
+                        &state.host.borrow(),
+                    ) {
+                        return Ok(());
+                    }
+                    if should_block_subresource(
+                        &url,
+                        ctx == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT,
+                    ) {
                         let resp = env.CreateWebResourceResponse(
                             None, 403, &HSTRING::from("Blocked"),
                             &HSTRING::from("Content-Type: text/plain"),
@@ -2006,7 +2088,11 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
                             &HSTRING::from("Content-Type: text/plain"),
                         ));
                         if let Ok(resp) = resp {
-                            let _ = args.SetResponse(&resp);
+                            if args.SetResponse(&resp).is_ok() {
+                                state
+                                    .blocked
+                                    .set(state.blocked.get().saturating_add(1));
+                            }
                         }
                     }
                     Ok(())
@@ -2123,6 +2209,15 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
         /// Sakelar adblock bersama semua webview: toggle
         /// pengaturan langsung berlaku ke tab hidup.
         adblock_on: std::rc::Rc<std::cell::Cell<bool>>,
+        /// Cermin pengecualian adblock per situs profil
+        /// aktif, dipegang bersama handler webview tab
+        /// normal supaya interceptor/navigasi memeriksa
+        /// pengecualian tanpa membaca store. Handler tab
+        /// privat/Sekali Pakai tidak pernah menerimanya
+        /// (daftar kosong), jadi pengecualian tersimpan
+        /// tidak berlaku di sana. Diperbarui tiap toggle
+        /// panel Info situs sesudah settings tersimpan.
+        adblock_exceptions: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
         /// Argumen browser + ekstensi dibekukan saat
         /// webview pertama: environment yang sama menolak
         /// argumen berbeda, jadi ganti DNS/ekstensi di
@@ -2349,6 +2444,13 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
         /// dibersihkan saat panel tutup, ganti tab,
         /// navigasi, atau ganti profil.
         site_info_revoked: Vec<SitePermissionKind>,
+        /// Baris adblock render terakhir panel Info
+        /// situs (status per situs + jumlah diblokir di
+        /// tab ini); hanya terisi buat tab normal yang
+        /// host-nya bisa ditoggle pengecualiannya, tab
+        /// privat/Sekali Pakai dan host bersama tampil
+        /// berlabel tanpa masuk peta klik ini.
+        site_info_adblock_row: Option<usize>,
         /// Panel QR alamat: tab pemilik, alamat bersih
         /// yang persis masuk QR, dan matriks modulnya.
         /// Memori saja selama panel terbuka, dibersihkan
@@ -2565,7 +2667,17 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
             w: f64,
             h: f64,
             reuse_dir: Option<PathBuf>,
+            adblock_state: TabAdblock,
         ) -> (Option<WebView>, Option<WebContext>, Option<PathBuf>) {
+            // Dokumen yang akan dimuat webview ini mulai
+            // dari nol: host halaman buat pengecualian per
+            // situs dan penghitung blokir dokumen ini.
+            // Handler navigasi memperbaruinya lagi tiap
+            // navigasi dokumen berikutnya di webview sama.
+            *adblock_state.host.borrow_mut() =
+                host_of(url).unwrap_or_default();
+            adblock_state.blocked.set(0);
+            adblock_state.landed.set(false);
             // Beranda native: tidak pernah membuat WebView2.
             if url == HOME_URL {
                 return (None, None, None);
@@ -2579,6 +2691,18 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
             let proxy4 = self.proxy.clone();
             let proxy6 = self.proxy.clone();
             let adblock = self.adblock_on.clone();
+            // Pengecualian per situs hanya tab normal:
+            // handler privat/Sekali Pakai menerima daftar
+            // kosong yang tidak pernah diperbarui, jadi
+            // pengecualian tersimpan profil normal tidak
+            // berlaku dan tidak terbaca dari sesi privat.
+            let adblock_exceptions = if kind == Kind::Normal {
+                self.adblock_exceptions.clone()
+            } else {
+                std::rc::Rc::new(std::cell::RefCell::new(Vec::new()))
+            };
+            let nav_adblock_exceptions = adblock_exceptions.clone();
+            let nav_adblock_state = adblock_state.clone();
             let (args, extensions_on) = self
                 .session_browser
                 .get_or_insert_with(|| {
@@ -2662,9 +2786,62 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
                         let _ = proxy2.send_event(UserEvent::NavBlocked(id, false));
                         return false;
                     }
-                    if adblock.get() && is_blocked_url(&url) {
-                        let _ = proxy2.send_event(UserEvent::NavBlocked(id, true));
-                        return false;
+                    // Keputusan adblock navigasi ini dari
+                    // logic::adblock_nav_decision:
+                    // pengecualian situs sumber atau host
+                    // tujuan, izin satu kali popup, dan
+                    // reload sesitus sesudah mendarat
+                    // meloloskan tujuan terblokir;
+                    // about:blank awal tab popup opener
+                    // tidak menyentuh keadaan adblock sama
+                    // sekali supaya izin satu kalinya
+                    // tidak terhapus sebelum navigasi
+                    // tujuannya. Navigasi lolos lain jadi
+                    // dokumen baru: host, tanda mendarat,
+                    // dan penghitung mengikuti tujuan;
+                    // rute SPA sedokumen tidak lewat sini.
+                    let decision = adblock_nav_decision(
+                        adblock.get(),
+                        &nav_adblock_exceptions.borrow(),
+                        &nav_adblock_state.host.borrow(),
+                        nav_adblock_state.landed.get(),
+                        &url,
+                        nav_adblock_state
+                            .allow_first_document
+                            .borrow()
+                            .as_deref(),
+                    );
+                    match decision {
+                        AdblockNavDecision::Block => {
+                            let _ = proxy2
+                                .send_event(UserEvent::NavBlocked(id, true));
+                            return false;
+                        }
+                        AdblockNavDecision::LeaveUntouched => {}
+                        AdblockNavDecision::Allow => {
+                            *nav_adblock_state
+                                .allow_first_document
+                                .borrow_mut() = None;
+                            *nav_adblock_state.host.borrow_mut() =
+                                host_of(&url).unwrap_or_default();
+                            nav_adblock_state.blocked.set(0);
+                            nav_adblock_state.landed.set(true);
+                        }
+                        AdblockNavDecision::AllowKeepAllowance => {
+                            *nav_adblock_state.host.borrow_mut() =
+                                host_of(&url).unwrap_or_default();
+                            nav_adblock_state.blocked.set(0);
+                            nav_adblock_state.landed.set(true);
+                        }
+                        AdblockNavDecision::AllowLicenseDocument => {
+                            *nav_adblock_state
+                                .allow_first_document
+                                .borrow_mut() = host_of(&url);
+                            *nav_adblock_state.host.borrow_mut() =
+                                host_of(&url).unwrap_or_default();
+                            nav_adblock_state.blocked.set(0);
+                            nav_adblock_state.landed.set(true);
+                        }
                     }
                     let _ = proxy2.send_event(UserEvent::Nav(id, url.clone(), true));
                     true
@@ -2800,7 +2977,12 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
                     // tidak lolos. Handler adblock selalu
                     // terpasang dan membaca sakelar bersama,
                     // jadi toggle berlaku ke tab hidup.
-                    if !install_adblock(&view, self.adblock_on.clone()) {
+                    if !install_adblock(
+                        &view,
+                        self.adblock_on.clone(),
+                        adblock_exceptions,
+                        adblock_state.clone(),
+                    ) {
                         append_debug_log("adblock gagal dipasang di satu webview");
                         native::show_toast(self.hwnd, if self.store.settings.lang == "en" { "Adblock failed to install on this tab" } else { "Adblock gagal dipasang di tab ini" });
                     }
@@ -2837,8 +3019,9 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
             self.clear_suggestions();
             let id = self.next_id;
             self.next_id += 1;
+            let adblock = TabAdblock::new(url);
             let (mut view, mut ctx, mut data_dir) = if activate {
-                self.make_view(window, id, kind, url, w, h, None)
+                self.make_view(window, id, kind, url, w, h, None, adblock.clone())
             } else {
                 (None, None, None)
             };
@@ -2846,7 +3029,8 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
             // state 0x8007139F saat environment baru dibuat; coba
             // sekali lagi supaya tab aktif tidak kosong.
             if view.is_none() && url != HOME_URL && activate {
-                let retry = self.make_view(window, id, kind, url, w, h, None);
+                let retry =
+                    self.make_view(window, id, kind, url, w, h, None, adblock.clone());
                 view = retry.0;
                 ctx = retry.1;
                 data_dir = retry.2;
@@ -2887,6 +3071,7 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
                 favicon: None,
                 favicon_origin: None,
                 favicon_watermark: 0,
+                adblock,
             });
             if activate || self.tabs.len() == 1 {
                 self.active = self.tabs.len() - 1;
@@ -2943,7 +3128,9 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
             let zoom = self.zoom_for_tab(kind, &url, zoom, true);
             let id = self.next_id;
             self.next_id += 1;
-            let (view, ctx, data_dir) = self.make_view(window, id, kind, &url, w, h, None);
+            let adblock = TabAdblock::new(&url);
+            let (view, ctx, data_dir) =
+                self.make_view(window, id, kind, &url, w, h, None, adblock.clone());
             if let Some(view) = &view {
                 let _ = view.zoom(zoom);
                 apply_mute(view, muted);
@@ -2972,6 +3159,7 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
                 favicon: None,
                 favicon_origin: None,
                 favicon_watermark: 0,
+                adblock,
             });
             self.active = at;
             // Duplikat masuk grup terlipat membuka lipatannya,
@@ -3015,6 +3203,7 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
             h: f64,
             activate: bool,
             opener_seq: u64,
+            adblock_allow_host: Option<String>,
         ) {
             if activate {
                 self.clear_suggestions();
@@ -3035,7 +3224,10 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
             let id = self.next_id;
             self.next_id += 1;
             let initial = if opener_seq != 0 { "about:blank" } else { url };
-            let (view, ctx, data_dir) = self.make_view(window, id, kind, initial, w, h, None);
+            let adblock = TabAdblock::new(url);
+            *adblock.allow_first_document.borrow_mut() = adblock_allow_host;
+            let (view, ctx, data_dir) =
+                self.make_view(window, id, kind, initial, w, h, None, adblock.clone());
             if let Some(view) = &view {
                 let _ = view.zoom(zoom);
             }
@@ -3066,6 +3258,7 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
                     favicon: None,
                     favicon_origin: None,
                     favicon_watermark: 0,
+                    adblock,
                 },
             );
             if opener_seq != 0 {
@@ -3142,7 +3335,17 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
             self.clear_suggestions();
             let id = self.next_id;
             self.next_id += 1;
-            let (view, ctx, data_dir) = self.make_view(window, id, Kind::Private, &url, w, h, None);
+            let adblock = TabAdblock::new(&url);
+            let (view, ctx, data_dir) = self.make_view(
+                window,
+                id,
+                Kind::Private,
+                &url,
+                w,
+                h,
+                None,
+                adblock.clone(),
+            );
             if let Some(view) = &view {
                 let _ = view.zoom(1.0);
             }
@@ -3171,6 +3374,7 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
                 favicon: None,
                 favicon_origin: None,
                 favicon_watermark: 0,
+                adblock,
             });
             self.active = at;
             self.close_panel();
@@ -3227,8 +3431,17 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
             self.clear_suggestions();
             let id = self.next_id;
             self.next_id += 1;
-            let (view, ctx, data_dir) =
-                self.make_view(window, id, Kind::SekaliPakai, &url, w, h, None);
+            let adblock = TabAdblock::new(&url);
+            let (view, ctx, data_dir) = self.make_view(
+                window,
+                id,
+                Kind::SekaliPakai,
+                &url,
+                w,
+                h,
+                None,
+                adblock.clone(),
+            );
             if let Some(view) = &view {
                 let _ = view.zoom(1.0);
             }
@@ -3261,6 +3474,7 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
                 favicon: None,
                 favicon_origin: None,
                 favicon_watermark: 0,
+                adblock,
             });
             self.active = at;
             self.close_panel();
@@ -3383,8 +3597,13 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
                 // pakai tetap zoom tab-nya sendiri.
                 let zoom = self.zoom_for_tab(kind, &url, self.tabs[index].zoom, true);
                 self.tabs[index].zoom = zoom;
+                let adblock = self.tabs[index].adblock.clone();
+                // Izin dokumen satu kali tidak menyeberang
+                // tidur-bangun: halaman tujuan terblokir
+                // yang dibangunkan dinilai dari awal.
+                *adblock.allow_first_document.borrow_mut() = None;
                 let (view, ctx, data_dir) =
-                    self.make_view(window, id, kind, &url, w, h, reuse_dir);
+                    self.make_view(window, id, kind, &url, w, h, reuse_dir, adblock);
                 let tab = &mut self.tabs[index];
                 tab.view = view;
                 if tab.view.is_some() {
@@ -4106,7 +4325,9 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
             let zoom = self.zoom_for_tab(kind, &url, 1.0, true);
             let id = self.next_id;
             self.next_id += 1;
-            let (view, ctx, data_dir) = self.make_view(window, id, kind, &url, w, h, None);
+            let adblock = TabAdblock::new(&url);
+            let (view, ctx, data_dir) =
+                self.make_view(window, id, kind, &url, w, h, None, adblock.clone());
             if let Some(view) = &view {
                 let _ = view.zoom(zoom);
             }
@@ -4139,6 +4360,7 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
                 favicon: None,
                 favicon_origin: None,
                 favicon_watermark: 0,
+                adblock,
             });
             self.active = at;
             self.close_panel();
@@ -4209,7 +4431,9 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
             let zoom = self.zoom_for_tab(kind, &url, zoom_src, true);
             let id = self.next_id;
             self.next_id += 1;
-            let (view, ctx, data_dir) = self.make_view(window, id, kind, &url, w, h, None);
+            let adblock = TabAdblock::new(&url);
+            let (view, ctx, data_dir) =
+                self.make_view(window, id, kind, &url, w, h, None, adblock.clone());
             if let Some(view) = &view {
                 let _ = view.zoom(zoom);
                 apply_mute(view, muted);
@@ -4239,6 +4463,7 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
                 favicon: None,
                 favicon_origin: None,
                 favicon_watermark: 0,
+                adblock,
             });
             self.active = at;
             self.close_panel();
@@ -4517,6 +4742,7 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
                 let zoom = self.zoom_for_tab(Kind::Normal, &member.url, member.zoom, true);
                 let id = self.next_id;
                 self.next_id += 1;
+                let adblock = TabAdblock::new(&member.url);
                 self.tabs.insert(at + offset, Tab {
                     id,
                     kind: Kind::Normal,
@@ -4541,6 +4767,7 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
                     favicon: None,
                     favicon_origin: None,
                     favicon_watermark: 0,
+                    adblock,
                 });
             }
             self.collapsed_groups.retain(|c| c != &name);
@@ -4579,8 +4806,17 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
             let zoom = self.zoom_for_tab(Kind::Normal, &closed.url, closed.zoom, true);
             let id = self.next_id;
             self.next_id += 1;
-            let (view, ctx, data_dir) =
-                self.make_view(window, id, Kind::Normal, &closed.url, w, h, None);
+            let adblock = TabAdblock::new(&closed.url);
+            let (view, ctx, data_dir) = self.make_view(
+                window,
+                id,
+                Kind::Normal,
+                &closed.url,
+                w,
+                h,
+                None,
+                adblock.clone(),
+            );
             if let Some(view) = &view {
                 let _ = view.zoom(zoom);
                 apply_mute(view, closed.muted);
@@ -4609,6 +4845,7 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
                 favicon: None,
                 favicon_origin: None,
                 favicon_watermark: 0,
+                adblock,
             });
             self.active = at;
             if let Some(g) = &self.tabs[at].group.clone() {
@@ -5229,6 +5466,7 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
             self.site_info_copy_full_address_row = None;
             self.site_info_copy_clean_address_row = None;
             self.site_info_revoked.clear();
+            self.site_info_adblock_row = None;
         }
 
         /// Kode error sertifikat host buat tab+host ini,
@@ -5425,6 +5663,48 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
                 }
                 return;
             }
+            if self.site_info_adblock_row == Some(row) {
+                // Toggle pengecualian adblock situs ini:
+                // hanya tab normal pemilik panel yang
+                // masih aktif dan URL-nya sama persis.
+                // Tab privat/Sekali Pakai tidak pernah
+                // masuk peta klik ini, jadi daftar profil
+                // tidak berubah dari sesi privat. Hasil
+                // langsung dicerminkan ke handler webview
+                // tab normal; isi yang sudah terblokir di
+                // halaman tampil baru ikut dimuat sesudah
+                // muat ulang.
+                let en = self.store.settings.lang == "en";
+                let current = self
+                    .site_info_tab
+                    .and_then(|id| self.tabs.iter().find(|t| t.id == id));
+                let Some(tab) = current else { return };
+                if self.tabs.get(self.active).map(|t| t.id)
+                    != self.site_info_tab
+                    || tab.kind != Kind::Normal
+                    || self.site_info_kind != Kind::Normal
+                    || tab.url != self.site_info_url
+                {
+                    return;
+                }
+                let url = self.site_info_url.clone();
+                if let Some(excepted) =
+                    self.store.settings.toggle_adblock_exception(&url)
+                {
+                    self.save_settings();
+                    self.sync_adblock_exceptions();
+                    let entry = self
+                        .store
+                        .settings
+                        .adblock_exception_entry_for_url(&url)
+                        .unwrap_or_default();
+                    native::show_toast(
+                        self.hwnd,
+                        &adblock_toggle_toast(en, excepted, &entry),
+                    );
+                }
+                return;
+            }
             let perm_kind = self
                 .site_info_perm_rows
                 .iter()
@@ -5520,6 +5800,18 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
             self.site_info_cookies.clear();
             self.site_info_total = 0;
             self.request_site_cookies_now(id, url);
+        }
+
+        /// Cermin pengecualian adblock tersimpan ke
+        /// daftar bersama handler webview tab normal
+        /// sesudah toggle panel Info situs, supaya
+        /// permintaan berikutnya langsung mengikuti
+        /// tanpa membaca store dari handler. Handler tab
+        /// privat/Sekali Pakai memegang daftar kosong
+        /// sendiri dan tidak ikut berubah.
+        fn sync_adblock_exceptions(&mut self) {
+            *self.adblock_exceptions.borrow_mut() =
+                self.store.settings.adblock_exceptions_list();
         }
 
         /// Cermin keputusan tersimpan ke antrean bersama
@@ -7027,9 +7319,39 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
             // adblock menyala) ditolak di tempat: alamat
             // tab tidak di-commit, sesi tidak ditulis,
             // toast penolakan tanpa URL.
+            // Pengecualian dinilai dari situs halaman
+            // tab aktif yang sedang tampil dan dari host
+            // tujuannya sendiri, sama dengan handler
+            // navigasi: dari situs yang dikecualikan
+            // tujuan iklan/tracker boleh dibuka, dan
+            // domain terblokir yang sudah dikecualikan
+            // boleh dibuka langsung lewat alamat/bookmark
+            // (termasuk dari beranda/tab tidur tab
+            // normal; handler navigasi melisensikan
+            // dokumen pertamanya). Tab privat/Sekali
+            // Pakai tidak pernah memakai pengecualian
+            // tersimpan.
+            let adblock_excepted = self.tabs.get(index).is_some_and(|tab| {
+                tab.kind == Kind::Normal
+                    && ((tab.view.is_some()
+                        && adblock_exception_entry_for_host(
+                            &self.adblock_exceptions.borrow(),
+                            &tab.adblock.host.borrow(),
+                        )
+                        .is_some())
+                        || host_of(&url).is_some_and(|target_host| {
+                            adblock_exception_entry_for_host(
+                                &self.adblock_exceptions.borrow(),
+                                &target_host,
+                            )
+                            .is_some()
+                        }))
+            });
             if url != HOME_URL
                 && (!nav_allowed(&url)
-                    || (self.adblock_on.get() && is_blocked_url(&url)))
+                    || (self.adblock_on.get()
+                        && !adblock_excepted
+                        && is_blocked_url(&url)))
             {
                 let en = self.store.settings.lang == "en";
                 native::show_toast(
@@ -9812,6 +10134,15 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
                                 self.profile.clone(),
                             ),
                             (if en { "Always show international addresses as punycode (xn--); off shows Unicode only when the homograph guard is sure" } else { "Selalu tampilkan alamat internasional sebagai punycode (xn--); mati berarti Unicode hanya bila penjaga homograf yakin aman" }.into(), on(s.always_punycode)),
+                            (if en { "Theme (whole window, home sky reacts to clock and RAM)" } else { "Tema (seluruh jendela, langit beranda bereaksi jam dan RAM)" }.into(), theme_label(s.theme_id(), en).into()),
+                            (if s.wallpaper.is_empty() {
+                                if en { "Home wallpaper (click to choose an image)".into() } else { "Wallpaper beranda (klik buat pilih gambar)".into() }
+                            } else if en { "Home wallpaper (click to remove, back to the sky)".into() } else { "Wallpaper beranda (klik buat hapus, kembali ke langit)".into() },
+                             if s.wallpaper.is_empty() {
+                                 if en { "sky".into() } else { "langit".into() }
+                             } else {
+                                 std::path::Path::new(&s.wallpaper).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| s.wallpaper.clone())
+                             }),
                         ],
                     )
                 }
@@ -10530,6 +10861,7 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
                     self.site_info_copy_origin_row = None;
                     self.site_info_copy_full_address_row = None;
                     self.site_info_copy_clean_address_row = None;
+                    self.site_info_adblock_row = None;
                     let url = self.site_info_url.clone();
                     let cert_error = self
                         .site_info_tab
@@ -10712,6 +11044,53 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
                             String::new(),
                         )),
                         SiteSecurity::InternalPage | SiteSecurity::NotAvailable => {}
+                    }
+                    // Baris adblock situs ini: status
+                    // aktif/nonaktif buat situs halaman
+                    // ini dan jumlah yang diblokir di tab
+                    // ini pada dokumen yang tampil. Tab
+                    // normal bisa klik buat toggle
+                    // pengecualian situs ini (tersimpan
+                    // profil aktif, berlaku permintaan
+                    // berikutnya tanpa muat ulang wajib);
+                    // tab privat/Sekali Pakai hanya melihat
+                    // status + catatan sesi, pengecualian
+                    // tersimpan tidak ditampilkan, tidak
+                    // berlaku, dan tidak diubah dari sana.
+                    if origin.is_some() {
+                        let blocked = self
+                            .site_info_tab
+                            .and_then(|id| {
+                                self.tabs.iter().find(|t| t.id == id)
+                            })
+                            .map(|tab| tab.adblock.blocked.get())
+                            .unwrap_or(0);
+                        let normal = self.site_info_kind == Kind::Normal;
+                        let entry = if normal {
+                            self.store
+                                .settings
+                                .adblock_exception_entry_for_url(&url)
+                        } else {
+                            None
+                        };
+                        let can_toggle = normal
+                            && (entry.is_some()
+                                || host_of(&url)
+                                    .and_then(|host| {
+                                        canonical_adblock_exception_host(&host)
+                                    })
+                                    .is_some());
+                        if can_toggle {
+                            self.site_info_adblock_row = Some(rows.len());
+                        }
+                        rows.push(adblock_site_label(
+                            en,
+                            self.store.settings.adblock,
+                            entry.as_deref(),
+                            blocked,
+                            self.site_info_kind.as_str(),
+                            can_toggle,
+                        ));
                     }
                     if origin.is_some() {
                         let session_note =
@@ -11330,7 +11709,18 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
             let mut apply_autofill = false;
             let s = &mut self.store.settings;
             match row {
-                0 => s.dark = !s.dark,
+                0 => {
+                    // Pasangan gelap/terang sekeluarga:
+                    // senja <-> kertas, sisanya malam/terang,
+                    // pilihan tema tidak hilang diam-diam.
+                    s.theme = match s.theme_id() {
+                        "senja" => "kertas".into(),
+                        "kertas" => "senja".into(),
+                        "terang" => "malam".into(),
+                        _ => "terang".into(),
+                    };
+                    s.dark = theme_is_dark(&s.theme);
+                }
                 1 => s.lang = if s.lang == "en" { "id".into() } else { "en".into() },
                 2 => {
                     s.memory_limit_mb = match s.memory_limit_mb {
@@ -11440,6 +11830,22 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
                 // termasuk tab privat; alamat tersimpan dan
                 // yang dibuka tetap kanonis xn--.
                 14 => s.always_punycode = !s.always_punycode,
+                15 => {
+                    s.theme = next_theme(s.theme_id()).into();
+                }
+                16 => {
+                    // Wallpaper: ada -> hapus kembali ke
+                    // langit; kosong -> dialog pilih gambar,
+                    // disalin ke folder profil supaya tetap
+                    // ada walau berkas asal dipindah.
+                    if !s.wallpaper.is_empty() {
+                        let old = std::mem::take(&mut s.wallpaper);
+                        let _ = std::fs::remove_file(&old);
+                    } else {
+                        self.wallpaper_dialog();
+                        return;
+                    }
+                }
                 _ => return,
             }
             self.confirm_clear_history = false;
@@ -11543,6 +11949,8 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
                 ram_mb: self.ram,
                 ram_limit_mb: self.store.settings.memory_limit_mb,
                 dark: self.store.settings.dark,
+                theme: self.store.settings.theme_id().to_string(),
+                wallpaper: self.store.settings.wallpaper.clone(),
                 lang_en: self.store.settings.lang == "en",
                 profile: self.profile.clone(),
                 bookmarked: active_tab.map(|t| self.store.is_bookmarked(&t.url)).unwrap_or(false),
@@ -11662,6 +12070,134 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
             } else {
                 return;
             }
+            self.store.settings = self.store.settings.clone().sanitized();
+            self.save_settings();
+        }
+
+        /// Validasi gambar wallpaper benar-benar bisa
+        /// didecode decoder yang sama dengan lukisan
+        /// beranda (GDI+ dari memori), dimensi dan total
+        /// piksel dibatasi supaya RAM decode tidak
+        /// meledak. Gagal = toast jujur, settings tidak
+        /// menyimpan path gambar yang tidak tampil.
+        fn validate_wallpaper_image(path: &Path) -> bool {
+            use windows::Win32::Foundation::HGLOBAL;
+            use windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
+            use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+            use windows_core::Interface;
+            use windows_sys::Win32::Graphics::GdiPlus::*;
+            let std::result::Result::Ok(bytes) = std::fs::read(path) else { return false };
+            if bytes.is_empty() || bytes.len() > 12 * 1024 * 1024 {
+                return false;
+            }
+            unsafe {
+                static GDIPLUS: std::sync::Once = std::sync::Once::new();
+                GDIPLUS.call_once(|| {
+                    let input = GdiplusStartupInput { GdiplusVersion: 1, ..Default::default() };
+                    let mut token = 0usize;
+                    let _ = GdiplusStartup(&mut token, &input, std::ptr::null_mut());
+                });
+                let hglobal: HGLOBAL = match GlobalAlloc(GMEM_MOVEABLE, bytes.len()) {
+                    std::result::Result::Ok(h) => h,
+                    std::result::Result::Err(_) => return false,
+                };
+                let dst = GlobalLock(hglobal);
+                if dst.is_null() {
+                    return false;
+                }
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst as *mut u8, bytes.len());
+                let _ = GlobalUnlock(hglobal);
+                let stream = match CreateStreamOnHGlobal(hglobal, true) {
+                    std::result::Result::Ok(s) => s,
+                    std::result::Result::Err(_) => {
+                        let _ = windows::Win32::Foundation::GlobalFree(Some(hglobal));
+                        return false;
+                    }
+                };
+                let mut bitmap: *mut GpBitmap = std::ptr::null_mut();
+                if GdipCreateBitmapFromStream(stream.as_raw(), &mut bitmap) != Ok
+                    || bitmap.is_null()
+                {
+                    return false;
+                }
+                let (mut iw, mut ih) = (0u32, 0u32);
+                let ok = GdipGetImageWidth(bitmap as *mut GpImage, &mut iw) == Ok
+                    && GdipGetImageHeight(bitmap as *mut GpImage, &mut ih) == Ok
+                    && iw > 0 && ih > 0 && iw <= 8192 && ih <= 8192
+                    && (iw as u64) * (ih as u64) <= 24_000_000;
+                let _ = GdipDisposeImage(bitmap as *mut GpImage);
+                ok
+            }
+        }
+
+        fn wallpaper_dialog(&mut self) {
+            use std::os::windows::ffi::OsStrExt;
+            use windows_sys::Win32::UI::Controls::Dialogs::{
+                GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+            };
+            let en = self.store.settings.lang == "en";
+            let mut file = [0u16; 1024];
+            let filter: Vec<u16> =
+                "Gambar\0*.png;*.jpg;*.jpeg;*.bmp\0\0".encode_utf16().collect();
+            let title: Vec<u16> = std::ffi::OsStr::new(if en {
+                "Choose a home wallpaper image"
+            } else {
+                "Pilih gambar wallpaper beranda"
+            })
+            .encode_wide()
+            .chain([0])
+            .collect();
+            let picked = unsafe {
+                let mut ofn: OPENFILENAMEW = std::mem::zeroed();
+                ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+                ofn.hwndOwner = self.hwnd as _;
+                ofn.lpstrFilter = filter.as_ptr();
+                ofn.lpstrFile = file.as_mut_ptr();
+                ofn.nMaxFile = file.len() as u32;
+                ofn.lpstrTitle = title.as_ptr();
+                ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+                if GetOpenFileNameW(&mut ofn) != 0 {
+                    let end = file.iter().position(|c| *c == 0).unwrap_or(file.len());
+                    Some(PathBuf::from(String::from_utf16_lossy(&file[..end])))
+                } else {
+                    None
+                }
+            };
+            let Some(src) = picked else { return };
+            let size = std::fs::metadata(&src).map(|m| m.len()).unwrap_or(0);
+            if size == 0 || size > 12 * 1024 * 1024 {
+                native::show_toast(self.hwnd, if en {
+                    "Wallpaper too large (max 12 MB)"
+                } else {
+                    "Wallpaper terlalu besar (maks 12 MB)"
+                });
+                return;
+            }
+            if !Self::validate_wallpaper_image(&src) {
+                native::show_toast(self.hwnd, if en {
+                    "That image cannot be used as wallpaper (PNG/JPG/BMP, max 24 megapixels)"
+                } else {
+                    "Gambar itu tidak bisa jadi wallpaper (PNG/JPG/BMP, maks 24 megapiksel)"
+                });
+                return;
+            }
+            let ext = src.extension().and_then(|e| e.to_str()).unwrap_or("png").to_ascii_lowercase();
+            let dir = profile_store_dir();
+            let _ = std::fs::create_dir_all(&dir);
+            let dst = dir.join(format!("wallpaper.{ext}"));
+            // Salin ke berkas sementara dulu, ganti yang
+            // lama hanya sesudah salinan utuh.
+            let tmp = dir.join("wallpaper.tmp");
+            if std::fs::copy(&src, &tmp).is_err() || std::fs::rename(&tmp, &dst).is_err() {
+                let _ = std::fs::remove_file(&tmp);
+                native::show_toast(self.hwnd, if en {
+                    "Could not copy the wallpaper image"
+                } else {
+                    "Gambar wallpaper gagal disalin"
+                });
+                return;
+            }
+            self.store.settings.wallpaper = dst.to_string_lossy().into_owned();
             self.store.settings = self.store.settings.clone().sanitized();
             self.save_settings();
         }
@@ -12162,6 +12698,7 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
         sweep_orphan_disposable_folders();
         let store = Store::load(profile_store_dir());
         let adblock_awal = store.settings.adblock;
+        let adblock_exceptions_awal = store.settings.adblock_exceptions_list();
         let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
         let proxy = event_loop.create_proxy();
         let window = match WindowBuilder::new()
@@ -12206,6 +12743,9 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
             confirm_clear_history: false,
             save_fail_notified: false,
             adblock_on: std::rc::Rc::new(std::cell::Cell::new(adblock_awal)),
+            adblock_exceptions: std::rc::Rc::new(std::cell::RefCell::new(
+                adblock_exceptions_awal,
+            )),
             session_browser: None,
             confirm_clear_site_data: false,
             extensions_loaded: false,
@@ -12267,6 +12807,7 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
             site_info_copy_full_address_row: None,
             site_info_copy_clean_address_row: None,
             site_info_revoked: Vec::new(),
+            site_info_adblock_row: None,
             qr_tab: None,
             qr_address: String::new(),
             qr_code: None,
@@ -12964,18 +13505,78 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
                             .iter()
                             .filter(|(tab, _)| *tab == source_id)
                             .count();
+                        // Pengecualian situs halaman sumber
+                        // mematikan blokir tujuan iklan buat
+                        // popup ini, sama dengan interceptor
+                        // dan navigasi tab sumbernya. Tab
+                        // sumber privat/Sekali Pakai atau
+                        // yang sudah tertutup tidak pernah
+                        // memakai pengecualian tersimpan.
+                        let source_tab = app
+                            .tabs
+                            .iter()
+                            .find(|t| t.id == source_id && t.kind == Kind::Normal);
+                        let source_host = source_tab
+                            .map(|t| t.adblock.host.borrow().clone())
+                            .unwrap_or_default();
+                        // Host tujuan yang sendiri
+                        // dikecualikan juga lolos, sama
+                        // dengan dibuka langsung; hanya
+                        // dari tab sumber normal.
+                        let target_excepted = source_tab.is_some()
+                            && host_of(&url).is_some_and(|target_host| {
+                                adblock_exception_entry_for_host(
+                                    &app.adblock_exceptions.borrow(),
+                                    &target_host,
+                                )
+                                .is_some()
+                            });
                         let decision = new_window_decision(
                             &url,
                             &source_url,
                             user_initiated,
                             gesture_on_link,
-                            app.adblock_on.get(),
+                            adblock_active_for_host(
+                                app.adblock_on.get(),
+                                &app.adblock_exceptions.borrow(),
+                                &source_host,
+                            ) && !target_excepted,
                             recent,
                         );
+                        // Tujuan terblokir yang lolos karena
+                        // situs sumber atau host tujuannya
+                        // dikecualikan membawa izin dokumen
+                        // satu kali ke tab barunya, supaya
+                        // handler navigasi/interceptor tab
+                        // itu tidak memblokir ulang tujuan
+                        // yang sudah diputuskan boleh di
+                        // sini, termasuk sesudah navigasi
+                        // about:blank awal tab opener.
+                        let adblock_allow_host = if app.adblock_on.get()
+                            && is_blocked_url(&url)
+                            && (target_excepted
+                                || adblock_exception_entry_for_host(
+                                    &app.adblock_exceptions.borrow(),
+                                    &source_host,
+                                )
+                                .is_some())
+                        {
+                            host_of(&url)
+                        } else {
+                            None
+                        };
                         match decision {
                             NewWindowDecision::OpenActive => {
                                 app.open_new_window_tab(
-                                    window, kind, source_id, &url, w, h, true, opener_seq,
+                                    window,
+                                    kind,
+                                    source_id,
+                                    &url,
+                                    w,
+                                    h,
+                                    true,
+                                    opener_seq,
+                                    adblock_allow_host,
                                 );
                             }
                             NewWindowDecision::OpenBackground => {
@@ -12983,7 +13584,15 @@ document.addEventListener('keydown',function(e){{if(e.key==='Enter')gesture(e);}
                                     .push((source_id, Instant::now()));
                                 let host = host_of(&url);
                                 app.open_new_window_tab(
-                                    window, kind, source_id, &url, w, h, false, opener_seq,
+                                    window,
+                                    kind,
+                                    source_id,
+                                    &url,
+                                    w,
+                                    h,
+                                    false,
+                                    opener_seq,
+                                    adblock_allow_host,
                                 );
                                 native::show_toast(
                                     app.hwnd,

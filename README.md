@@ -48,11 +48,15 @@ cargo build --release
   wake at the previous scroll position.
 - Honest RAM meter. The toolbar shows the private memory of Hampa's
   own process tree.
+- A living home sky. Six themes color the whole window; the home
+  sky reacts to the local clock and measured RAM, and you can set
+  your own wallpaper image instead.
 
 ## Features
 
 Tabs with groups and session restore, private and disposable tabs,
-bookmarks and history, ad and tracker blocking, popup and popunder
+bookmarks and history, ad and tracker blocking with a per-site
+exception and blocked count in site information, popup and popunder
 defense, crash recovery, reader mode, picture-in-picture, downloads,
 unpacked-folder extensions, and Indonesian and English UI. Reader
 mode can save the article as a plain-text file for offline reading,

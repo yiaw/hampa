@@ -497,6 +497,14 @@ pub fn same_site_urls(a: &str, b: &str) -> bool {
     }
 }
 
+/// Penanda tingkat dua umum (co.id, com.au, dan
+/// sejenisnya) buat perkiraan domain terdaftar dan
+/// penolakan akhiran polos jadi pengecualian adblock.
+const SECOND_LEVEL_LABELS: &[&str] = &[
+    "co", "com", "net", "org", "ac", "go", "sch", "or", "my", "web", "gov",
+    "edu", "mil", "me", "ltd", "plc", "asn", "nhs", "police", "mod", "id",
+];
+
 /// Perkiraan domain terdaftar: dua label terakhir,
 /// tiga label bila label kedua adalah penanda
 /// tingkat dua umum (co.id, com.au, dan sejenisnya).
@@ -510,11 +518,7 @@ fn registrable_domain(host: &str) -> String {
     {
         return host.to_string();
     }
-    const SECOND_LEVEL: &[&str] = &[
-        "co", "com", "net", "org", "ac", "go", "sch", "or", "my", "web", "gov",
-        "edu", "mil",
-    ];
-    let take = if SECOND_LEVEL.contains(&labels[labels.len() - 2])
+    let take = if SECOND_LEVEL_LABELS.contains(&labels[labels.len() - 2])
         && labels[labels.len() - 1].len() == 2
     {
         3
@@ -3808,47 +3812,79 @@ pub fn tab_search_highlight_row(ids: &[u64], highlighted: Option<u64>) -> Option
     )
 }
 
-/// Domain iklan/tracker pihak ketiga umum. Titik integrasi blocking:
-/// wry tidak mengekspos WebResourceRequested, jadi daftar ini dipakai
-/// untuk memblokir navigasi main-frame + disiapkan untuk interceptor.
+/// Domain iklan/tracker/popunder pihak ketiga yang umum:
+/// kurasi bawaan mengikuti kategori yang sama dengan
+/// EasyPrivacy/Disconnect (jaringan iklan, analytics,
+/// session replay, fingerprint, tracker sosial, popunder),
+/// bukan salinan EasyList penuh dan tanpa unduhan runtime.
+/// Daftarnya ikut binary supaya ringan dan jalan offline;
+/// konsekuensinya cakupan lebih sempit dari pemblokir
+/// daftar penuh dan iklan pihak pertama (di domain situs
+/// sendiri) tidak terblokir. Subdomain entri ikut
+/// terblokir (is_blocked_host), jadi daftar hanya memuat
+/// domain induknya, tanpa duplikat. Layanan utama
+/// platform, CDN/font, captcha, pembayaran, chat
+/// dukungan, dan pengelola consent sengaja dilewati,
+/// tapi sebagian entri memang membawa fungsi situs
+/// (SDK/tag manager/push/form/paywall/pemutar video/
+/// deep link): tradeoff itu dicatat di DOCS.md dan
+/// pengecualian per situs obatnya. Titik integrasi:
+/// interceptor WebResourceRequested memblokir subresource
+/// (termasuk dokumen iframe), handler navigasi dan
+/// keputusan popup memblokir tujuan domain ini, semuanya
+/// menghormati pengecualian per situs di bawah.
 pub const BLOCKED_DOMAINS: &[&str] = &[
+    // Platform besar: hanya subdomain iklan/tracker-nya,
+    // bukan domain utama layanan (google.com, youtube.com,
+    // facebook.com, dan sejenisnya tidak pernah diblokir).
     "doubleclick.net",
     "googlesyndication.com",
     "googleadservices.com",
     "google-analytics.com",
     "googletagmanager.com",
+    "adservice.google.com",
     "facebook.net",
-    "connect.facebook.net",
-    "scorecardresearch.com",
+    "analytics.twitter.com",
+    "ads.twitter.com",
+    "ads-twitter.com",
+    "bat.bing.com",
+    "ads.microsoft.com",
+    "clarity.ms",
+    "snap.licdn.com",
+    "ads.linkedin.com",
+    "tr.snapchat.com",
+    "sc-static.net",
+    "analytics.tiktok.com",
+    "ads.tiktok.com",
+    "business-api.tiktok.com",
+    "ct.pinterest.com",
+    "ads.pinterest.com",
+    "alb.reddit.com",
+    "events.redditmedia.com",
+    "ads.yahoo.com",
+    "gemini.yahoo.com",
     "amazon-adsystem.com",
+    "unagi.amazon.com",
+    "fls-na.amazon.com",
+    "fls-eu.amazon.com",
+    "api-adservices.apple.com",
+    "iadsdk.apple.com",
+    "mc.yandex.ru",
+    "an.yandex.ru",
+    "appmetrica.yandex.ru",
+    "hm.baidu.com",
+    "cpro.baidu.com",
+    "cloudflareinsights.com",
+    // Jaringan iklan, SSP/DSP, native ads, dan verifikasi iklan.
     "adnxs.com",
     "adsrvr.org",
     "criteo.com",
+    "criteo.net",
     "outbrain.com",
     "taboola.com",
-    "moatads.com",
-    "hotjar.com",
-    "mixpanel.com",
-    "segment.io",
-    "fullstory.com",
-    "clarity.ms",
-    "ads.yahoo.com",
-    "adservice.google.com",
-    "pagead2.googlesyndication.com",
-    "tpc.googlesyndication.com",
-    "static.doubleclick.net",
-    "ad.doubleclick.net",
-    "analytics.twitter.com",
-    "ads.twitter.com",
-    "bat.bing.com",
-    "snap.licdn.com",
-    "px.ads.linkedin.com",
-    "tr.snapchat.com",
-    "analytics.tiktok.com",
-    "ads.tiktok.com",
-    "mc.yandex.ru",
-    "an.yandex.ru",
-    "adsrvr.org",
+    "mgid.com",
+    "revcontent.com",
+    "adskeeper.com",
     "bidswitch.net",
     "casalemedia.com",
     "contextweb.com",
@@ -3862,19 +3898,194 @@ pub const BLOCKED_DOMAINS: &[&str] = &[
     "adform.net",
     "adtech.de",
     "advertising.com",
-    "bluekai.com",
-    "demdex.net",
-    "everesttech.net",
-    "exelator.com",
-    "krxd.net",
     "mathtag.com",
     "nexac.com",
-    "quantserve.com",
     "rlcdn.com",
     "tapad.com",
     "turn.com",
-    // Jaringan popunder/popup: tujuan bukaan tab iklan
-    // dari klik pemutar dan sejenisnya.
+    "33across.com",
+    "adblade.com",
+    "adcash.com",
+    "adikteev.com",
+    "adition.com",
+    "adkernel.com",
+    "admixer.net",
+    "adnami.io",
+    "adroll.com",
+    "adsafeprotected.com",
+    "adthrive.com",
+    "adtelligent.com",
+    "adtraction.com",
+    "adyoulike.com",
+    "adzerk.net",
+    "amoad.com",
+    "aniview.com",
+    "appier.net",
+    "applovin.com",
+    "bounceexchange.com",
+    "buysellads.com",
+    "serving-sys.com",
+    "carbonads.net",
+    "carbonads.com",
+    "celtra.com",
+    "clicksor.com",
+    "clmbtech.com",
+    "coinzilla.com",
+    "connatix.com",
+    "conversantmedia.com",
+    "cpmstar.com",
+    "crimtan.com",
+    "cxense.com",
+    "dable.io",
+    "deepintent.com",
+    "dianomi.com",
+    "districtm.io",
+    "dotomi.com",
+    "doubleverify.com",
+    "dstillery.com",
+    "e-planning.net",
+    "eskimi.com",
+    "firstimpression.io",
+    "flashtalking.com",
+    "fwmrm.net",
+    "fyber.com",
+    "grapeshot.com",
+    "groundtruth.com",
+    "gumgum.com",
+    "id5-sync.com",
+    "infolinks.com",
+    "innovid.com",
+    "insticator.com",
+    "ipinyou.com",
+    "ironsrc.com",
+    "unityads.unity3d.com",
+    "kargo.com",
+    "ligatus.com",
+    "liveintent.com",
+    "liverail.com",
+    "lkqd.net",
+    "loopme.com",
+    "marketgid.com",
+    "media.net",
+    "mediavine.com",
+    "microad.net",
+    "mintegral.com",
+    "mmstat.com",
+    "mobfox.com",
+    "moatads.com",
+    "ogury.com",
+    "openx.net",
+    "pangleglobal.com",
+    "plista.com",
+    "popin.cc",
+    "primis.tech",
+    "pulsepoint.com",
+    "rtbhouse.com",
+    "sekindo.com",
+    "sharethrough.com",
+    "sizmek.com",
+    "smartclip.net",
+    "sovrn.com",
+    "spotxchange.com",
+    "springserve.com",
+    "stackadapt.com",
+    "stickyads.tv",
+    "strossle.com",
+    "targetspot.com",
+    "telaria.com",
+    "throtle.io",
+    "towerdata.com",
+    "triplelift.com",
+    "trustx.org",
+    "ubimo.com",
+    "undertone.com",
+    "unrulymedia.com",
+    "vidazoo.com",
+    "vidoomy.com",
+    "viglink.com",
+    "skimlinks.com",
+    "visiblemeasures.com",
+    "vizury.com",
+    "voicefive.com",
+    "vpon.com",
+    "vungle.com",
+    "w55c.net",
+    "weborama.com",
+    "widespace.com",
+    "xg4ken.com",
+    "yashi.com",
+    "yieldbot.com",
+    "yieldlab.net",
+    "yieldex.com",
+    "yoc.com",
+    "adpushup.com",
+    "vi.ai",
+    "playwire.com",
+    "semasio.net",
+    "adglare.net",
+    "adfox.ru",
+    "admoda.com",
+    "adnium.com",
+    // Analytics, session replay, fingerprint, dan broker data.
+    // Vendor murni tracker diblokir domainnya sekalian;
+    // layanan fungsional (chat dukungan, consent, pembayaran,
+    // CDN/font, captcha) sengaja tidak masuk daftar.
+    "hotjar.com",
+    "mixpanel.com",
+    "mxpnl.com",
+    "segment.io",
+    "cdn.segment.com",
+    "fullstory.com",
+    "amplitude.com",
+    "heapanalytics.com",
+    "logrocket.com",
+    "smartlook.com",
+    "mouseflow.com",
+    "luckyorange.com",
+    "crazyegg.com",
+    "inspectlet.com",
+    "contentsquare.net",
+    "quantummetric.com",
+    "chartbeat.com",
+    "parsely.com",
+    "scorecardresearch.com",
+    "quantserve.com",
+    "quantcount.com",
+    "imrworldwide.com",
+    "histats.com",
+    "statcounter.com",
+    "webtrends.com",
+    "omtrdc.net",
+    "2o7.net",
+    "demdex.net",
+    "everesttech.net",
+    "bluekai.com",
+    "krxd.net",
+    "exelator.com",
+    "lotame.com",
+    "crwdcntrl.net",
+    "fpjs.io",
+    "sessioncam.com",
+    "getclicky.com",
+    "woopra.com",
+    "kissmetrics.com",
+    "hs-analytics.net",
+    "hsadspixel.net",
+    "mktoresp.com",
+    "eloqua.com",
+    "pardot.com",
+    "demandbase.com",
+    "6sense.com",
+    "clearbit.com",
+    "leadfeeder.com",
+    "albacross.com",
+    "hellobar.com",
+    "onesignal.com",
+    "pushwoosh.com",
+    "sharethis.com",
+    "addtoany.com",
+    "addthis.com",
+    // Jaringan popunder/popup dan push ads.
     "propellerads.com",
     "popads.net",
     "popcash.net",
@@ -3886,16 +4097,46 @@ pub const BLOCKED_DOMAINS: &[&str] = &[
     "clickadu.com",
     "admaven.com",
     "pushground.com",
-    "adskeeper.com",
-    "mgid.com",
-    "revcontent.com",
+    "kadam.net",
+    "evadav.com",
+    "zeropark.com",
+    "trafficstars.com",
+    "trafficfactory.biz",
+    "plugrush.com",
+    "ero-advertising.com",
+    "datspush.com",
+    "galaksion.com",
+    "lospollos.com",
+    // Pelacak afiliasi dan pengalih klik afiliasi; tautan
+    // cashback/afiliasi bisa perlu pengecualian per situs.
+    "awin1.com",
+    "dwin1.com",
+    "emjcd.com",
+    "linksynergy.com",
+    "go2cloud.org",
+    "impactradius-event.com",
+    "skimresources.com",
+    "webgains.com",
+    "tradedoubler.com",
+    "shareasale.com",
+    "flexoffers.com",
+    "admitad.com",
+    // Atribusi iklan mobile.
+    "adjust.com",
+    "appsflyer.com",
+    "kochava.com",
+    "singular.net",
+    "tenjin.io",
 ];
 
 pub fn is_blocked_host(host: &str) -> bool {
-    let h = host.to_ascii_lowercase();
-    BLOCKED_DOMAINS
-        .iter()
-        .any(|d| h == *d || h.ends_with(&format!(".{d}")))
+    let h = host.trim_end_matches('.').to_ascii_lowercase();
+    BLOCKED_DOMAINS.iter().any(|d| {
+        h == *d
+            || (h.len() > d.len()
+                && h.ends_with(d)
+                && h.as_bytes()[h.len() - d.len() - 1] == b'.')
+    })
 }
 
 pub fn is_blocked_url(url: &str) -> bool {
@@ -3906,10 +4147,11 @@ pub fn is_blocked_url(url: &str) -> bool {
 /// WebResourceRequested, termasuk dokumen iframe:
 /// konteks DOCUMENT WebView2 mencakup main-frame dan
 /// iframe, jadi mengecualikannya membuat iframe iklan
-/// lolos. Navigasi main-frame ke domain terblokir
-/// memang sudah ditolak handler navigasi/alamat saat
-/// adblock menyala, jadi tidak ada jalur sah yang
-/// ikut terpotong di sini.
+/// lolos. Pemanggil interceptor tetap wajib memeriksa
+/// sakelar global dan pengecualian situs halaman saat
+/// ini (adblock_active_for_host) sebelum memblokir;
+/// navigasi main-frame ke domain terblokir ditolak
+/// handler navigasi/alamat dengan aturan yang sama.
 pub fn should_block_subresource(url: &str, _is_document: bool) -> bool {
     is_blocked_url(url)
 }
@@ -3926,16 +4168,328 @@ pub fn toast_duration_ms(text_chars: usize) -> u32 {
     (1600 + text_chars.saturating_sub(28) as u32 * 45).min(4500)
 }
 
-/// Pola filter WebResourceRequested per domain terblokir.
+/// Pola filter WebResourceRequested per domain
+/// terblokir. Filter WebView2 adalah glob atas URI utuh
+/// yang sudah dinormalkan (`*` cocok nol/lebih karakter
+/// lintas bagian URI, dokumentasi Microsoft), jadi dua
+/// pola per domain mencakup semua skema (http/https/
+/// ws/wss), port bukan bawaan, dan host bertitik ekor:
+/// `*://{domain}*` dan `*://*.{domain}*`. Pola ini
+/// sengaja boleh kelebihan cocok (mis.
+/// doubleclick.net.evil.com atau teks domain di query
+/// ikut masuk handler); keputusan blokir tetap
+/// pemeriksaan host persis di handler
+/// (should_block_subresource), bukan pola ini.
 pub fn adblock_filters() -> Vec<String> {
-    let mut out = Vec::with_capacity(BLOCKED_DOMAINS.len() * 4);
+    let mut out = Vec::with_capacity(BLOCKED_DOMAINS.len() * 2);
     for d in BLOCKED_DOMAINS {
-        for scheme in ["https", "http"] {
-            out.push(format!("{scheme}://{d}/*"));
-            out.push(format!("{scheme}://*.{d}/*"));
-        }
+        out.push(format!("*://{d}*"));
+        out.push(format!("*://*.{d}*"));
     }
     out
+}
+
+/// Batas pengecualian adblock per situs tersimpan per
+/// profil; yang paling lama disimpan dibuang lebih dulu.
+pub const ADBLOCK_EXCEPTION_MAX_ENTRIES: usize = 200;
+
+/// Akhiran bersama tempat banyak situs tidak berhubungan
+/// tinggal di subdomainnya. Mengecualikan akhiran ini
+/// sendiri berarti mengecualikan semua situs di bawahnya,
+/// jadi host persis ini tidak pernah jadi entri; subdomain
+/// situsnya sendiri (mis. user.github.io) tetap boleh.
+const SHARED_HOST_SUFFIXES: &[&str] = &[
+    "github.io",
+    "gitlab.io",
+    "blogspot.com",
+    "wordpress.com",
+    "tumblr.com",
+    "medium.com",
+    "substack.com",
+    "pages.dev",
+    "workers.dev",
+    "netlify.app",
+    "vercel.app",
+    "herokuapp.com",
+    "appspot.com",
+    "firebaseapp.com",
+    "web.app",
+    "azurewebsites.net",
+    "cloudfront.net",
+    "s3.amazonaws.com",
+    "notion.site",
+    "gitbook.io",
+    "readthedocs.io",
+    "run.app",
+    "myshopify.com",
+    "replit.dev",
+    "fly.dev",
+    "onrender.com",
+    "railway.app",
+    "deno.dev",
+    "surge.sh",
+    "bitbucket.io",
+    "neocities.org",
+    "wixsite.com",
+    "webflow.io",
+    "ghost.io",
+    "supabase.co",
+    "r2.dev",
+    "trycloudflare.com",
+];
+
+/// Bentuk kanonis host pengecualian adblock dari host
+/// halaman: huruf kecil, titik ekor dibuang, satu label
+/// `www.` di depan dibuang supaya www.example.com dan
+/// example.com satu pengecualian yang juga mencakup
+/// subdomain lain situs itu. Host satu label, akhiran
+/// tingkat dua polos (co.id), akhiran bersama
+/// (github.io), dan host unicode tidak sah jadi entri:
+/// yang pertama dan kedua akan mengecualikan terlalu
+/// banyak situs, host IDN disimpan kanonis xn-- oleh
+/// jalur alamat. IP literal boleh; IPv6 berkurung hanya
+/// cocok persis, tidak pernah mencakup host lain.
+pub fn canonical_adblock_exception_host(host: &str) -> Option<String> {
+    let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if h.starts_with('[') {
+        return site_origin(&format!("https://{h}/")).map(|_| h);
+    }
+    let h = h.strip_prefix("www.").unwrap_or(&h);
+    if !valid_origin_host(h) || SHARED_HOST_SUFFIXES.contains(&h) {
+        return None;
+    }
+    let labels: Vec<&str> = h.split('.').collect();
+    if labels.len() < 2 {
+        return None;
+    }
+    // Akhiran tingkat dua polos (co.id, com.au): bukan situs.
+    if labels.len() == 2
+        && SECOND_LEVEL_LABELS.contains(&labels[0])
+        && labels[1].len() == 2
+    {
+        return None;
+    }
+    Some(h.to_string())
+}
+
+/// Entri pengecualian yang mencakup host halaman ini:
+/// host persis atau subdomain entri itu. Entri terpanjang
+/// yang cocok menang, jadi label panel menyebut
+/// pengecualian paling spesifik dan toggle menghapus
+/// entri itu saja. Host kosong/tidak dikenal: None.
+pub fn adblock_exception_entry_for_host<'a>(
+    exceptions: &'a [String],
+    host: &str,
+) -> Option<&'a str> {
+    let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if h.is_empty() {
+        return None;
+    }
+    exceptions
+        .iter()
+        .map(|e| e.as_str())
+        .filter(|e| {
+            h == *e
+                || (h.len() > e.len()
+                    && h.ends_with(e)
+                    && h.as_bytes()[h.len() - e.len() - 1] == b'.')
+        })
+        .max_by_key(|e| e.len())
+}
+
+/// Adblock benar-benar aktif buat halaman dengan host
+/// ini: sakelar global menyala dan situs halaman tidak
+/// dikecualikan. Pemanggil tab privat/Sekali Pakai wajib
+/// memberi daftar kosong (pengecualian tersimpan profil
+/// normal tidak berlaku di sana), jadi fungsi ini tidak
+/// perlu tahu jenis tab.
+pub fn adblock_active_for_host(
+    global_on: bool,
+    exceptions: &[String],
+    current_host: &str,
+) -> bool {
+    global_on
+        && adblock_exception_entry_for_host(exceptions, current_host).is_none()
+}
+
+/// Keputusan handler navigasi soal adblock buat satu
+/// navigasi dokumen baru. Pemanggil menerapkan hasilnya
+/// ke keadaan adblock tab: Block menolak navigasi tanpa
+/// mengubah keadaan; LeaveUntouched meloloskan tanpa
+/// menyentuh host/penghitung/izin satu kali;
+/// Allow meloloskan dan menghapus izin satu kali;
+/// AllowKeepAllowance meloloskan sambil menyimpan izin
+/// satu kali buat interceptor dokumen tujuannya;
+/// AllowLicenseDocument meloloskan dan memberi izin
+/// satu kali host tujuan ke interceptor. Semua Allow*
+/// menandai tab sudah mendarat di host tujuan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdblockNavDecision {
+    Block,
+    LeaveUntouched,
+    Allow,
+    AllowKeepAllowance,
+    AllowLicenseDocument,
+}
+
+/// Nilai navigasi dokumen baru melawan adblock.
+/// current_host host halaman yang sedang tampil dan
+/// current_landed apakah tab benar-benar sudah mendarat
+/// di host itu lewat navigasi yang lolos (bukan host
+/// awal tab baru yang baru disiapkan): reload/navigasi
+/// sesitus di halaman domain terblokir yang mendarat
+/// lewat pengecualian tetap boleh selama belum
+/// meninggalkan host itu, tapi tab baru/duplikat/
+/// bangun tidur yang host awalnya domain terblokir
+/// tidak ikut lolos dari aturan ini. Tujuan domain
+/// terblokir lolos bila situs sumber dikecualikan,
+/// host tujuannya sendiri dikecualikan (dibuka
+/// langsung lewat alamat/bookmark/popup), izin satu
+/// kali popup cocok, atau aturan sesitus di atas;
+/// selain itu diblokir saat sakelar global menyala.
+/// about:blank tidak menyentuh keadaan adblock sama
+/// sekali: tab popup opener mulai dari about:blank
+/// sebelum navigasi tujuannya, dan izin satu kalinya
+/// tidak boleh terhapus navigasi awal itu.
+pub fn adblock_nav_decision(
+    global_on: bool,
+    exceptions: &[String],
+    current_host: &str,
+    current_landed: bool,
+    target_url: &str,
+    allow_first_document: Option<&str>,
+) -> AdblockNavDecision {
+    let target = target_url.trim();
+    if let Some(rest) = strip_prefix_ci(target, "about:blank") {
+        if rest.is_empty() || rest.starts_with('#') {
+            return AdblockNavDecision::LeaveUntouched;
+        }
+    }
+    if !global_on || !is_blocked_url(target) {
+        return AdblockNavDecision::Allow;
+    }
+    let target_host = host_of(target).unwrap_or_default();
+    if allow_first_document == Some(target_host.as_str()) {
+        return AdblockNavDecision::AllowKeepAllowance;
+    }
+    if adblock_exception_entry_for_host(exceptions, current_host).is_some()
+        || adblock_exception_entry_for_host(exceptions, &target_host).is_some()
+        || (current_landed
+            && current_host
+                .trim_end_matches('.')
+                .eq_ignore_ascii_case(&target_host))
+    {
+        return AdblockNavDecision::AllowLicenseDocument;
+    }
+    AdblockNavDecision::Block
+}
+
+/// Baris adblock panel Info situs: (judul, keterangan).
+/// Judul menyebut status buat situs ini dan jumlah yang
+/// diblokir di tab ini pada dokumen yang sedang tampil;
+/// keterangan menyebut aksi kliknya. Tab privat/Sekali
+/// Pakai tidak bisa toggle dari sini dan pengecualian
+/// tersimpan tidak ditampilkan maupun berlaku di sana,
+/// jadi exception_entry pemanggil wajib None buat jenis
+/// itu. can_toggle false di tab normal berarti host-nya
+/// akhiran bersama yang tidak bisa dikecualikan.
+pub fn adblock_site_label(
+    en: bool,
+    global_on: bool,
+    exception_entry: Option<&str>,
+    blocked: u64,
+    kind: &str,
+    can_toggle: bool,
+) -> (String, String) {
+    if kind != "normal" {
+        let title = match (en, global_on) {
+            (true, true) => format!("Adblock on · {blocked} blocked in this tab"),
+            (true, false) => {
+                format!("Adblock off (global setting) · {blocked} blocked in this tab")
+            }
+            (false, true) => {
+                format!("Adblock aktif · {blocked} diblokir di tab ini")
+            }
+            (false, false) => format!(
+                "Adblock mati (pengaturan global) · {blocked} diblokir di tab ini"
+            ),
+        };
+        let detail = if en {
+            "Saved site exceptions do not apply in private/disposable tabs and are not changed here"
+        } else {
+            "Pengecualian situs tersimpan tidak berlaku di tab privat/Sekali Pakai dan tidak diubah dari sini"
+        };
+        return (title, detail.into());
+    }
+    let title = match (en, global_on, exception_entry) {
+        (true, true, None) => {
+            format!("Adblock on for this site · {blocked} blocked in this tab")
+        }
+        (true, true, Some(entry)) => format!(
+            "Adblock off for this site (exception {entry}) · {blocked} blocked in this tab"
+        ),
+        (true, false, None) => {
+            format!("Adblock off (global setting) · {blocked} blocked in this tab")
+        }
+        (true, false, Some(entry)) => format!(
+            "Adblock off (global setting), this site excepted ({entry}) · {blocked} blocked in this tab"
+        ),
+        (false, true, None) => {
+            format!("Adblock aktif di situs ini · {blocked} diblokir di tab ini")
+        }
+        (false, true, Some(entry)) => format!(
+            "Adblock nonaktif di situs ini (pengecualian {entry}) · {blocked} diblokir di tab ini"
+        ),
+        (false, false, None) => format!(
+            "Adblock mati (pengaturan global) · {blocked} diblokir di tab ini"
+        ),
+        (false, false, Some(entry)) => format!(
+            "Adblock mati (pengaturan global), situs ini dikecualikan ({entry}) · {blocked} diblokir di tab ini"
+        ),
+    };
+    let detail = if !can_toggle {
+        if en {
+            "This shared host cannot be excepted as a whole"
+        } else {
+            "Host bersama ini tidak bisa dikecualikan sekaligus"
+        }
+    } else {
+        match (en, global_on, exception_entry) {
+            (true, true, None) => "Click to turn adblock off for this site only",
+            (true, true, Some(_)) => "Click to turn adblock back on for this site",
+            (true, false, None) => "Click to except this site when adblock is on",
+            (true, false, Some(_)) => "Click to remove this site's exception",
+            (false, true, None) => {
+                "Klik untuk menonaktifkan adblock di situs ini saja"
+            }
+            (false, true, Some(_)) => {
+                "Klik untuk mengaktifkan adblock lagi di situs ini"
+            }
+            (false, false, None) => {
+                "Klik untuk mengecualikan situs ini saat adblock menyala"
+            }
+            (false, false, Some(_)) => "Klik untuk menghapus pengecualian situs ini",
+        }
+    };
+    (title, detail.into())
+}
+
+/// Toast sesudah toggle pengecualian adblock situs ini.
+/// excepted true: pengecualian baru tersimpan; false:
+/// pengecualian terhapus dan adblock aktif lagi buat
+/// permintaan berikutnya (isi yang sudah terblokir di
+/// halaman tampil baru ikut dimuat sesudah muat ulang).
+pub fn adblock_toggle_toast(en: bool, excepted: bool, entry: &str) -> String {
+    match (en, excepted) {
+        (true, true) => format!("Adblock exception saved for {entry}"),
+        (true, false) => {
+            "Adblock exception removed; adblock is on again for this site".into()
+        }
+        (false, true) => format!("Pengecualian adblock disimpan untuk {entry}"),
+        (false, false) => {
+            "Pengecualian adblock dihapus; adblock aktif lagi di situs ini".into()
+        }
+    }
 }
 
 /// Rentang zoom halaman yang sama dengan aksi zoomIn/zoomOut.
@@ -4042,13 +4596,16 @@ fn valid_origin_host(host: &str) -> bool {
     })
 }
 
-/// site_zoom di settings.json disimpan sebagai daftar pasangan
-/// `[origin, zoom]` (Value mentah), bukan map f64: satu entri rusak
-/// (bukan angka, di luar rentang, kunci tidak sah) dilewati di
-/// sanitized() tanpa menggagalkan seluruh settings. Bentuk yang
-/// bukan daftar sama sekali (mis. map/string hasil edit tangan)
-/// jadi daftar kosong, pengaturan lain tetap terbaca.
-fn de_site_zoom<'de, D>(deserializer: D) -> Result<Vec<serde_json::Value>, D::Error>
+/// Daftar per situs di settings.json (site_zoom pasangan
+/// `[origin, zoom]`, site_permissions tripel, dan
+/// adblock_exceptions host) disimpan sebagai Value mentah:
+/// satu entri rusak (bukan angka, di luar rentang, kunci
+/// tidak sah) dilewati di sanitized() tanpa menggagalkan
+/// seluruh settings. Bentuk yang bukan daftar sama sekali
+/// (mis. map/string hasil edit tangan) jadi daftar kosong,
+/// pengaturan lain tetap terbaca. Settings lama tanpa
+/// field-nya berarti daftar kosong.
+fn de_value_list<'de, D>(deserializer: D) -> Result<Vec<serde_json::Value>, D::Error>
 where
     D: Deserializer<'de>,
 {
@@ -4161,10 +4718,183 @@ fn nullify_nonfinite_tokens(text: &str) -> String {
 pub const ACCENT_DARK: &str = "#57c8ff";
 pub const ACCENT_LIGHT: &str = "#0b6fa8";
 
+/// Tema shell Hampa. Identitasnya langit kosong: enam
+/// suasana, bukan sekadar gelap/terang. Id stabil di
+/// settings.json; label boleh berubah tanpa migrasi.
+pub const THEMES: [&str; 6] = ["malam", "hitam", "senja", "hutan", "terang", "kertas"];
+
+pub fn theme_is_dark(id: &str) -> bool {
+    matches!(id, "malam" | "hitam" | "senja" | "hutan")
+}
+
+pub fn theme_label(id: &str, en: bool) -> &'static str {
+    match (id, en) {
+        ("hitam", false) => "Hitam pekat",
+        ("hitam", true) => "Pure black",
+        ("senja", false) => "Senja",
+        ("senja", true) => "Dusk",
+        ("hutan", false) => "Hutan",
+        ("hutan", true) => "Forest",
+        ("terang", false) => "Terang",
+        ("terang", true) => "Light",
+        ("kertas", false) => "Kertas",
+        ("kertas", true) => "Paper",
+        (_, false) => "Malam",
+        (_, true) => "Night",
+    }
+}
+
+pub fn next_theme(id: &str) -> &'static str {
+    let i = THEMES.iter().position(|t| *t == id).unwrap_or(0);
+    THEMES[(i + 1) % THEMES.len()]
+}
+
+pub type Rgb = (u8, u8, u8);
+
+/// Palet satu tema buat seluruh shell native: chrome,
+/// panel, kolom alamat, dan langit beranda memakai
+/// sumber warna yang sama, jadi tema tidak berhenti
+/// di beranda saja.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ThemePalette {
+    pub bg: Rgb,
+    pub bg2: Rgb,
+    pub fg: Rgb,
+    pub muted: Rgb,
+    pub line: Rgb,
+    pub field: Rgb,
+    pub accent: Rgb,
+    pub sky_top: Rgb,
+    pub sky_bottom: Rgb,
+    pub horizon: Rgb,
+}
+
+pub fn theme_palette(id: &str) -> ThemePalette {
+    match id {
+        "hitam" => ThemePalette {
+            bg: (0, 0, 0), bg2: (8, 10, 14), fg: (242, 245, 250),
+            muted: (158, 170, 188), line: (34, 40, 52), field: (12, 15, 22),
+            accent: (96, 205, 255), sky_top: (0, 0, 2), sky_bottom: (4, 8, 18),
+            horizon: (2, 5, 12),
+        },
+        "senja" => ThemePalette {
+            bg: (18, 10, 28), bg2: (34, 18, 46), fg: (250, 238, 240),
+            muted: (201, 168, 188), line: (74, 44, 84), field: (42, 24, 56),
+            accent: (255, 166, 88), sky_top: (24, 12, 44), sky_bottom: (96, 42, 62),
+            horizon: (28, 14, 38),
+        },
+        "hutan" => ThemePalette {
+            bg: (5, 16, 13), bg2: (10, 30, 24), fg: (236, 248, 240),
+            muted: (150, 188, 168), line: (30, 66, 54), field: (14, 38, 30),
+            accent: (92, 224, 164), sky_top: (3, 18, 16), sky_bottom: (14, 52, 42),
+            horizon: (6, 26, 20),
+        },
+        "terang" => ThemePalette {
+            bg: (223, 232, 242), bg2: (244, 247, 251), fg: (16, 26, 42),
+            muted: (74, 94, 118), line: (188, 204, 224), field: (228, 236, 245),
+            accent: (11, 111, 168), sky_top: (168, 202, 238), sky_bottom: (226, 238, 250),
+            horizon: (170, 198, 228),
+        },
+        "kertas" => ThemePalette {
+            bg: (238, 230, 214), bg2: (250, 246, 236), fg: (42, 34, 24),
+            muted: (112, 96, 74), line: (214, 200, 172), field: (244, 238, 224),
+            accent: (164, 84, 32), sky_top: (238, 214, 178), sky_bottom: (250, 240, 220),
+            horizon: (222, 198, 160),
+        },
+        _ => ThemePalette {
+            bg: (4, 6, 15), bg2: (10, 17, 34), fg: (238, 244, 255),
+            muted: (147, 167, 201), line: (28, 43, 74), field: (16, 26, 48),
+            accent: (87, 200, 255), sky_top: (3, 5, 18), sky_bottom: (10, 22, 56),
+            horizon: (6, 14, 34),
+        },
+    }
+}
+
+/// Keadaan langit beranda yang hidup, dihitung murni
+/// dari jam lokal dan RAM terukur. Identitas Hampa:
+/// ruang kosong yang terasa — RAM makin penuh,
+/// bintang makin pudar dan pijar horizon makin naik;
+/// benda langit berjalan mengikuti jam. Semua nilai
+/// permille supaya lukisan native tidak menebak.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HomeScene {
+    pub phase: &'static str,
+    pub star_permille: u16,
+    pub celestial_x_permille: u16,
+    pub celestial_y_permille: u16,
+    pub ram_permille: u16,
+    pub horizon_glow_permille: u16,
+    pub ring_segments: u8,
+}
+
+pub fn home_scene(hour: u16, minute: u16, ram_mb: u64, ram_limit_mb: u64) -> HomeScene {
+    let mins = (hour.min(23) * 60 + minute.min(59)) as i32;
+    let phase = match mins {
+        270..=419 => "fajar",
+        420..=959 => "siang",
+        960..=1139 => "senja",
+        _ => "malam",
+    };
+    let ram_permille = if ram_limit_mb == 0 {
+        0
+    } else {
+        ((ram_mb.saturating_mul(1000) / ram_limit_mb).min(1000)) as u16
+    };
+    let base_stars: u32 = match phase {
+        "malam" => 1000,
+        "senja" => 560,
+        "fajar" => 460,
+        _ => 90,
+    };
+    // Bintang pudar sampai 40% saat RAM penuh: kosongnya
+    // berkurang terasa, tapi langit tidak pernah mati.
+    let star_permille = (base_stars * (1000 - ram_permille as u32 * 3 / 5) / 1000) as u16;
+    // Benda langit: matahari 06.00-18.00, bulan sisanya,
+    // busur parabola rendah di kanan-atas sampai kiri.
+    let (x, y) = if (270..1140).contains(&mins) {
+        // Busur matahari fajar-siang-senja utuh, tidak
+        // pernah berjalan mundur di ujung fase.
+        let t = (mins - 270) as f64 / 870.0;
+        (100.0 + 800.0 * t, 320.0 - 240.0 * (1.0 - (2.0 * t - 1.0).powi(2)))
+    } else {
+        let night = if mins >= 1080 { mins - 1080 } else { mins + 360 };
+        let t = night as f64 / 720.0;
+        (880.0 - 760.0 * t, 300.0 - 220.0 * (1.0 - (2.0 * t - 1.0).powi(2)))
+    };
+    HomeScene {
+        phase,
+        star_permille,
+        celestial_x_permille: x.round().clamp(0.0, 1000.0) as u16,
+        celestial_y_permille: y.round().clamp(0.0, 1000.0) as u16,
+        ram_permille,
+        horizon_glow_permille: ram_permille,
+        ring_segments: (ram_permille as u32 * 24 / 1000) as u8,
+    }
+}
+
+/// Campur dua warna RGB menurut permille b (0 = a penuh).
+pub fn mix_rgb(a: Rgb, b: Rgb, permille: u16) -> Rgb {
+    let t = permille.min(1000) as u32;
+    let c = |x: u8, y: u8| ((x as u32 * (1000 - t) + y as u32 * t) / 1000) as u8;
+    (c(a.0, b.0), c(a.1, b.1), c(a.2, b.2))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Settings {
     pub dark: bool,
+    /// Tema shell (THEMES). Kosong pada settings lama:
+    /// diturunkan dari dark saat sanitized, lalu dark
+    /// selalu mengikuti tema supaya jalur lama yang
+    /// membaca dark tidak pernah beda pendapat.
+    #[serde(default)]
+    pub theme: String,
+    /// Wallpaper beranda pilihan user: path berkas
+    /// salinan di folder profil. Kosong = langit
+    /// prosedural. Berkas hilang/rusak jatuh kembali
+    /// ke langit, tidak pernah menghalangi beranda.
+    #[serde(default)]
+    pub wallpaper: String,
     pub lang: String,
     pub memory_limit_mb: u64,
     pub sekali_pakai_minutes: u64,
@@ -4208,7 +4938,7 @@ pub struct Settings {
     /// entri). Value mentah supaya entri rusak bisa dilewati
     /// satu-satu di sanitized(); baca/tulis lewat site_zoom_for /
     /// set_site_zoom saja.
-    #[serde(default, deserialize_with = "de_site_zoom")]
+    #[serde(default, deserialize_with = "de_value_list")]
     pub site_zoom: Vec<serde_json::Value>,
     /// Keputusan izin situs profil ini: tripel
     /// `[origin, jenis, diizinkan]`, urutan keputusan
@@ -4219,14 +4949,29 @@ pub struct Settings {
     /// dilewati satu-satu di sanitized(); baca/tulis
     /// lewat site_permission_peek / set_site_permission /
     /// revoke_site_permission saja.
-    #[serde(default, deserialize_with = "de_site_zoom")]
+    #[serde(default, deserialize_with = "de_value_list")]
     pub site_permissions: Vec<serde_json::Value>,
+    /// Pengecualian adblock per situs profil ini: daftar
+    /// host kanonis (canonical_adblock_exception_host),
+    /// urutan tersimpan tertua di depan. Situs yang
+    /// dikecualikan tidak diblokir iklan/tracker-nya di
+    /// tab normal profil ini; tab privat/Sekali Pakai
+    /// tidak pernah membaca daftar ini. Value mentah
+    /// seperti site_zoom supaya entri rusak bisa dilewati
+    /// satu-satu di sanitized(); baca/tulis lewat
+    /// adblock_exceptions_list /
+    /// adblock_exception_entry_for_url /
+    /// toggle_adblock_exception saja.
+    #[serde(default, deserialize_with = "de_value_list")]
+    pub adblock_exceptions: Vec<serde_json::Value>,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
             dark: true,
+            theme: String::new(),
+            wallpaper: String::new(),
             lang: "id".into(),
             memory_limit_mb: 1024,
             sekali_pakai_minutes: 15,
@@ -4243,6 +4988,7 @@ impl Default for Settings {
             disabled_extensions: Vec::new(),
             site_zoom: Vec::new(),
             site_permissions: Vec::new(),
+            adblock_exceptions: Vec::new(),
         }
     }
 }
@@ -4281,6 +5027,32 @@ fn clean_site_zoom(raw: Vec<serde_json::Value>) -> Vec<serde_json::Value> {
         out.drain(..drop);
     }
     out
+}
+
+/// Bersihkan daftar pengecualian adblock mentah: entri
+/// bukan string/host tidak sah dilewati satu-satu, entri
+/// sah dinormalkan ke host kanonis (www. dibuang, huruf
+/// kecil), dobel yang terakhir menang dan jadi paling
+/// baru. Batas 200, tertua dibuang.
+fn clean_adblock_exceptions(
+    raw: Vec<serde_json::Value>,
+) -> Vec<serde_json::Value> {
+    let mut out: Vec<String> = Vec::new();
+    for e in &raw {
+        let Some(host) = e
+            .as_str()
+            .and_then(canonical_adblock_exception_host)
+        else {
+            continue;
+        };
+        out.retain(|x| x != &host);
+        out.push(host);
+    }
+    if out.len() > ADBLOCK_EXCEPTION_MAX_ENTRIES {
+        let drop = out.len() - ADBLOCK_EXCEPTION_MAX_ENTRIES;
+        out.drain(..drop);
+    }
+    out.into_iter().map(serde_json::Value::String).collect()
 }
 
 /// Batas keputusan izin situs tersimpan per profil;
@@ -4589,6 +5361,16 @@ pub fn site_permission_decision_label(allowed: bool, en: bool) -> &'static str {
 
 impl Settings {
     pub fn sanitized(mut self) -> Self {
+        if !THEMES.contains(&self.theme.as_str()) {
+            self.theme = if self.dark { "malam".into() } else { "terang".into() };
+        }
+        self.dark = theme_is_dark(&self.theme);
+        self.wallpaper = self.wallpaper.trim().to_string();
+        if self.wallpaper.chars().count() > 1024
+            || self.wallpaper.chars().any(|c| c.is_control())
+        {
+            self.wallpaper.clear();
+        }
         self.sekali_pakai_minutes = self.sekali_pakai_minutes.clamp(5, 60);
         self.memory_limit_mb = self.memory_limit_mb.clamp(256, 16384);
         if self.lang != "en" {
@@ -4621,6 +5403,8 @@ impl Settings {
         self.site_zoom = clean_site_zoom(std::mem::take(&mut self.site_zoom));
         self.site_permissions =
             clean_site_permissions(std::mem::take(&mut self.site_permissions));
+        self.adblock_exceptions =
+            clean_adblock_exceptions(std::mem::take(&mut self.adblock_exceptions));
         self
     }
 
@@ -4674,6 +5458,62 @@ impl Settings {
             }
         }
         true
+    }
+
+    /// Daftar pengecualian adblock profil ini sebagai
+    /// host kanonis, tertua di depan. Cermin daftar ini
+    /// yang dibaca handler webview tab normal; tab
+    /// privat/Sekali Pakai tidak pernah menerimanya.
+    pub fn adblock_exceptions_list(&self) -> Vec<String> {
+        clean_adblock_exceptions(self.adblock_exceptions.clone())
+            .into_iter()
+            .filter_map(|e| e.as_str().map(str::to_string))
+            .collect()
+    }
+
+    /// Entri pengecualian yang mencakup host URL ini,
+    /// bila ada. URL tanpa host: None.
+    pub fn adblock_exception_entry_for_url(
+        &self,
+        url: &str,
+    ) -> Option<String> {
+        let host = host_of(url)?;
+        let list = self.adblock_exceptions_list();
+        adblock_exception_entry_for_host(&list, &host).map(str::to_string)
+    }
+
+    /// Toggle pengecualian adblock buat situs URL ini
+    /// (panel Info situs tab normal saja; pemanggil
+    /// wajib menolak tab privat/Sekali Pakai sebelum
+    /// sampai sini supaya daftar profil tidak berubah
+    /// dari sesi privat). Situs yang sudah tercakup
+    /// entri mana pun: entri paling spesifik yang
+    /// mencakupnya dihapus, hasil Some(false). Belum
+    /// tercakup: host kanonisnya disimpan, hasil
+    /// Some(true). Host tidak bisa dikecualikan (akhiran
+    /// bersama, satu label, tanpa host): None, tidak ada
+    /// yang berubah. Melewati 200 entri, tertua dibuang.
+    pub fn toggle_adblock_exception(&mut self, url: &str) -> Option<bool> {
+        let host = host_of(url)?;
+        self.adblock_exceptions =
+            clean_adblock_exceptions(std::mem::take(&mut self.adblock_exceptions));
+        let list = self.adblock_exceptions_list();
+        if let Some(entry) =
+            adblock_exception_entry_for_host(&list, &host).map(str::to_string)
+        {
+            self.adblock_exceptions
+                .retain(|e| e.as_str() != Some(entry.as_str()));
+            return Some(false);
+        }
+        let canonical = canonical_adblock_exception_host(&host)?;
+        self.adblock_exceptions
+            .push(serde_json::Value::String(canonical));
+        if self.adblock_exceptions.len() > ADBLOCK_EXCEPTION_MAX_ENTRIES {
+            let drop =
+                self.adblock_exceptions.len() - ADBLOCK_EXCEPTION_MAX_ENTRIES;
+            self.adblock_exceptions.drain(..drop);
+        }
+        Some(true)
     }
 
     /// Keputusan izin tersimpan buat origin kanonik +
@@ -4816,8 +5656,27 @@ impl Settings {
         self.site_permissions.len() != before
     }
 
+    /// Id tema yang benar-benar berlaku, termasuk
+    /// settings lama yang belum lewat sanitized.
+    pub fn theme_id(&self) -> &'static str {
+        if let Some(t) = THEMES.iter().find(|t| **t == self.theme) {
+            t
+        } else if self.dark {
+            "malam"
+        } else {
+            "terang"
+        }
+    }
+
     pub fn accent(&self) -> &'static str {
-        if self.dark { ACCENT_DARK } else { ACCENT_LIGHT }
+        match self.theme_id() {
+            "hitam" => "#60cdff",
+            "senja" => "#ffa658",
+            "hutan" => "#5ce0a4",
+            "terang" => ACCENT_LIGHT,
+            "kertas" => "#a45420",
+            _ => ACCENT_DARK,
+        }
     }
 
     /// Template DoH untuk pilihan DNS, None untuk sistem.
@@ -16912,9 +17771,9 @@ pub fn log_safe_url(url: &str) -> String {
 /// memuat token.
 pub fn nav_blocked_label(en: bool, adblock: bool) -> &'static str {
     match (en, adblock) {
-        (true, true) => "Navigation blocked by ad blocking",
+(true, true) => "Navigation blocked by ad blocking (turn it off in Settings to open this site)",
         (true, false) => "Navigation blocked: unsupported scheme",
-        (false, true) => "Navigasi diblokir adblock",
+(false, true) => "Navigasi diblokir adblock (matikan di Pengaturan buat membuka situs ini)",
         (false, false) => "Navigasi diblokir: skema tidak didukung",
     }
 }
@@ -17917,9 +18776,28 @@ mod tests {
         assert!(should_block_subresource("https://www.google-analytics.com/collect", false));
         assert!(should_block_subresource("https://ads.doubleclick.net/", true)); // iframe dokumen ikut terblokir
         assert!(!should_block_subresource("https://example.com/app.js", false));
+        // Pola glob WebView2: dua per domain mencakup
+        // semua skema (termasuk ws/wss), port bukan
+        // bawaan, dan host bertitik ekor; handler tetap
+        // memeriksa host persis, jadi kelebihan cocok
+        // pola tidak pernah memblokir host lain.
         let f = adblock_filters();
-        assert!(f.contains(&"https://*.doubleclick.net/*".to_string()));
-        assert_eq!(f.len(), BLOCKED_DOMAINS.len() * 4);
+        assert!(f.contains(&"*://doubleclick.net*".to_string()));
+        assert!(f.contains(&"*://*.doubleclick.net*".to_string()));
+        assert_eq!(f.len(), BLOCKED_DOMAINS.len() * 2);
+        assert!(should_block_subresource(
+            "https://ads.doubleclick.net:8443/x.js",
+            false
+        ));
+        assert!(should_block_subresource(
+            "https://ads.doubleclick.net./x.js",
+            false
+        ));
+        assert!(should_block_subresource("wss://ads.doubleclick.net/ws", false));
+        assert!(!should_block_subresource(
+            "https://doubleclick.net.evil.com/x.js",
+            false
+        ));
     }
 
     #[test]
@@ -17963,6 +18841,485 @@ mod tests {
     }
 
     #[test]
+    fn adblock_daftar_kurasi_bersih_dan_fungsi_umum_aman() {
+        // Kurasi jauh lebih lengkap dari daftar lama
+        // (~70), tetap jauh dari EasyList penuh.
+        assert!(
+            (250..=400).contains(&BLOCKED_DOMAINS.len()),
+            "jumlah domain {}",
+            BLOCKED_DOMAINS.len()
+        );
+        // Tanpa duplikat dan tanpa subdomain yang sudah
+        // tercakup domain induknya di daftar yang sama.
+        let mut seen = std::collections::HashSet::new();
+        for d in BLOCKED_DOMAINS {
+            assert!(seen.insert(*d), "duplikat {d}");
+            assert_eq!(*d, d.to_ascii_lowercase(), "{d}");
+            assert!(valid_origin_host(d), "{d}");
+            for other in BLOCKED_DOMAINS {
+                if d != other {
+                    assert!(
+                        !d.ends_with(&format!(".{other}")),
+                        "{d} tercakup {other}"
+                    );
+                }
+            }
+        }
+        // Domain baru per kategori terblokir, subdomainnya ikut.
+        for url in [
+            "https://connect.facebook.net/en_US/fbevents.js",
+            "https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js",
+            "https://securepubads.g.doubleclick.net/tag/js/gpt.js",
+            "https://static.hotjar.com/c/hotjar-1.js",
+            "https://cdn.mxpnl.com/libs/mixpanel.js",
+            "https://api.amplitude.com/2/httpapi",
+            "https://events.redditmedia.com/pixel",
+            "https://sub.evadav.com/pop.js",
+            "https://www.outbrain.com/outbrain.js",
+            "https://ads.criteo.net/delivery/ajs.php",
+            "https://ct.pinterest.com/v3/",
+            "https://alb.reddit.com/snoo",
+            "https://cloudflareinsights.com/beacon.min.js",
+            "https://api.fpjs.io/visitor",
+            "https://www.googletagmanager.com/gtm.js",
+        ] {
+            assert!(is_blocked_url(url), "{url}");
+            assert!(should_block_subresource(url, true), "iframe {url}");
+        }
+        // Fungsi umum tidak pernah terblokir: layanan
+        // utama, CDN/font, captcha, pembayaran.
+        for url in [
+            "https://www.google.com/search?q=x",
+            "https://www.youtube.com/watch?v=x",
+            "https://fonts.googleapis.com/css2?family=Inter",
+            "https://fonts.gstatic.com/s/inter.woff2",
+            "https://www.gstatic.com/recaptcha/api.js",
+            "https://cdn.jsdelivr.net/npm/lib@1/index.js",
+            "https://unpkg.com/lib@1/index.js",
+            "https://cdnjs.cloudflare.com/ajax/libs/lib/1/lib.js",
+            "https://challenges.cloudflare.com/turnstile/v0/api.js",
+            "https://www.paypal.com/checkoutnow",
+            "https://js.stripe.com/v3",
+            "https://checkout.stripe.com/pay/cs_test",
+            "https://github.com/yiaw/hampa",
+            "https://id.wikipedia.org/wiki/Sukabumi",
+            "https://example.com/doubleclick.net",
+            "https://notdoubleclick.net.evil.com/",
+        ] {
+            assert!(!is_blocked_url(url), "{url}");
+        }
+    }
+
+    #[test]
+    fn adblock_pengecualian_host_dan_subdomain() {
+        // Kanonisasi: www. dibuang, huruf besar/titik ekor
+        // dinormalkan, subdomain situs tetap entri sendiri.
+        assert_eq!(
+            canonical_adblock_exception_host("www.Example.COM."),
+            Some("example.com".into())
+        );
+        assert_eq!(
+            canonical_adblock_exception_host("sub.example.com"),
+            Some("sub.example.com".into())
+        );
+        assert_eq!(
+            canonical_adblock_exception_host("example.co.id"),
+            Some("example.co.id".into())
+        );
+        assert_eq!(
+            canonical_adblock_exception_host("user.github.io"),
+            Some("user.github.io".into())
+        );
+        // Subdomain situs di akhiran bersama tetap boleh.
+        assert_eq!(
+            canonical_adblock_exception_host("toko.myshopify.com"),
+            Some("toko.myshopify.com".into())
+        );
+        assert_eq!(
+            canonical_adblock_exception_host("contoh.me.uk"),
+            Some("contoh.me.uk".into())
+        );
+        assert_eq!(
+            canonical_adblock_exception_host("192.168.1.1"),
+            Some("192.168.1.1".into())
+        );
+        assert_eq!(
+            canonical_adblock_exception_host("[::1]"),
+            Some("[::1]".into())
+        );
+        assert_eq!(
+            canonical_adblock_exception_host("xn--mnchen-3ya.de"),
+            Some("xn--mnchen-3ya.de".into())
+        );
+        // Terlalu luas / bukan situs: tidak pernah jadi entri.
+        for host in [
+            "github.io",
+            "www.github.io",
+            "blogspot.com",
+            "run.app",
+            "myshopify.com",
+            "replit.dev",
+            "fly.dev",
+            "onrender.com",
+            "railway.app",
+            "deno.dev",
+            "surge.sh",
+            "bitbucket.io",
+            "neocities.org",
+            "wixsite.com",
+            "webflow.io",
+            "ghost.io",
+            "supabase.co",
+            "r2.dev",
+            "trycloudflare.com",
+            "co.id",
+            "me.uk",
+            "ltd.uk",
+            "plc.uk",
+            "asn.au",
+            "id.au",
+            "com",
+            "localhost",
+            "münchen.de",
+            "",
+            "bukan host",
+        ] {
+            assert_eq!(canonical_adblock_exception_host(host), None, "{host}");
+        }
+        // Entri mencakup host persis + subdomainnya, bukan
+        // host mirip atau induknya.
+        let list = vec!["example.com".to_string(), "sub.example.org".to_string()];
+        assert_eq!(
+            adblock_exception_entry_for_host(&list, "example.com"),
+            Some("example.com")
+        );
+        assert_eq!(
+            adblock_exception_entry_for_host(&list, "www.example.com"),
+            Some("example.com")
+        );
+        assert_eq!(
+            adblock_exception_entry_for_host(&list, "deep.sub.example.com."),
+            Some("example.com")
+        );
+        assert_eq!(
+            adblock_exception_entry_for_host(&list, "a.sub.example.org"),
+            Some("sub.example.org")
+        );
+        assert_eq!(adblock_exception_entry_for_host(&list, "example.org"), None);
+        assert_eq!(
+            adblock_exception_entry_for_host(&list, "notexample.com"),
+            None
+        );
+        assert_eq!(
+            adblock_exception_entry_for_host(&list, "example.com.evil.com"),
+            None
+        );
+        assert_eq!(adblock_exception_entry_for_host(&list, ""), None);
+        // Entri terpanjang yang cocok menang.
+        let nested = vec!["example.com".to_string(), "sub.example.com".to_string()];
+        assert_eq!(
+            adblock_exception_entry_for_host(&nested, "a.sub.example.com"),
+            Some("sub.example.com")
+        );
+        // Aktif hanya bila global menyala dan tidak dikecualikan.
+        assert!(adblock_active_for_host(true, &list, "lain.example.net"));
+        assert!(!adblock_active_for_host(true, &list, "www.example.com"));
+        assert!(!adblock_active_for_host(false, &list, "lain.example.net"));
+        assert!(adblock_active_for_host(true, &list, ""));
+        // Keputusan popup mengikuti pengecualian situs sumber.
+        let aktif = adblock_active_for_host(true, &list, "www.example.com");
+        assert_eq!(
+            new_window_decision(
+                "https://ads.doubleclick.net/x",
+                "https://www.example.com/",
+                true,
+                false,
+                aktif,
+                0,
+            ),
+            NewWindowDecision::OpenBackground
+        );
+        let aktif = adblock_active_for_host(true, &list, "lain.example.net");
+        assert_eq!(
+            new_window_decision(
+                "https://ads.doubleclick.net/x",
+                "https://lain.example.net/",
+                true,
+                false,
+                aktif,
+                0,
+            ),
+            NewWindowDecision::BlockedAd
+        );
+    }
+
+    #[test]
+    fn adblock_keputusan_navigasi() {
+        use AdblockNavDecision::*;
+        let list = vec!["example.com".to_string(), "doubleclick.net".to_string()];
+        let kosong: Vec<String> = Vec::new();
+        // about:blank tidak menyentuh keadaan adblock:
+        // izin satu kali popup opener selamat melewati
+        // navigasi awalnya, lalu tujuan terblokirnya
+        // lolos dengan izin yang sama.
+        assert_eq!(
+            adblock_nav_decision(
+                true,
+                &kosong,
+                "",
+                false,
+                "about:blank",
+                Some("ads.doubleclick.net"),
+            ),
+            LeaveUntouched
+        );
+        assert_eq!(
+            adblock_nav_decision(
+                true,
+                &kosong,
+                "",
+                false,
+                "about:blank#x",
+                Some("ads.doubleclick.net"),
+            ),
+            LeaveUntouched
+        );
+        assert_eq!(
+            adblock_nav_decision(
+                true,
+                &kosong,
+                "",
+                false,
+                "https://ads.doubleclick.net/x",
+                Some("ads.doubleclick.net"),
+            ),
+            AllowKeepAllowance
+        );
+        // Izin satu kali host lain tidak meloloskan.
+        assert_eq!(
+            adblock_nav_decision(
+                true,
+                &kosong,
+                "",
+                false,
+                "https://ads.doubleclick.net/x",
+                Some("lain.example.net"),
+            ),
+            Block
+        );
+        // Situs sumber dikecualikan: lolos + lisensi dokumen.
+        assert_eq!(
+            adblock_nav_decision(
+                true,
+                &list,
+                "www.example.com",
+                true,
+                "https://ads.criteo.net/x",
+                None,
+            ),
+            AllowLicenseDocument
+        );
+        // Host tujuan sendiri dikecualikan: dibuka
+        // langsung dari mana pun lolos + lisensi dokumen,
+        // termasuk subdomain entri pengecualiannya.
+        assert_eq!(
+            adblock_nav_decision(
+                true,
+                &list,
+                "",
+                false,
+                "https://doubleclick.net/",
+                None,
+            ),
+            AllowLicenseDocument
+        );
+        assert_eq!(
+            adblock_nav_decision(
+                true,
+                &list,
+                "lain.example.net",
+                true,
+                "https://ads.doubleclick.net/x",
+                None,
+            ),
+            AllowLicenseDocument
+        );
+        // Reload/sesitus sesudah mendarat di host
+        // terblokir lewat pengecualian: tetap boleh
+        // selama belum meninggalkan host itu.
+        assert_eq!(
+            adblock_nav_decision(
+                true,
+                &kosong,
+                "ads.criteo.net",
+                true,
+                "https://ads.criteo.net/lain",
+                None,
+            ),
+            AllowLicenseDocument
+        );
+        // Host awal tab baru/duplikat/bangun tidur yang
+        // sama persis tapi belum mendarat: tetap diblokir.
+        assert_eq!(
+            adblock_nav_decision(
+                true,
+                &kosong,
+                "ads.criteo.net",
+                false,
+                "https://ads.criteo.net/",
+                None,
+            ),
+            Block
+        );
+        // Pindah ke host terblokir lain sesudah mendarat:
+        // diblokir, pengecualian situs asal tidak ikut.
+        assert_eq!(
+            adblock_nav_decision(
+                true,
+                &kosong,
+                "ads.criteo.net",
+                true,
+                "https://ads.doubleclick.net/x",
+                None,
+            ),
+            Block
+        );
+        // Tujuan biasa dan sakelar mati selalu lolos.
+        assert_eq!(
+            adblock_nav_decision(
+                true,
+                &kosong,
+                "example.com",
+                true,
+                "https://lain.example.net/",
+                None,
+            ),
+            Allow
+        );
+        assert_eq!(
+            adblock_nav_decision(
+                false,
+                &kosong,
+                "",
+                false,
+                "https://ads.doubleclick.net/x",
+                None,
+            ),
+            Allow
+        );
+        // Dari situs biasa ke domain terblokir: diblokir.
+        assert_eq!(
+            adblock_nav_decision(
+                true,
+                &kosong,
+                "lain.example.net",
+                true,
+                "https://ads.doubleclick.net/x",
+                None,
+            ),
+            Block
+        );
+    }
+
+    #[test]
+    fn adblock_pengecualian_settings_sanitasi_dan_toggle() {
+        // Settings lama tanpa field: kosong, adblock tetap menyala.
+        let lama = parse_settings(r#"{"lang":"en"}"#);
+        assert!(lama.adblock);
+        assert!(lama.adblock_exceptions_list().is_empty());
+        // Entri rusak dilewati satu-satu, yang sah
+        // dinormalkan dan didedupe, settings lain utuh.
+        let s = parse_settings(
+            r#"{"lang":"en","adblock_exceptions":["Example.com","www.example.com",42,null,"github.io","co.id","sub.example.org",["x"],"","sub.EXAMPLE.org"]}"#,
+        );
+        assert_eq!(s.lang, "en");
+        assert_eq!(
+            s.adblock_exceptions_list(),
+            vec!["example.com".to_string(), "sub.example.org".to_string()]
+        );
+        // Bentuk bukan daftar: kosong, settings lain tetap terbaca.
+        let s2 = parse_settings(r#"{"lang":"en","adblock_exceptions":"rusak"}"#);
+        assert_eq!(s2.lang, "en");
+        assert!(s2.adblock_exceptions_list().is_empty());
+        // Toggle dari www menyimpan host induk, mencakup subdomain.
+        let mut s = Settings::default();
+        assert_eq!(s.toggle_adblock_exception("https://www.example.com/a"), Some(true));
+        assert_eq!(s.adblock_exceptions_list(), vec!["example.com".to_string()]);
+        assert_eq!(
+            s.adblock_exception_entry_for_url("https://sub.example.com/"),
+            Some("example.com".into())
+        );
+        // Toggle lagi dari subdomain menghapus entri induknya.
+        assert_eq!(s.toggle_adblock_exception("https://sub.example.com/"), Some(false));
+        assert!(s.adblock_exceptions_list().is_empty());
+        // Host bersama/internal tidak bisa ditoggle.
+        assert_eq!(s.toggle_adblock_exception("https://github.io/"), None);
+        assert_eq!(s.toggle_adblock_exception("hampa://beranda"), None);
+        assert_eq!(s.toggle_adblock_exception("file:///x"), None);
+        assert!(s.adblock_exceptions_list().is_empty());
+        // Batas 200: tertua dibuang, terbaru tetap.
+        for i in 0..205 {
+            assert_eq!(
+                s.toggle_adblock_exception(&format!("https://s{i}.example.com/")),
+                Some(true)
+            );
+        }
+        let list = s.adblock_exceptions_list();
+        assert_eq!(list.len(), ADBLOCK_EXCEPTION_MAX_ENTRIES);
+        assert!(!list.contains(&"s0.example.com".to_string()));
+        assert!(list.contains(&"s204.example.com".to_string()));
+        // Roundtrip JSON settings utuh.
+        let json = serde_json::to_string(&s).unwrap();
+        let balik = parse_settings(&json);
+        assert_eq!(balik.adblock_exceptions_list(), list);
+    }
+
+    #[test]
+    fn adblock_label_panel_dan_penghitung() {
+        let (judul, detail) =
+            adblock_site_label(false, true, None, 0, "normal", true);
+        assert!(judul.contains("aktif di situs ini"), "{judul}");
+        assert!(judul.contains("0 diblokir di tab ini"), "{judul}");
+        assert!(detail.contains("Klik untuk menonaktifkan"), "{detail}");
+        let (judul, detail) = adblock_site_label(
+            false,
+            true,
+            Some("example.com"),
+            123,
+            "normal",
+            true,
+        );
+        assert!(judul.contains("nonaktif di situs ini"), "{judul}");
+        assert!(judul.contains("pengecualian example.com"), "{judul}");
+        assert!(judul.contains("123 diblokir"), "{judul}");
+        assert!(detail.contains("mengaktifkan adblock lagi"), "{detail}");
+        let (judul, _) = adblock_site_label(true, false, None, 7, "normal", true);
+        assert!(judul.contains("global setting"), "{judul}");
+        assert!(judul.contains("7 blocked in this tab"), "{judul}");
+        // Privat/Sekali Pakai: catatan sesi, pengecualian
+        // tersimpan tidak disebut dan tidak berlaku.
+        for kind in ["private", "sekali-pakai"] {
+            let (judul, detail) =
+                adblock_site_label(false, true, None, 3, kind, false);
+            assert!(judul.contains("3 diblokir"), "{judul}");
+            assert!(detail.contains("tidak berlaku"), "{detail}");
+            assert!(detail.contains("tidak diubah dari sini"), "{detail}");
+        }
+        let (_, detail) =
+            adblock_site_label(true, true, None, 0, "private", false);
+        assert!(detail.contains("do not apply"), "{detail}");
+        // Host bersama di tab normal: jujur tidak bisa dikecualikan.
+        let (_, detail) =
+            adblock_site_label(false, true, None, 0, "normal", false);
+        assert!(detail.contains("tidak bisa dikecualikan"), "{detail}");
+        // Toast toggle dua bahasa.
+        assert!(adblock_toggle_toast(false, true, "example.com")
+            .contains("example.com"));
+        assert!(adblock_toggle_toast(true, false, "")
+            .contains("on again"));
+    }
+
+    #[test]
     fn sekali_pakai_expiry() {
         assert!(!sekali_pakai_expired(1000, 1000 + 299, 5));
         assert!(sekali_pakai_expired(1000, 1000 + 300, 5));
@@ -18001,6 +19358,101 @@ mod tests {
         assert!(s2.browser_args().contains("SpareRendererForSitePerProcess"));
         assert!(!Settings::default().browser_args().is_empty());
         assert_eq!(Settings::default().accent(), ACCENT_DARK);
+    }
+
+    #[test]
+    fn tema_migrasi_dari_dark_dan_dark_mengikuti_tema() {
+        // settings lama tanpa theme: dark menentukan
+        let lama: Settings = serde_json::from_str(r#"{"dark":false}"#).unwrap();
+        assert_eq!(lama.theme_id(), "terang");
+        let lama = lama.sanitized();
+        assert_eq!(lama.theme, "terang");
+        assert!(!lama.dark);
+        let lama: Settings = serde_json::from_str::<Settings>(r#"{"dark":true}"#).unwrap().sanitized();
+        assert_eq!(lama.theme, "malam");
+        assert!(lama.dark);
+        // tema sah menang atas dark yang bertentangan
+        let s = Settings { theme: "kertas".into(), dark: true, ..Default::default() }.sanitized();
+        assert_eq!(s.theme, "kertas");
+        assert!(!s.dark);
+        let s = Settings { theme: "hitam".into(), dark: false, ..Default::default() }.sanitized();
+        assert!(s.dark);
+        // tema asing jatuh ke turunan dark, siklus utuh 6
+        let s = Settings { theme: "ngawur".into(), dark: false, ..Default::default() }.sanitized();
+        assert_eq!(s.theme, "terang");
+        let mut id = "malam";
+        for _ in 0..6 { id = next_theme(id); }
+        assert_eq!(id, "malam");
+        assert_eq!(THEMES.len(), 6);
+        assert!(theme_is_dark("senja") && theme_is_dark("hutan"));
+        assert!(!theme_is_dark("terang") && !theme_is_dark("kertas"));
+        // wallpaper: kontrol/panjang dibuang, path wajar utuh
+        let s = Settings { wallpaper: "C:\\gambar\\langit.png".into(), ..Default::default() }.sanitized();
+        assert_eq!(s.wallpaper, "C:\\gambar\\langit.png");
+        let s = Settings { wallpaper: "a\nb".into(), ..Default::default() }.sanitized();
+        assert!(s.wallpaper.is_empty());
+    }
+
+    #[test]
+    fn palet_tema_kontras_teks_lolos() {
+        fn lum(c: Rgb) -> f64 {
+            let f = |v: u8| {
+                let v = v as f64 / 255.0;
+                if v <= 0.03928 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+            };
+            0.2126 * f(c.0) + 0.7152 * f(c.1) + 0.0722 * f(c.2)
+        }
+        fn ratio(a: Rgb, b: Rgb) -> f64 {
+            let (x, y) = (lum(a), lum(b));
+            (x.max(y) + 0.05) / (x.min(y) + 0.05)
+        }
+        for id in THEMES {
+            let p = theme_palette(id);
+            assert!(ratio(p.fg, p.bg) >= 7.0, "{id} fg/bg {}", ratio(p.fg, p.bg));
+            assert!(ratio(p.fg, p.field) >= 7.0, "{id} fg/field");
+            assert!(ratio(p.muted, p.bg) >= 4.5, "{id} muted/bg {}", ratio(p.muted, p.bg));
+            assert!(ratio(p.accent, p.bg) >= 3.0, "{id} accent/bg {}", ratio(p.accent, p.bg));
+        }
+        // hitam pekat benar-benar hitam, terang benar-benar terang
+        assert_eq!(theme_palette("hitam").bg, (0, 0, 0));
+        assert!(lum(theme_palette("terang").bg) > 0.6);
+        assert!(lum(theme_palette("kertas").bg) > 0.6);
+    }
+
+    #[test]
+    fn langit_beranda_hidup_jam_dan_ram() {
+        // fase jam
+        assert_eq!(home_scene(2, 0, 0, 1024).phase, "malam");
+        assert_eq!(home_scene(6, 0, 0, 1024).phase, "fajar");
+        assert_eq!(home_scene(12, 0, 0, 1024).phase, "siang");
+        assert_eq!(home_scene(17, 30, 0, 1024).phase, "senja");
+        // bintang: malam paling terang, siang pudar,
+        // RAM penuh memudarkan tapi tidak mematikan
+        let kosong = home_scene(23, 0, 2, 1024);
+        let penuh = home_scene(23, 0, 1024, 1024);
+        assert!(kosong.star_permille > 950);
+        assert_eq!(penuh.star_permille, 400);
+        assert!(home_scene(12, 0, 2, 1024).star_permille < 100);
+        // RAM: permille, pijar, segmen cincin sebanding
+        assert_eq!(penuh.ram_permille, 1000);
+        assert_eq!(penuh.horizon_glow_permille, 1000);
+        assert_eq!(penuh.ring_segments, 24);
+        assert_eq!(home_scene(23, 0, 512, 1024).ring_segments, 12);
+        assert_eq!(home_scene(23, 0, 9999, 1024).ram_permille, 1000);
+        assert_eq!(home_scene(23, 0, 100, 0).ram_permille, 0);
+        // benda langit bergerak: bulan malam ke kiri,
+        // matahari siang ke kanan, tengah busur tertinggi
+        assert!(home_scene(19, 0, 0, 1024).celestial_x_permille
+            > home_scene(5, 0, 0, 1024).celestial_x_permille);
+        assert!(home_scene(8, 0, 0, 1024).celestial_x_permille
+            < home_scene(16, 0, 0, 1024).celestial_x_permille);
+        assert!(home_scene(0, 0, 0, 1024).celestial_y_permille
+            < home_scene(19, 0, 0, 1024).celestial_y_permille);
+        // jam rusak diklem, tidak panik
+        let _ = home_scene(99, 99, u64::MAX, 1);
+        assert_eq!(mix_rgb((0, 0, 0), (100, 200, 255), 0), (0, 0, 0));
+        assert_eq!(mix_rgb((0, 0, 0), (100, 200, 255), 1000), (100, 200, 255));
+        assert_eq!(mix_rgb((0, 0, 0), (100, 200, 255), 500), (50, 100, 127));
     }
 
     #[test]
@@ -28389,12 +29841,12 @@ mod tests {
 
     #[test]
     fn label_navigasi_terblokir_tanpa_url() {
-        assert_eq!(nav_blocked_label(false, true), "Navigasi diblokir adblock");
+        assert_eq!(nav_blocked_label(false, true), "Navigasi diblokir adblock (matikan di Pengaturan buat membuka situs ini)");
         assert_eq!(
             nav_blocked_label(false, false),
             "Navigasi diblokir: skema tidak didukung"
         );
-        assert_eq!(nav_blocked_label(true, true), "Navigation blocked by ad blocking");
+        assert_eq!(nav_blocked_label(true, true), "Navigation blocked by ad blocking (turn it off in Settings to open this site)");
         assert_eq!(
             nav_blocked_label(true, false),
             "Navigation blocked: unsupported scheme"

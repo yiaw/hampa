@@ -240,6 +240,11 @@ pub struct Snap {
     pub ram_mb: u64,
     pub ram_limit_mb: u64,
     pub dark: bool,
+    /// Id tema shell aktif (logic::THEMES).
+    pub theme: String,
+    /// Path wallpaper beranda pilihan user, kosong =
+    /// langit prosedural.
+    pub wallpaper: String,
     pub lang_en: bool,
     /// Nama profil yang sedang aktif jalan (bukan pilihan
     /// berikutnya di Pengaturan), buat kepala menu.
@@ -386,6 +391,8 @@ impl Default for Snap {
             ram_mb: 0,
             ram_limit_mb: 1024,
             dark: true,
+            theme: "malam".to_string(),
+            wallpaper: String::new(),
             lang_en: false,
             profile: String::new(),
             bookmarked: false,
@@ -522,6 +529,11 @@ struct Shared {
     /// bitmap sebesar jendela tidak dialokasi ulang
     /// tiap paint/hover.
     paint_cache: std::cell::Cell<(isize, isize, i32, i32)>,
+    /// Cache wallpaper terdecode: (path, ukuran berkas,
+    /// bitmap GDI+ sebagai isize). Didecode sekali,
+    /// dibuang saat path/ukuran berubah; gagal decode
+    /// disimpan sebagai 0 supaya tidak dicoba tiap paint.
+    wallpaper_cache: RefCell<Option<(String, u64, isize)>>,
 }
 
 /// Id timer toast; WM_TIMER lain diteruskan ke proc lama.
@@ -549,27 +561,12 @@ struct Palette {
     accent: COLORREF,
 }
 
-fn palette(dark: bool) -> Palette {
-    if dark {
-        Palette {
-            bg: rgb(4, 6, 15),
-            bg2: rgb(10, 17, 34),
-            fg: rgb(238, 244, 255),
-            muted: rgb(147, 167, 201),
-            line: rgb(28, 43, 74),
-            field: rgb(16, 26, 48),
-            accent: rgb(87, 200, 255),
-        }
-    } else {
-        Palette {
-            bg: rgb(223, 232, 242),
-            bg2: rgb(244, 247, 251),
-            fg: rgb(16, 26, 42),
-            muted: rgb(84, 103, 127),
-            line: rgb(195, 210, 228),
-            field: rgb(228, 236, 245),
-            accent: rgb(11, 111, 168),
-        }
+fn palette_theme(id: &str) -> Palette {
+    let t = hampa::logic::theme_palette(id);
+    let c = |v: hampa::logic::Rgb| rgb(v.0, v.1, v.2);
+    Palette {
+        bg: c(t.bg), bg2: c(t.bg2), fg: c(t.fg), muted: c(t.muted),
+        line: c(t.line), field: c(t.field), accent: c(t.accent),
     }
 }
 
@@ -1096,7 +1093,7 @@ unsafe fn paint(hwnd: HWND, sh: &Shared) {
     let _ = bmp;
     SelectClipRgn(mem, std::ptr::null_mut());
     let snap = &sh.snap;
-    let p = palette(snap.dark);
+    let p = palette_theme(&snap.theme);
     let scale = snap.scale;
     // Paint clip: lukisan dibatasi rcPaint, strip chrome
     // tidak menggambar ulang beranda/panel dan sebaliknya.
@@ -1393,127 +1390,321 @@ unsafe fn paint(hwnd: HWND, sh: &Shared) {
     EndPaint(hwnd, &ps);
 }
 
-/// Beranda prosedural gaya poster: langit gradasi pita,
-/// bintang + Bima Sakti titik deterministik, bulan,
-/// logo tengah, search pill, shortcut bulat, horizon
-/// bumi. Semua GDI kode, nol aset gambar/bitmap tersimpan,
-/// jadi RAM shell tidak naik berarti. Search pill kliknya
-/// memfokuskan kolom alamat asli; shortcut klik navigasi.
+/// Wallpaper beranda pilihan user: didecode sekali
+/// lewat GDI+ bawaan Windows lalu di-cache di Shared,
+/// digambar cover + lapisan warna tema supaya teks
+/// tetap terbaca. Berkas hilang/rusak/terlalu besar:
+/// false, pemanggil jatuh ke langit prosedural.
+/// Nol crate gambar, nol proses baru.
+unsafe fn paint_wallpaper(hdc: HDC, w: i32, top: i32, h: i32, sh: &Shared, p: &Palette) -> bool {
+    use windows_sys::Win32::Graphics::GdiPlus::*;
+    let path = sh.snap.wallpaper.clone();
+    let size = if path.is_empty() {
+        0
+    } else {
+        std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0)
+    };
+    if path.is_empty() || size == 0 || size > 12 * 1024 * 1024 {
+        // Buang cache juga di jalur ini: bitmap lama
+        // tidak boleh menahan apa pun sesudah wallpaper
+        // dikosongkan atau berkasnya hilang.
+        if let Some((_, _, old)) = sh.wallpaper_cache.borrow_mut().take() {
+            if old != 0 {
+                let _ = GdipDisposeImage(old as *mut GpImage);
+            }
+        }
+        return false;
+    }
+    let mut cache = sh.wallpaper_cache.borrow_mut();
+    let stale = !matches!(&*cache, Some((cp, cs, _)) if *cp == path && *cs == size);
+    if stale {
+        if let Some((_, _, old)) = cache.take() {
+            if old != 0 {
+                let _ = GdipDisposeImage(old as *mut GpImage);
+            }
+        }
+        static GDIPLUS: std::sync::Once = std::sync::Once::new();
+        GDIPLUS.call_once(|| {
+            let input = GdiplusStartupInput { GdiplusVersion: 1, ..Default::default() };
+            let mut token = 0usize;
+            let _ = GdiplusStartup(&mut token, &input, std::ptr::null_mut());
+        });
+        // Decode dari salinan memori, bukan dari berkas:
+        // bitmap dari berkas mengunci berkasnya selama
+        // hidup, sehingga ganti/hapus wallpaper macet
+        // sampai aplikasi ditutup.
+        let bytes = std::fs::read(&path).unwrap_or_default();
+        let mut bitmap: *mut GpBitmap = std::ptr::null_mut();
+        let ok = !bytes.is_empty() && {
+            use windows::Win32::Foundation::HGLOBAL;
+            use windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
+            use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+            use windows_core::Interface;
+            let hglobal: HGLOBAL = match GlobalAlloc(GMEM_MOVEABLE, bytes.len()) {
+                std::result::Result::Ok(h) => h,
+                std::result::Result::Err(_) => return false,
+            };
+            let dst = GlobalLock(hglobal);
+            if dst.is_null() {
+                return false;
+            }
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst as *mut u8, bytes.len());
+            let _ = GlobalUnlock(hglobal);
+            match CreateStreamOnHGlobal(hglobal, true) {
+                std::result::Result::Ok(stream) => {
+                    GdipCreateBitmapFromStream(stream.as_raw(), &mut bitmap) == Ok
+                        && !bitmap.is_null()
+                }
+                std::result::Result::Err(_) => {
+                    let _ = windows::Win32::Foundation::GlobalFree(Some(hglobal));
+                    false
+                }
+            }
+        };
+        let ptr = if ok {
+            let (mut iw, mut ih) = (0u32, 0u32);
+            let dims_ok = GdipGetImageWidth(bitmap as *mut GpImage, &mut iw) == Ok
+                && GdipGetImageHeight(bitmap as *mut GpImage, &mut ih) == Ok
+                && iw > 0 && ih > 0 && iw <= 8192 && ih <= 8192
+                && (iw as u64) * (ih as u64) <= 24_000_000;
+            if dims_ok {
+                bitmap as isize
+            } else {
+                let _ = GdipDisposeImage(bitmap as *mut GpImage);
+                0
+            }
+        } else {
+            0
+        };
+        *cache = Some((path, size, ptr));
+    }
+    let bitmap = match &*cache {
+        Some((_, _, ptr)) if *ptr != 0 => *ptr as *mut GpBitmap,
+        _ => return false,
+    };
+    let (mut iw, mut ih) = (0u32, 0u32);
+    if GdipGetImageWidth(bitmap as *mut GpImage, &mut iw) != Ok
+        || GdipGetImageHeight(bitmap as *mut GpImage, &mut ih) != Ok
+        || iw == 0 || ih == 0
+    {
+        return false;
+    }
+    let mut graphics: *mut GpGraphics = std::ptr::null_mut();
+    if GdipCreateFromHDC(hdc, &mut graphics) != Ok || graphics.is_null() {
+        return false;
+    }
+    // Cover: potong tengah gambar ke rasio area beranda.
+    let (dw, dh) = (w.max(1) as f64, (h - top).max(1) as f64);
+    let scale = (dw / iw as f64).max(dh / ih as f64);
+    let (sw, shh) = (dw / scale, dh / scale);
+    let (sx, sy) = ((iw as f64 - sw) / 2.0, (ih as f64 - shh) / 2.0);
+    let drawn = GdipDrawImageRectRect(
+        graphics, bitmap as *mut GpImage,
+        0.0, top as f32, dw as f32, dh as f32,
+        sx as f32, sy as f32, sw as f32, shh as f32,
+        UnitPixel, std::ptr::null(), 0, std::ptr::null_mut(),
+    ) == Ok;
+    if drawn {
+        // Lapisan warna latar tema 80%: wallpaper tetap
+        // terasa, teks logo/status tetap kontras.
+        // COLORREF = 0x00BBGGRR; susun ARGB eksplisit.
+        let (r, g, b) = (p.bg & 0xff, (p.bg >> 8) & 0xff, (p.bg >> 16) & 0xff);
+        let argb = (205u32 << 24) | (r << 16) | (g << 8) | b;
+        let mut brush: *mut GpSolidFill = std::ptr::null_mut();
+        if GdipCreateSolidFill(argb, &mut brush) == Ok && !brush.is_null() {
+            let _ = GdipFillRectangleI(graphics, brush as *mut GpBrush, 0, top, w, h - top);
+            let _ = GdipDeleteBrush(brush as *mut GpBrush);
+        }
+    }
+    let _ = GdipDeleteGraphics(graphics);
+    drawn
+}
+
+/// Beranda hidup Hampa: langit tema yang bereaksi jam
+/// lokal dan RAM terukur (logic::home_scene). Bintang
+/// memudar saat RAM penuh, pijar horizon naik, cincin
+/// segmen di bulan sabit logo menunjukkan porsi RAM,
+/// benda langit berjalan mengikuti jam. Wallpaper
+/// pilihan user menggantikan langit bila ada. Semua
+/// GDI/GDI+ kode, nol aset gambar bawaan. Search pill
+/// kliknya memfokuskan kolom alamat asli; shortcut
+/// klik navigasi.
 unsafe fn paint_home(hdc: HDC, w: i32, h: i32, sh: &Shared, p: &Palette) {
+    use hampa::logic::{home_scene, mix_rgb, theme_palette};
     let snap = &sh.snap;
     let scale = snap.scale;
     let top = s(scale, CHROME_H);
     let hh = (h - top).max(1);
-    // Langit: 28 pita gradasi tegak.
-    let bands = 28;
-    for i in 0..bands {
-        let t = i as f64 / (bands - 1) as f64;
-        let c = if snap.dark {
-            rgb(
-                (3.0 + 7.0 * t) as u8,
-                (5.0 + 17.0 * t) as u8,
-                (18.0 + 38.0 * t) as u8,
-            )
-        } else {
-            rgb(
-                (196.0 + 40.0 * t) as u8,
-                (214.0 + 30.0 * t) as u8,
-                (238.0 + 14.0 * t) as u8,
-            )
+    let tp = theme_palette(&snap.theme);
+    let mut lt: windows_sys::Win32::Foundation::SYSTEMTIME = std::mem::zeroed();
+    GetLocalTime(&mut lt);
+    let scene = home_scene(lt.wHour, lt.wMinute, snap.ram_mb, snap.ram_limit_mb);
+    let has_wallpaper = paint_wallpaper(hdc, w, top, h, sh, p);
+    if !has_wallpaper {
+        // Langit: gradasi tema ditint fase jam. Tint
+        // dibatasi supaya identitas tema dan kontras
+        // teks tidak pernah kalah oleh jam.
+        let phase_tint: hampa::logic::Rgb = match scene.phase {
+            "fajar" => (255, 190, 130),
+            "senja" => (255, 140, 90),
+            "siang" => (170, 215, 255),
+            _ => tp.sky_top,
         };
-        let r = RECT {
-            left: 0,
-            top: top + hh * i / bands,
-            right: w,
-            bottom: top + hh * (i + 1) / bands + 1,
-        };
-        fill(hdc, &r, c);
-    }
-    if snap.dark {
-        // Bintang deterministik + Bima Sakti diagonal.
+        let tint = if snap.dark { 220 } else { 140 };
+        let sky_top = mix_rgb(tp.sky_top, phase_tint, if scene.phase == "malam" { 0 } else { tint });
+        let sky_bottom = mix_rgb(tp.sky_bottom, phase_tint, if scene.phase == "malam" { 0 } else { tint + 120 });
+        let bands: i32 = 28;
+        for i in 0..bands {
+            let t = (i * 1000 / (bands - 1)) as u16;
+            let c = mix_rgb(sky_top, sky_bottom, t);
+            let r = RECT {
+                left: 0,
+                top: top + hh * i / bands,
+                right: w,
+                bottom: top + hh * (i + 1) / bands + 1,
+            };
+            fill(hdc, &r, rgb(c.0, c.1, c.2));
+        }
+        // Bintang deterministik: jumlah + terang mengikuti
+        // star_permille (fase jam dan RAM). Tema terang
+        // tetap dapat bintang redup di fajar/senja.
+        let star_total = 170u32 * scene.star_permille as u32 / 1000;
+        let milky_total = 340u32 * scene.star_permille as u32 / 1000;
+        let star_target = if snap.dark { tp.fg } else { (255, 255, 255) };
+        let star_color = mix_rgb(sky_bottom, star_target, 350 + scene.star_permille * 3 / 5);
+        let milky_color = mix_rgb(sky_bottom, tp.accent, 200 + scene.star_permille / 3);
         let mut seed: u32 = 987654321;
         let mut rnd = move || {
             seed = seed.wrapping_mul(1103515245).wrapping_add(12345);
             (seed >> 8) as i32
         };
-        for _ in 0..170 {
+        for i in 0..170u32 {
             let x = rnd().rem_euclid(w.max(1));
             let y = top + rnd().rem_euclid(hh);
             let sz = if rnd() % 9 == 0 { 3 } else { 2 };
-            let r = RECT { left: x, top: y, right: x + sz, bottom: y + sz };
-            fill(hdc, &r, rgb(150, 180, 220));
+            if i < star_total {
+                let r = RECT { left: x, top: y, right: x + sz, bottom: y + sz };
+                fill(hdc, &r, rgb(star_color.0, star_color.1, star_color.2));
+            }
         }
-        for _ in 0..340 {
-            // Titik menyebar di sekitar garis diagonal
-            // (0.52w,top) -> (0.98w, top+0.62hh).
+        for i in 0..340u32 {
             let t = (rnd().rem_euclid(1000)) as f64 / 1000.0;
             let spread = (rnd().rem_euclid(181) - 90) as f64 * scale;
             let x = (w as f64 * (0.52 + 0.46 * t) + spread) as i32;
             let y = top + (hh as f64 * 0.62 * t + spread * 0.4) as i32;
-            if x >= 0 && x < w && y >= top && y < h {
-                let sz = if rnd() % 11 == 0 { 2 } else { 1 };
+            let sz = if rnd() % 11 == 0 { 2 } else { 1 };
+            if i < milky_total && x >= 0 && x < w && y >= top && y < h {
                 let r = RECT { left: x, top: y, right: x + sz, bottom: y + sz };
-                fill(hdc, &r, rgb(86, 118, 168));
+                fill(hdc, &r, rgb(milky_color.0, milky_color.1, milky_color.2));
             }
         }
-        // Bulan penuh kanan atas + kawah prosedural.
-        let mr = s(scale, 30);
-        let moon = RECT {
-            left: w - s(scale, 120),
-            top: top + s(scale, 36),
-            right: w - s(scale, 120) + mr * 2,
-            bottom: top + s(scale, 36) + mr * 2,
-        };
-        ellipse_fill(hdc, &moon, rgb(205, 216, 232), rgb(160, 175, 200), 1);
-        for (dx, dy, d) in [(14, 16, 12), (34, 30, 9), (22, 40, 7)] {
-            let cr = RECT {
-                left: moon.left + s(scale, dx),
-                top: moon.top + s(scale, dy),
-                right: moon.left + s(scale, dx + d),
-                bottom: moon.top + s(scale, dy + d),
-            };
-            ellipse_fill(hdc, &cr, rgb(178, 192, 214), rgb(178, 192, 214), 1);
+        // Matahari mengikuti jam di fajar/siang/senja.
+        // Malam tidak ada bulan penuh kedua: sabit logo
+        // adalah bulannya, langit malam cukup bintang.
+        if scene.phase != "malam" {
+            let cx = w * scene.celestial_x_permille as i32 / 1000;
+            let cy = top + hh * scene.celestial_y_permille as i32 / 1000;
+            let cr = s(scale, 26);
+            let body = RECT { left: cx - cr, top: cy - cr, right: cx + cr, bottom: cy + cr };
+            for (grow, mix) in [(22, 180u16), (12, 320)] {
+                let halo = RECT {
+                    left: body.left - s(scale, grow), top: body.top - s(scale, grow),
+                    right: body.right + s(scale, grow), bottom: body.bottom + s(scale, grow),
+                };
+                let hc = mix_rgb(sky_bottom, tp.accent, mix);
+                ellipse_fill(hdc, &halo, rgb(hc.0, hc.1, hc.2), rgb(hc.0, hc.1, hc.2), 1);
+            }
+            ellipse_fill(hdc, &body, rgb(255, 214, 120), rgb(255, 190, 90), 1);
         }
+        // Pijar horizon: pita aksen di atas horizon yang
+        // tingginya naik mengikuti porsi RAM.
+        let glow_h = s(scale, 6) + (hh / 6) * scene.horizon_glow_permille as i32 / 1000;
+        let glow_bands: i32 = 8;
+        for i in 0..glow_bands {
+            let t = (i * 1000 / glow_bands) as u16;
+            let c = mix_rgb(tp.accent, sky_bottom, 250 + t * 3 / 4);
+            let r = RECT {
+                left: 0,
+                top: h - s(scale, 64) - glow_h + glow_h * i / glow_bands,
+                right: w,
+                bottom: h - s(scale, 64) - glow_h + glow_h * (i + 1) / glow_bands + 1,
+            };
+            if r.bottom > top {
+                fill(hdc, &r, rgb(c.0, c.1, c.2));
+            }
+        }
+        // Horizon bumi: elips raksasa bawah + tepi aksen.
+        let horizon = RECT {
+            left: -w / 4,
+            top: h - s(scale, 64),
+            right: w + w / 4,
+            bottom: h + s(scale, 300),
+        };
+        ellipse_fill(hdc, &horizon, rgb(tp.horizon.0, tp.horizon.1, tp.horizon.2), p.accent, s(scale, 2));
     }
-    // Horizon bumi: elips raksasa bawah + garis tepi aksen.
-    let horizon = RECT {
-        left: -w / 4,
-        top: h - s(scale, 64),
-        right: w + w / 4,
-        bottom: h + s(scale, 300),
-    };
-    ellipse_fill(
-        hdc,
-        &horizon,
-        if snap.dark { rgb(6, 14, 34) } else { rgb(170, 198, 228) },
-        p.accent,
-        s(scale, 2),
-    );
 
-    // Bulan sabit kecil di atas logo: lingkaran terang
-    // ditimpa lingkaran warna langit setempat.
+    // Bulan sabit kecil di atas logo + cincin RAM:
+    // 24 segmen titik mengelilingi sabit, yang menyala
+    // sebanding RAM terukur/limit. Angka persis tetap
+    // di status bawah dan meter toolbar.
     let cx = w / 2;
-    let logo_top = (top + hh * 30 / 100).min(search_rect(w, h, scale).top - s(scale, 124)).max(top + s(scale, 44));
+    let logo_top = (top + hh * 30 / 100).min(search_rect(w, h, scale).top - s(scale, 124)).max(top + s(scale, 76));
     let cres = RECT {
         left: cx - s(scale, 13),
         top: logo_top - s(scale, 52),
         right: cx + s(scale, 13),
         bottom: logo_top - s(scale, 26),
     };
-    ellipse_fill(hdc, &cres, p.fg, p.fg, 1);
+    if !has_wallpaper {
+        ellipse_fill(hdc, &cres, p.fg, p.fg, 1);
+    }
     let bite = RECT {
         left: cres.left + s(scale, 9),
         top: cres.top - s(scale, 3),
         right: cres.right + s(scale, 9),
         bottom: cres.bottom - s(scale, 3),
     };
-    ellipse_fill(
-        hdc,
-        &bite,
-        if snap.dark { rgb(6, 14, 34) } else { rgb(214, 228, 246) },
-        if snap.dark { rgb(6, 14, 34) } else { rgb(214, 228, 246) },
-        1,
-    );
+    if has_wallpaper {
+        // Di atas foto tidak ada warna langit buat
+        // gigitan: sabit digambar ulang sebagai busur
+        // tebal warna teks, tanpa cakram asing.
+        let pen = CreatePen(PS_SOLID, s(scale, 5).max(2), p.fg);
+        let old_p = SelectObject(hdc, pen as _);
+        let old_b = SelectObject(hdc, GetStockObject(NULL_BRUSH) as _);
+        Arc(hdc, cres.left, cres.top, cres.right, cres.bottom,
+            cres.right, cres.top, cres.right, cres.bottom);
+        SelectObject(hdc, old_b);
+        SelectObject(hdc, old_p);
+        DeleteObject(pen as _);
+    } else {
+        // Warna gigitan = langit setempat termasuk tint
+        // fase, dihitung dari posisi sabit di gradasi.
+        let frac = ((cres.top - top).max(0) as u32 * 1000 / hh.max(1) as u32).min(1000) as u16;
+        let phase_tint: hampa::logic::Rgb = match scene.phase {
+            "fajar" => (255, 190, 130),
+            "senja" => (255, 140, 90),
+            "siang" => (170, 215, 255),
+            _ => tp.sky_top,
+        };
+        let tint = if scene.phase == "malam" { 0 } else if snap.dark { 220 } else { 140 };
+        let sky_top = mix_rgb(tp.sky_top, phase_tint, tint);
+        let sky_bottom = mix_rgb(tp.sky_bottom, phase_tint, if scene.phase == "malam" { 0 } else { tint + 120 });
+        let bite_rgb = mix_rgb(sky_top, sky_bottom, frac);
+        let bite_c = rgb(bite_rgb.0, bite_rgb.1, bite_rgb.2);
+        ellipse_fill(hdc, &bite, bite_c, bite_c, 1);
+    }
+    let ring_cx = (cres.left + cres.right) / 2;
+    let ring_cy = (cres.top + cres.bottom) / 2;
+    let ring_r = s(scale, 24) as f64;
+    for i in 0..24u8 {
+        let ang = (i as f64 / 24.0) * std::f64::consts::TAU - std::f64::consts::FRAC_PI_2;
+        let x = ring_cx + (ring_r * ang.cos()).round() as i32;
+        let y = ring_cy + (ring_r * ang.sin()).round() as i32;
+        let lit = i < scene.ring_segments;
+        let d = if lit { s(scale, 4) } else { s(scale, 3) };
+        let dot = RECT { left: x - d / 2, top: y - d / 2, right: x - d / 2 + d, bottom: y - d / 2 + d };
+        ellipse_fill(hdc, &dot, if lit { p.accent } else { p.line }, if lit { p.accent } else { p.line }, 1);
+    }
 
     // Logo + tagline tengah.
     SelectObject(hdc, sh.font_logo as _);
@@ -1526,12 +1717,14 @@ unsafe fn paint_home(hdc: HDC, w: i32, h: i32, sh: &Shared, p: &Palette) {
         "Browser ringan yang tidak mengganggu."
     };
     let tag_r = RECT { left: 0, top: logo_top + s(scale, 74), right: w, bottom: logo_top + s(scale, 100) };
-    text(hdc, &tag_r, tag, p.muted, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
+    if tag_r.bottom <= search_rect(w, h, scale).top - s(scale, 4) {
+        text(hdc, &tag_r, tag, p.fg, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
+    }
 
     // Search pill: kaca pembesar prosedural + placeholder.
     let sr = search_rect(w, h, scale);
     let hover_search = in_rect(&sr, sh.hover.0, sh.hover.1);
-    let brush = CreateSolidBrush(if snap.dark { rgb(16, 28, 56) } else { p.bg2 });
+    let brush = CreateSolidBrush(p.field);
     let pen = CreatePen(PS_SOLID, 1, if hover_search { p.accent } else { p.line });
     let old_b = SelectObject(hdc, brush as _);
     let old_p = SelectObject(hdc, pen as _);
@@ -1575,7 +1768,7 @@ unsafe fn paint_home(hdc: HDC, w: i32, h: i32, sh: &Shared, p: &Palette) {
         ellipse_fill(
             hdc,
             &circ,
-            if hovered { p.field } else if snap.dark { rgb(14, 26, 52) } else { p.bg2 },
+            if hovered { p.field } else { p.bg2 },
             if hovered { p.accent } else { p.line },
             if hovered { 2 } else { 1 },
         );
@@ -1598,7 +1791,7 @@ unsafe fn paint_home(hdc: HDC, w: i32, h: i32, sh: &Shared, p: &Palette) {
         if snap.lang_en { "asleep" } else { "tidur" },
     );
     let st_r = RECT { left: 0, top: h - s(scale, 34), right: w, bottom: h - s(scale, 8) };
-    text(hdc, &st_r, &status, p.muted, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
+    text(hdc, &st_r, &status, p.fg, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
 }
 
 /// Tinggi teks membungkus pada lebar kolom mode baca,
@@ -2406,14 +2599,14 @@ unsafe fn draw_suggestion_item(dis: *const DRAWITEMSTRUCT) {
             Some((
                 sh.snap.suggestions.get(dis.itemID as usize).cloned(),
                 sh.snap.scale,
-                sh.snap.dark,
+                sh.snap.theme.clone(),
                 sh.snap.lang_en,
                 sh.font,
             ))
         })
     });
-    let Some((suggestion, scale, dark, en, font)) = got else { return };
-    let p = palette(dark);
+    let Some((suggestion, scale, theme, en, font)) = got else { return };
+    let p = palette_theme(&theme);
     let selected = dis.itemState & ODS_SELECTED != 0;
     let (bg, fg) = if selected {
         (GetSysColor(COLOR_HIGHLIGHT), GetSysColor(COLOR_HIGHLIGHTTEXT))
@@ -3660,7 +3853,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             // baris terpilih daftar memakai warna sorot sistem.
             SHARED.with(|cell| {
                 if let Some(sh) = cell.borrow().as_ref() {
-                    let p = palette(sh.snap.dark);
+                    let p = palette_theme(&sh.snap.theme);
                     SetTextColor(wparam as HDC, p.fg);
                     SetBkColor(wparam as HDC, p.field);
                     return sh.brush_field as LRESULT;
@@ -4280,7 +4473,7 @@ pub fn install(hwnd_isize: isize, scale: f64, wake: Box<dyn Fn()>) {
                 font_logo,
                 font_reader,
                 font_reader_title,
-                brush_field: CreateSolidBrush(palette(true).field),
+                brush_field: CreateSolidBrush(palette_theme("malam").field),
                 find_mode: false,
                 find_query: String::new(),
                 reader_scroll_max: std::cell::Cell::new(0),
@@ -4297,6 +4490,7 @@ pub fn install(hwnd_isize: isize, scale: f64, wake: Box<dyn Fn()>) {
                 hover: (-1, -1),
                 toast: None,
                 paint_cache: std::cell::Cell::new((0, 0, 0, 0)),
+                wallpaper_cache: RefCell::new(None),
             });
         });
         SetFocus(edit);
@@ -4439,7 +4633,7 @@ pub fn sync(hwnd_isize: isize, snap: Snap) {
         let got = SHARED.with(|cell| {
             let mut borrow = cell.borrow_mut();
             borrow.as_mut().map(|sh| {
-                let dark_changed = sh.snap.dark != snap.dark;
+                let dark_changed = sh.snap.dark != snap.dark || sh.snap.theme != snap.theme;
                 let editing_rename = sh.rename_mode.is_some()
                     || sh.bookmark_edit
                     || sh.bookmark_search
@@ -4538,7 +4732,7 @@ pub fn sync(hwnd_isize: isize, snap: Snap) {
                 sh.snap = snap;
                 if dark_changed {
                     DeleteObject(sh.brush_field as _);
-                    sh.brush_field = CreateSolidBrush(palette(sh.snap.dark).field);
+                    sh.brush_field = CreateSolidBrush(palette_theme(&sh.snap.theme).field);
                 }
                 (
                     sh.edit,

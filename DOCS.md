@@ -1,7 +1,7 @@
 # Hampa documentation
 
 Detail moved out of the README so the front page stays short. This
-describes the current `main` branch and the v0.19.51 release.
+describes the current `main` branch and the v0.19.53 release.
 
 ## Install detail
 
@@ -72,8 +72,43 @@ design, not a current benchmark.
   single-entry delete, Netscape HTML import/export, and address
   suggestions. A corrupted data file is quarantined instead of
   crashing or being silently overwritten; a failed save is reported.
-- Ad and tracker blocking for listed domains, including subresources,
-  with a settings toggle that applies to live tabs.
+- Ad and tracker blocking for a built-in curated list of 281
+  ad/tracker/popunder domains (ad networks, analytics, session
+  replay, fingerprinting, social trackers, popunders), including
+  subresources and ad iframes, with a settings toggle that applies
+  to live tabs. The list follows the same categories as
+  EasyPrivacy/Disconnect but is not a full EasyList copy and is
+  never downloaded at runtime, so it stays light and works
+  offline; coverage is narrower than a full list blocker and
+  first-party ads on a site's own domain are not blocked.
+  Platform home domains, CDN/fonts, captcha, payments, support
+  chat, and consent managers are deliberately left out, but
+  blocking is not free of functional tradeoffs: some listed
+  domains also carry site function, such as the Facebook SDK
+  (facebook.net login/comment embeds), Google Tag Manager
+  (site tags, including functional ones), OneSignal/Pushwoosh
+  push prompts, Eloqua/Pardot marketing forms, Clearbit
+  logos/enrichment, Cxense paywall metering, Playwire video,
+  and Adjust/AppsFlyer deep-link attribution. A site that
+  breaks this way can be excepted per site (below), which is
+  the intended remedy. Site information shows whether
+  blocking is on for the current site and how many requests
+  were blocked in this tab on the current page, and a normal
+  tab can click that row to except the site (host plus its
+  subdomains) or remove the exception; saved exceptions
+  never apply in private or disposable tabs. An excepted
+  site may load and open listed ad/tracker destinations, an
+  excepted listed domain can itself be opened directly from
+  the address bar, a bookmark, or a popup, and reloading or
+  navigating within a listed host reached through an
+  exception keeps working until the tab leaves that host.
+  Affiliate and cashback click-through links can need such
+  an exception. Interception filters are WebView2 glob
+  patterns covering scheme, non-default port, and
+  trailing-dot host variants, with the exact host rechecked
+  before anything is blocked; whether the host raises the
+  interception event for WebSocket handshakes is not yet
+  verified on real Windows hardware.
 - Popup and popunder defense: popups not initiated by the user and
   popups to known ad networks are blocked; a cross-site open that did
   not come from clicking a link opens in a background tab without
@@ -97,8 +132,20 @@ design, not a current benchmark.
 - Downloads panel with pause/resume/cancel where the server supports
   it. Download file names are sanitized for Windows.
 - Unpacked-folder extensions (normal tabs only), search engine
-  choice, DNS-over-HTTPS setting, dark/light themes, Indonesian and
-  English UI.
+  choice, DNS-over-HTTPS setting, Indonesian and English UI.
+- Six themes (Night, Pure black, Dusk, Forest, Light, Paper) color
+  the whole shell: tab strip, toolbar, address bar, panels, and the
+  home page. The home sky is alive: its phase follows the local
+  clock (dawn, day, dusk, night), the sun crosses with the hour
+  at dawn, day, and dusk, stars fade and the horizon glow rises as measured RAM
+  fills the configured limit, and a 24-segment ring around the
+  crescent above the logo shows the RAM share. The exact numbers
+  stay in the toolbar meter and the home status line. An optional
+  wallpaper image (PNG/JPG/BMP, max 12 MB and 24 megapixels, validated
+  before it is saved) can replace the sky;
+  it is copied into the profile folder, decoded once, and shown
+  under a strong theme-tinted layer so text stays readable. A missing or
+  unreadable wallpaper falls back to the sky.
 - Address-bar hygiene: embedded passwords are never shown on reading
   surfaces or copied, deceptive user names get a persistent real-host
   marker, and internationalized hosts are stored as canonical
