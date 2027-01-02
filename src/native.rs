@@ -32,6 +32,8 @@ pub const CHROME_H: i32 = 88;
 /// WM_MOUSELEAVE tidak diekspor windows-sys di fitur yang
 /// aktif; nilai Win32-nya tetap 0x02A3.
 const WM_MOUSELEAVE: u32 = 0x02A3;
+/// WM_NCMOUSELEAVE juga tidak diekspor; nilai Win32 0x02A2.
+const WM_NCMOUSELEAVE: u32 = 0x02A2;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Panel {
@@ -521,6 +523,12 @@ struct Shared {
     reading_search: bool,
     panel_scroll: i32,
     hover: (i32, i32),
+    /// Hit-test nonclient terakhir (HTMINBUTTON dan
+    /// kawan-kawan) buat hover tombol window yang
+    /// digambar sendiri sejajar strip tab; 0 = tidak ada.
+    hover_nc: u32,
+    /// Jendela aktif; tombol window meredup saat tidak.
+    window_active: bool,
     /// Umpan balik singkat di chrome native (mis. "Alamat
     /// tersalin"), hilang sendiri lewat timer, tanpa dialog
     /// dan tanpa WebView2 baru.
@@ -579,6 +587,36 @@ fn palette_theme(id: &str) -> Palette {
 
 fn s(scale: f64, v: i32) -> i32 {
     (v as f64 * scale).round() as i32
+}
+
+/// Tinggi baris caption/tab dan lebar satu tombol window.
+/// Client area diperluas ke caption (WM_NCCALCSIZE), jadi
+/// strip tab dan tombol minimize/maximize/close satu
+/// baris seperti Chrome, tanpa baris judul terpisah.
+const CAPTION_H: i32 = 40;
+const CAPTION_BTN_W: i32 = 46;
+
+unsafe fn has_caption(hwnd: HWND) -> bool {
+    GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & WS_CAPTION != 0
+}
+
+/// Rect tiga tombol window di ujung kanan baris tab:
+/// [minimize, maximize/restore, close].
+fn caption_btn_rects(w: i32, scale: f64) -> [RECT; 3] {
+    let bw = s(scale, CAPTION_BTN_W);
+    let h = s(scale, CAPTION_H);
+    [0, 1, 2].map(|i| RECT {
+        left: w - bw * (3 - i),
+        top: 0,
+        right: w - bw * (2 - i),
+        bottom: h,
+    })
+}
+
+/// Ruang kanan strip tab yang ditempati tombol window;
+/// layar penuh tanpa caption tidak menyisihkan ruang.
+unsafe fn caption_reserve(hwnd: HWND, scale: f64) -> i32 {
+    if has_caption(hwnd) { s(scale, CAPTION_BTN_W * 3) } else { 0 }
 }
 
 /// Tata letak toolbar satu sumber buat lukisan, klik,
@@ -741,7 +779,7 @@ struct TabStrip {
     new_tab: RECT,
 }
 
-fn tab_strip(w: i32, n: usize, active: usize, scale: f64) -> TabStrip {
+fn tab_strip(w: i32, n: usize, active: usize, scale: f64, caption_w: i32) -> TabStrip {
     let top = s(scale, 6);
     let bottom = s(scale, 40);
     let new_w = s(scale, 38);
@@ -750,7 +788,7 @@ fn tab_strip(w: i32, n: usize, active: usize, scale: f64) -> TabStrip {
     // tombol +, dan margin kanan 2 (anggaran yang sama
     // dengan strip lama, jadi jumlah tab yang muat tidak
     // berkurang gara-gara overflow).
-    let avail = w - s(scale, 8) - s(scale, 4) - new_w - s(scale, 2);
+    let avail = w - caption_w - s(scale, 8) - s(scale, 4) - new_w - s(scale, 2);
     let fits = hampa::logic::tab_strip_capacity(avail, gap, s(scale, TAB_MIN_W)) >= n;
     let (start, shown, hidden, overflow_w) = if fits {
         (0, n, 0, 0)
@@ -1117,7 +1155,7 @@ unsafe fn paint(hwnd: HWND, sh: &Shared) {
     // tab bar: hanya jendela tab yang muat digambar,
     // sisanya di balik tombol overflow »N (panel cari
     // tab), tombol + selalu di dalam jendela.
-    let strip = tab_strip(w, snap.tabs.len(), snap.active, scale);
+    let strip = tab_strip(w, snap.tabs.len(), snap.active, scale, caption_reserve(hwnd, scale));
     for (i, (tab, r)) in snap
         .tabs
         .iter()
@@ -1247,6 +1285,28 @@ unsafe fn paint(hwnd: HWND, sh: &Shared) {
     }
     if !snap.tabs.is_empty() {
         text(mem, &strip.new_tab, "+", p.fg, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
+    }
+
+    // Tombol window digambar sendiri sejajar strip tab di
+    // ujung kanan; klik/hover/snap layout tetap urusan
+    // sistem lewat WM_NCHITTEST HTMIN/MAX/CLOSE.
+    if has_caption(hwnd) {
+        let glyphs = ["\u{2014}", if IsZoomed(hwnd) != 0 { "\u{2750}" } else { "\u{25a1}" }, "\u{2715}"];
+        let hits = [HTMINBUTTON, HTMAXBUTTON, HTCLOSE];
+        for (i, r) in caption_btn_rects(w, scale).iter().enumerate() {
+            let hovered = sh.hover_nc == hits[i];
+            if hovered {
+                fill(mem, r, if i == 2 { rgb(232, 17, 35) } else { p.bg2 });
+            }
+            let color = if hovered && i == 2 {
+                rgb(255, 255, 255)
+            } else if sh.window_active {
+                p.fg
+            } else {
+                p.muted
+            };
+            text(mem, r, glyphs[i], color, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
+        }
     }
 
     // toolbar
@@ -3410,7 +3470,7 @@ unsafe fn on_click(hwnd: HWND, x: i32, y: i32) {
     }
 
     if y < s(scale, 40) {
-        let strip = tab_strip(w, snap.tabs.len(), snap.active, scale);
+        let strip = tab_strip(w, snap.tabs.len(), snap.active, scale, caption_reserve(hwnd, scale));
         for (i, r) in strip.rects.iter().enumerate() {
             if in_rect(r, x, y) {
                 // Snap hanya tab terlihat; aksi memakai indeks
@@ -3810,6 +3870,136 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             draw_suggestion_item(lparam as *const DRAWITEMSTRUCT);
             1
         }
+        WM_NCCALCSIZE => {
+            // Client area naik menutupi caption: strip tab
+            // jadi baris teratas jendela, tombol window
+            // digambar di baris yang sama. Sisi dan bawah
+            // tetap inset frame bawaan (bayangan/resize
+            // DWM utuh). Maksimal: atas diturunkan setebal
+            // frame supaya strip tidak keluar layar.
+            if old == 0 || !has_caption(hwnd) {
+                return CallWindowProcW(std::mem::transmute(old), hwnd, msg, wparam, lparam);
+            }
+            let scale = SHARED.with(|cell| {
+                cell.borrow().as_ref().map(|sh| sh.snap.scale).unwrap_or(1.0)
+            });
+            if wparam != 0 {
+                let params = &mut *(lparam as *mut NCCALCSIZE_PARAMS);
+                let win_top = params.rgrc[0].top;
+                let ret = CallWindowProcW(std::mem::transmute(old), hwnd, msg, wparam, lparam);
+                let params = &mut *(lparam as *mut NCCALCSIZE_PARAMS);
+                params.rgrc[0].top = if IsZoomed(hwnd) != 0 {
+                    win_top + s(scale, 8)
+                } else {
+                    win_top
+                };
+                ret
+            } else {
+                let rect = &mut *(lparam as *mut RECT);
+                let win_top = rect.top;
+                let ret = CallWindowProcW(std::mem::transmute(old), hwnd, msg, wparam, lparam);
+                let rect = &mut *(lparam as *mut RECT);
+                rect.top = if IsZoomed(hwnd) != 0 {
+                    win_top + s(scale, 8)
+                } else {
+                    win_top
+                };
+                ret
+            }
+        }
+        WM_NCHITTEST => {
+            // Baris caption/tab: tombol window, tab, dan
+            // area seret. Di bawah baris itu urusan proc
+            // lama (frame resize sisi/bawah tetap bawaan).
+            let mut pt = POINT {
+                x: (lparam & 0xffff) as i16 as i32,
+                y: ((lparam >> 16) & 0xffff) as i16 as i32,
+            };
+            if !has_caption(hwnd) || ScreenToClient(hwnd, &mut pt) == 0 {
+                return CallWindowProcW(std::mem::transmute(old), hwnd, msg, wparam, lparam);
+            }
+            let (scale, n_tabs, active) = SHARED.with(|cell| {
+                cell.borrow().as_ref()
+                    .map(|sh| (sh.snap.scale, sh.snap.tabs.len(), sh.snap.active))
+                    .unwrap_or((1.0, 0, 0))
+            });
+            if pt.y < 0 || pt.y >= s(scale, CAPTION_H) {
+                return CallWindowProcW(std::mem::transmute(old), hwnd, msg, wparam, lparam);
+            }
+            let mut client: RECT = std::mem::zeroed();
+            GetClientRect(hwnd, &mut client);
+            let w = client.right;
+            // Tepi atas tipis tetap buat resize vertikal.
+            if IsZoomed(hwnd) == 0 && pt.y < s(scale, 4) {
+                if pt.x < s(scale, 8) {
+                    return HTTOPLEFT as LRESULT;
+                }
+                if pt.x >= w - s(scale, 8) {
+                    return HTTOPRIGHT as LRESULT;
+                }
+                return HTTOP as LRESULT;
+            }
+            let hits = [HTMINBUTTON, HTMAXBUTTON, HTCLOSE];
+            for (i, r) in caption_btn_rects(w, scale).iter().enumerate() {
+                if in_rect(r, pt.x, pt.y) {
+                    return hits[i] as LRESULT;
+                }
+            }
+            let strip = tab_strip(w, n_tabs, active, scale, caption_reserve(hwnd, scale));
+            let on_tab = strip.rects.iter().any(|r| in_rect(r, pt.x, pt.y))
+                || strip.overflow.map(|r| in_rect(&r, pt.x, pt.y)).unwrap_or(false)
+                || (n_tabs > 0 && in_rect(&strip.new_tab, pt.x, pt.y));
+            if on_tab {
+                HTCLIENT as LRESULT
+            } else {
+                // Ruang kosong baris tab = caption: seret
+                // jendela, klik ganda maksimal/pulih.
+                HTCAPTION as LRESULT
+            }
+        }
+        WM_NCMOUSEMOVE => {
+            // Hover tombol window; diteruskan ke proc lama
+            // supaya snap layout Windows 11 di tombol
+            // maximize tetap muncul.
+            let mut pt = POINT {
+                x: (lparam & 0xffff) as i16 as i32,
+                y: ((lparam >> 16) & 0xffff) as i16 as i32,
+            };
+            ScreenToClient(hwnd, &mut pt);
+            let changed = SHARED.with(|cell| {
+                cell.borrow_mut().as_mut().map(|sh| {
+                    let changed = sh.hover_nc != wparam as u32;
+                    sh.hover_nc = wparam as u32;
+                    sh.hover = (pt.x, pt.y);
+                    changed
+                }).unwrap_or(false)
+            });
+            let mut tme: TRACKMOUSEEVENT = std::mem::zeroed();
+            tme.cbSize = std::mem::size_of::<TRACKMOUSEEVENT>() as u32;
+            tme.dwFlags = TME_LEAVE | 0x10; // TME_NONCLIENT
+            tme.hwndTrack = hwnd;
+            TrackMouseEvent(&mut tme);
+            if changed {
+                let mut client: RECT = std::mem::zeroed();
+                GetClientRect(hwnd, &mut client);
+                let scale = SHARED.with(|cell| {
+                    cell.borrow().as_ref().map(|sh| sh.snap.scale).unwrap_or(1.0)
+                });
+                let strip = RECT { left: 0, top: 0, right: client.right, bottom: s(scale, CAPTION_H) };
+                InvalidateRect(hwnd, &strip, 0);
+            }
+            CallWindowProcW(std::mem::transmute(old), hwnd, msg, wparam, lparam)
+        }
+        WM_NCMOUSELEAVE => {
+            SHARED.with(|cell| {
+                if let Some(sh) = cell.borrow_mut().as_mut() {
+                    sh.hover_nc = 0;
+                    sh.hover = (-1, -1);
+                }
+            });
+            InvalidateRect(hwnd, std::ptr::null(), 0);
+            CallWindowProcW(std::mem::transmute(old), hwnd, msg, wparam, lparam)
+        }
         WM_PAINT => {
             SHARED.with(|cell| {
                 if let Some(sh) = cell.borrow().as_ref() {
@@ -3846,6 +4036,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             GetClientRect(hwnd, &mut client);
             let (chrome_changed, shortcut_changed, scale) = SHARED.with(|cell| {
                 cell.borrow_mut().as_mut().map(|sh| {
+                    sh.hover_nc = 0;
                     let scale = sh.snap.scale;
                     let chrome = sh.hover != (x, y)
                         && (y < s(scale, CHROME_H) || sh.hover.1 < s(scale, CHROME_H));
@@ -3993,7 +4184,17 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             0
         }
         WM_ACTIVATE => {
-            if (wparam & 0xffff) as u32 == WA_INACTIVE {
+            let active = (wparam & 0xffff) as u32 != WA_INACTIVE;
+            SHARED.with(|cell| {
+                if let Some(sh) = cell.borrow_mut().as_mut() {
+                    sh.window_active = active;
+                    if !active {
+                        sh.hover_nc = 0;
+                    }
+                }
+            });
+            InvalidateRect(hwnd, std::ptr::null(), 0);
+            if !active {
                 hide_suggestions(true);
             }
             CallWindowProcW(std::mem::transmute(old), hwnd, msg, wparam, lparam)
@@ -4759,12 +4960,22 @@ pub fn install(hwnd_isize: isize, scale: f64, wake: Box<dyn Fn()>) {
                 reading_search: false,
                 panel_scroll: 0,
                 hover: (-1, -1),
+                hover_nc: 0,
+                window_active: true,
                 toast: None,
                 paint_cache: std::cell::Cell::new((0, 0, 0, 0)),
                 wallpaper_cache: RefCell::new(None),
                 shortcut_icon_cache: RefCell::new(None),
             });
         });
+        // Terapkan perluasan client ke caption sekarang;
+        // tanpa ini WM_NCCALCSIZE baru jalan saat resize.
+        SetWindowPos(
+            hwnd,
+            std::ptr::null_mut(),
+            0, 0, 0, 0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED,
+        );
         SetFocus(edit);
     }
 }
