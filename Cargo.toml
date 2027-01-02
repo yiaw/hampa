@@ -28,7 +28,7 @@ webview2-com = "0.39"
 windows-core = "0.62"
 # Sudah ada di pohon dependensi lewat webview2-com; dipakai
 # langsung hanya buat tipe IStream stream favicon.
-windows = { version = "0.62", default-features = false, features = ["Win32_System_Com_StructuredStorage", "Win32_System_Memory"] }
+windows = { version = "0.101", default-features = false, features = ["Win32_System_Com_StructuredStorage", "Win32_System_Memory"] }
 wry = { version = "0.58", default-features = false }
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
