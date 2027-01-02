@@ -1766,12 +1766,16 @@ unsafe fn paint_void_galaxy(hdc: HDC, w: i32, top: i32, hh: i32) {
     let _ = GdipRotateWorldTransform(graphics, -8.0, MatrixOrderPrepend);
     let gw = w as f32 * 0.80;
     let gh = (hh as f32 * 0.22).max(40.0);
+    // Satu brush dipakai ulang semua lapisan: alokasi
+    // per lapisan menaikkan heap privat beranda.
+    let mut brush: *mut GpSolidFill = std::ptr::null_mut();
+    if GdipCreateSolidFill(0, &mut brush) != Ok || brush.is_null() {
+        let _ = GdipDeleteGraphics(graphics);
+        return;
+    }
     let fill_ellipse = |x: f32, y: f32, ew: f32, eh: f32, argb: u32| {
-        let mut brush: *mut GpSolidFill = std::ptr::null_mut();
-        if GdipCreateSolidFill(argb, &mut brush) == Ok && !brush.is_null() {
-            let _ = GdipFillEllipse(graphics, brush as *mut GpBrush, x, y, ew, eh);
-            let _ = GdipDeleteBrush(brush as *mut GpBrush);
-        }
+        let _ = GdipSetSolidFillColor(brush, argb);
+        let _ = GdipFillEllipse(graphics, brush as *mut GpBrush, x, y, ew, eh);
     };
     // Pijar luar ke inti: lapisan menyusut, alfa naik,
     // warna biru pudar ke putih.
@@ -1799,6 +1803,7 @@ unsafe fn paint_void_galaxy(hdc: HDC, w: i32, top: i32, hh: i32) {
         let alpha = (28.0 + t * 70.0) as u32;
         fill_ellipse(-ew / 2.0, gh * 0.06, ew, eh, (alpha << 24) | 0x05070F);
     }
+    let _ = GdipDeleteBrush(brush as *mut GpBrush);
     let _ = GdipDeleteGraphics(graphics);
 }
 
@@ -1935,67 +1940,70 @@ unsafe fn paint_home(hdc: HDC, w: i32, h: i32, sh: &Shared, p: &Palette) {
         }
     }
 
-    // Bulan sabit kecil di atas logo + cincin RAM:
-    // 24 segmen titik mengelilingi sabit, yang menyala
-    // sebanding RAM terukur/limit. Angka persis tetap
-    // di status bawah dan meter toolbar.
+    // Bulan sabit kecil di atas logo + cincin RAM,
+    // kecuali Void: tema itu hanya galaksi + bintang
+    // minim, tanpa bulan/sabit dan tanpa cincin
+    // (keputusan user). Angka RAM tetap di status
+    // bawah dan meter toolbar.
     let cx = w / 2;
     let logo_top = (top + hh * 30 / 100).min(search_rect(w, h, scale).top - s(scale, 124)).max(top + s(scale, 76));
-    let cres = RECT {
-        left: cx - s(scale, 13),
-        top: logo_top - s(scale, 52),
-        right: cx + s(scale, 13),
-        bottom: logo_top - s(scale, 26),
-    };
-    if !has_wallpaper {
-        ellipse_fill(hdc, &cres, p.fg, p.fg, 1);
-    }
-    let bite = RECT {
-        left: cres.left + s(scale, 9),
-        top: cres.top - s(scale, 3),
-        right: cres.right + s(scale, 9),
-        bottom: cres.bottom - s(scale, 3),
-    };
-    if has_wallpaper {
-        // Di atas foto tidak ada warna langit buat
-        // gigitan: sabit digambar ulang sebagai busur
-        // tebal warna teks, tanpa cakram asing.
-        let pen = CreatePen(PS_SOLID, s(scale, 5).max(2), p.fg);
-        let old_p = SelectObject(hdc, pen as _);
-        let old_b = SelectObject(hdc, GetStockObject(NULL_BRUSH) as _);
-        Arc(hdc, cres.left, cres.top, cres.right, cres.bottom,
-            cres.right, cres.top, cres.right, cres.bottom);
-        SelectObject(hdc, old_b);
-        SelectObject(hdc, old_p);
-        DeleteObject(pen as _);
-    } else {
-        // Warna gigitan = langit setempat termasuk tint
-        // fase, dihitung dari posisi sabit di gradasi.
-        let frac = ((cres.top - top).max(0) as u32 * 1000 / hh.max(1) as u32).min(1000) as u16;
-        let phase_tint: hampa::logic::Rgb = match scene.phase {
-            "fajar" => (255, 190, 130),
-            "senja" => (255, 140, 90),
-            "siang" => (170, 215, 255),
-            _ => tp.sky_top,
+    if !void {
+        let cres = RECT {
+            left: cx - s(scale, 13),
+            top: logo_top - s(scale, 52),
+            right: cx + s(scale, 13),
+            bottom: logo_top - s(scale, 26),
         };
-        let tint = if void || scene.phase == "malam" { 0 } else if snap.dark { 220 } else { 140 };
-        let sky_top = mix_rgb(tp.sky_top, phase_tint, tint);
-        let sky_bottom = mix_rgb(tp.sky_bottom, phase_tint, if scene.phase == "malam" || void { 0 } else { tint + 120 });
-        let bite_rgb = mix_rgb(sky_top, sky_bottom, frac);
-        let bite_c = rgb(bite_rgb.0, bite_rgb.1, bite_rgb.2);
-        ellipse_fill(hdc, &bite, bite_c, bite_c, 1);
-    }
-    let ring_cx = (cres.left + cres.right) / 2;
-    let ring_cy = (cres.top + cres.bottom) / 2;
-    let ring_r = s(scale, 24) as f64;
-    for i in 0..24u8 {
-        let ang = (i as f64 / 24.0) * std::f64::consts::TAU - std::f64::consts::FRAC_PI_2;
-        let x = ring_cx + (ring_r * ang.cos()).round() as i32;
-        let y = ring_cy + (ring_r * ang.sin()).round() as i32;
-        let lit = i < scene.ring_segments;
-        let d = if lit { s(scale, 4) } else { s(scale, 3) };
-        let dot = RECT { left: x - d / 2, top: y - d / 2, right: x - d / 2 + d, bottom: y - d / 2 + d };
-        ellipse_fill(hdc, &dot, if lit { p.accent } else { p.line }, if lit { p.accent } else { p.line }, 1);
+        if !has_wallpaper {
+            ellipse_fill(hdc, &cres, p.fg, p.fg, 1);
+        }
+        let bite = RECT {
+            left: cres.left + s(scale, 9),
+            top: cres.top - s(scale, 3),
+            right: cres.right + s(scale, 9),
+            bottom: cres.bottom - s(scale, 3),
+        };
+        if has_wallpaper {
+            // Di atas foto tidak ada warna langit buat
+            // gigitan: sabit digambar ulang sebagai busur
+            // tebal warna teks, tanpa cakram asing.
+            let pen = CreatePen(PS_SOLID, s(scale, 5).max(2), p.fg);
+            let old_p = SelectObject(hdc, pen as _);
+            let old_b = SelectObject(hdc, GetStockObject(NULL_BRUSH) as _);
+            Arc(hdc, cres.left, cres.top, cres.right, cres.bottom,
+                cres.right, cres.top, cres.right, cres.bottom);
+            SelectObject(hdc, old_b);
+            SelectObject(hdc, old_p);
+            DeleteObject(pen as _);
+        } else {
+            // Warna gigitan = langit setempat termasuk tint
+            // fase, dihitung dari posisi sabit di gradasi.
+            let frac = ((cres.top - top).max(0) as u32 * 1000 / hh.max(1) as u32).min(1000) as u16;
+            let phase_tint: hampa::logic::Rgb = match scene.phase {
+                "fajar" => (255, 190, 130),
+                "senja" => (255, 140, 90),
+                "siang" => (170, 215, 255),
+                _ => tp.sky_top,
+            };
+            let tint = if void || scene.phase == "malam" { 0 } else if snap.dark { 220 } else { 140 };
+            let sky_top = mix_rgb(tp.sky_top, phase_tint, tint);
+            let sky_bottom = mix_rgb(tp.sky_bottom, phase_tint, if scene.phase == "malam" || void { 0 } else { tint + 120 });
+            let bite_rgb = mix_rgb(sky_top, sky_bottom, frac);
+            let bite_c = rgb(bite_rgb.0, bite_rgb.1, bite_rgb.2);
+            ellipse_fill(hdc, &bite, bite_c, bite_c, 1);
+        }
+        let ring_cx = (cres.left + cres.right) / 2;
+        let ring_cy = (cres.top + cres.bottom) / 2;
+        let ring_r = s(scale, 24) as f64;
+        for i in 0..24u8 {
+            let ang = (i as f64 / 24.0) * std::f64::consts::TAU - std::f64::consts::FRAC_PI_2;
+            let x = ring_cx + (ring_r * ang.cos()).round() as i32;
+            let y = ring_cy + (ring_r * ang.sin()).round() as i32;
+            let lit = i < scene.ring_segments;
+            let d = if lit { s(scale, 4) } else { s(scale, 3) };
+            let dot = RECT { left: x - d / 2, top: y - d / 2, right: x - d / 2 + d, bottom: y - d / 2 + d };
+            ellipse_fill(hdc, &dot, if lit { p.accent } else { p.line }, if lit { p.accent } else { p.line }, 1);
+        }
     }
 
     // Logo tengah, tanpa tagline (keputusan user).

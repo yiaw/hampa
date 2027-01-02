@@ -1,7 +1,7 @@
 # Hampa documentation
 
 Detail moved out of the README so the front page stays short. This
-describes the current `main` branch and the v0.19.56 release.
+describes the current `main` branch and the v0.19.57 release.
 
 ## Install detail
 
@@ -145,7 +145,8 @@ current. The toolbar meter shows the live number on your machine.
   under a strong theme-tinted layer so text stays readable. A missing or
   unreadable wallpaper falls back to the sky. Void is the empty
   one: near-black shell, a procedural tilted galaxy on the home
-  page, minimal stars, no sun, and no clock-tinted sky. The six home shortcuts
+  page, minimal stars, no sun, no crescent or RAM ring, and no
+  clock-tinted sky. The six home shortcuts
   (YouTube, Google, GitHub, Wikipedia, DuckDuckGo, Instagram) show
   each site's real icon, bundled in the executable so the home page
   needs no network; a letter marker remains the fallback.
