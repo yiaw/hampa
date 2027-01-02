@@ -530,10 +530,17 @@ struct Shared {
     /// tiap paint/hover.
     paint_cache: std::cell::Cell<(isize, isize, i32, i32)>,
     /// Cache wallpaper terdecode: (path, ukuran berkas,
-    /// bitmap GDI+ sebagai isize). Didecode sekali,
-    /// dibuang saat path/ukuran berubah; gagal decode
-    /// disimpan sebagai 0 supaya tidak dicoba tiap paint.
-    wallpaper_cache: RefCell<Option<(String, u64, isize)>>,
+    /// mtime nanodetik, bitmap GDI+ sebagai isize).
+    /// Didecode sekali (downscale, milik sendiri),
+    /// dibuang saat path/ukuran/mtime berubah, saat
+    /// wallpaper dikosongkan, dan saat beranda tidak
+    /// tampil; gagal decode disimpan sebagai 0 supaya
+    /// tidak dicoba tiap paint.
+    wallpaper_cache: RefCell<Option<(String, u64, i128, isize)>>,
+    /// Cache ikon pintasan terdecode (bitmap GDI+ per
+    /// SHORTCUTS, 0 = gagal, huruf fallback). Didecode
+    /// sekali dari byte bundel, hidup selama proses.
+    shortcut_icon_cache: RefCell<Option<Vec<isize>>>,
 }
 
 /// Id timer toast; WM_TIMER lain diteruskan ke proc lama.
@@ -794,13 +801,18 @@ fn tab_strip(w: i32, n: usize, active: usize, scale: f64) -> TabStrip {
     }
 }
 
-const SHORTCUTS: &[(&str, &str, &str)] = &[
-    ("YouTube", "https://youtube.com", "Y"),
-    ("Google", "https://google.com", "G"),
-    ("GitHub", "https://github.com", "Gh"),
-    ("Wikipedia", "https://id.wikipedia.org", "W"),
-    ("DuckDuckGo", "https://duckduckgo.com", "D"),
-    ("Instagram", "https://instagram.com", "Ig"),
+/// Pintasan beranda tetap: nama, alamat, huruf fallback,
+/// dan favicon asli situs yang dibundel di exe (total
+/// ~6,6 KB). Dibundel, bukan diunduh: beranda tampil
+/// utuh seketika dan offline, nol jaringan, nol cache
+/// disk yang bisa basi. Decode gagal jatuh ke huruf.
+const SHORTCUTS: &[(&str, &str, &str, &[u8])] = &[
+    ("YouTube", "https://youtube.com", "Y", include_bytes!("../assets/icons/youtube.png")),
+    ("Google", "https://google.com", "G", include_bytes!("../assets/icons/google.png")),
+    ("GitHub", "https://github.com", "Gh", include_bytes!("../assets/icons/github.png")),
+    ("Wikipedia", "https://id.wikipedia.org", "W", include_bytes!("../assets/icons/wikipedia.png")),
+    ("DuckDuckGo", "https://duckduckgo.com", "D", include_bytes!("../assets/icons/duckduckgo.png")),
+    ("Instagram", "https://instagram.com", "Ig", include_bytes!("../assets/icons/instagram.png")),
 ];
 
 /// Rect search pill beranda: kliknya memfokuskan kolom
@@ -1341,6 +1353,11 @@ unsafe fn paint(hwnd: HWND, sh: &Shared) {
             paint_panel(mem, w, h, sh, &p);
         } else if snap.home_active {
             paint_home(mem, w, h, sh, &p);
+        } else {
+            // Beranda tidak tampil: bitmap wallpaper
+            // tidak menahan RAM selama browsing; kembali
+            // ke beranda decode ulang sekali.
+            evict_wallpaper_cache(sh);
         }
     }
 
@@ -1390,6 +1407,128 @@ unsafe fn paint(hwnd: HWND, sh: &Shared) {
     EndPaint(hwnd, &ps);
 }
 
+/// GDI+ dimulai sekali per proses.
+unsafe fn ensure_gdiplus() {
+    use windows_sys::Win32::Graphics::GdiPlus::*;
+    static GDIPLUS: std::sync::Once = std::sync::Once::new();
+    GDIPLUS.call_once(|| {
+        let input = GdiplusStartupInput { GdiplusVersion: 1, ..Default::default() };
+        let mut token = 0usize;
+        let _ = GdiplusStartup(&mut token, &input, std::ptr::null_mut());
+    });
+}
+
+/// Buang bitmap hasil decode_image_owned.
+pub unsafe fn dispose_image(ptr: isize) {
+    use windows_sys::Win32::Graphics::GdiPlus::*;
+    if ptr != 0 {
+        let _ = GdipDisposeImage(ptr as *mut GpImage);
+    }
+}
+
+/// Decode gambar dari byte memori jadi bitmap yang
+/// pikselnya milik sendiri: bitmap GDI+ dari stream
+/// menahan stream-nya dan decode-nya malas, jadi
+/// menyimpan bitmap itu sesudah stream mati adalah
+/// use-after-free. Di sini gambar digambar ulang penuh
+/// (decode dipaksa, berkas terpotong gagal di sini)
+/// ke bitmap baru berukuran cache
+/// (logic::wallpaper_cache_dims), lalu bitmap sumber
+/// dan stream dibuang sebelum kembali. Hasil
+/// (bitmap sebagai isize, lebar asli, tinggi asli);
+/// bitmap 0 berarti gagal/ditolak (dimensi di luar
+/// batas 8192 per sisi / 24 megapiksel ikut ditolak
+/// sebelum decode penuh). Pemanggil membuang bitmap
+/// dengan dispose_image.
+pub unsafe fn decode_image_owned(bytes: &[u8]) -> (isize, u32, u32) {
+    use windows_sys::Win32::Graphics::GdiPlus::*;
+    if bytes.is_empty() {
+        return (0, 0, 0);
+    }
+    ensure_gdiplus();
+    use windows::Win32::Foundation::HGLOBAL;
+    use windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
+    use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+    use windows_core::Interface;
+    let hglobal: HGLOBAL = match GlobalAlloc(GMEM_MOVEABLE, bytes.len()) {
+        std::result::Result::Ok(h) => h,
+        std::result::Result::Err(_) => return (0, 0, 0),
+    };
+    let dst = GlobalLock(hglobal);
+    if dst.is_null() {
+        let _ = windows::Win32::Foundation::GlobalFree(Some(hglobal));
+        return (0, 0, 0);
+    }
+    std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst as *mut u8, bytes.len());
+    let _ = GlobalUnlock(hglobal);
+    let stream = match CreateStreamOnHGlobal(hglobal, true) {
+        std::result::Result::Ok(stream) => stream,
+        std::result::Result::Err(_) => {
+            let _ = windows::Win32::Foundation::GlobalFree(Some(hglobal));
+            return (0, 0, 0);
+        }
+    };
+    let mut src: *mut GpBitmap = std::ptr::null_mut();
+    if GdipCreateBitmapFromStream(stream.as_raw(), &mut src) != Ok || src.is_null() {
+        return (0, 0, 0);
+    }
+    let (mut iw, mut ih) = (0u32, 0u32);
+    let dims_ok = GdipGetImageWidth(src as *mut GpImage, &mut iw) == Ok
+        && GdipGetImageHeight(src as *mut GpImage, &mut ih) == Ok
+        && iw > 0 && ih > 0 && iw <= 8192 && ih <= 8192
+        && (iw as u64) * (ih as u64) <= 24_000_000;
+    if !dims_ok {
+        let _ = GdipDisposeImage(src as *mut GpImage);
+        return (0, iw, ih);
+    }
+    let (cw, ch) = hampa::logic::wallpaper_cache_dims(iw, ih);
+    // PixelFormat32bppARGB; windows-sys tidak mengekspor
+    // konstantanya.
+    const PIXEL_FORMAT_32BPP_ARGB: i32 = 2498570;
+    let mut owned: *mut GpBitmap = std::ptr::null_mut();
+    let mut graphics: *mut GpGraphics = std::ptr::null_mut();
+    let drawn = GdipCreateBitmapFromScan0(
+        cw as i32, ch as i32, 0, PIXEL_FORMAT_32BPP_ARGB,
+        std::ptr::null(), &mut owned,
+    ) == Ok
+        && !owned.is_null()
+        && GdipGetImageGraphicsContext(owned as *mut GpImage, &mut graphics) == Ok
+        && !graphics.is_null()
+        && {
+            let _ = GdipSetInterpolationMode(
+                graphics, InterpolationModeHighQualityBicubic,
+            );
+            GdipDrawImageRectRect(
+                graphics, src as *mut GpImage,
+                0.0, 0.0, cw as f32, ch as f32,
+                0.0, 0.0, iw as f32, ih as f32,
+                UnitPixel, std::ptr::null(), 0, std::ptr::null_mut(),
+            ) == Ok
+        };
+    if !graphics.is_null() {
+        let _ = GdipDeleteGraphics(graphics);
+    }
+    // Sumber dan stream mati di sini; yang disimpan
+    // hanya bitmap milik sendiri di atas.
+    let _ = GdipDisposeImage(src as *mut GpImage);
+    drop(stream);
+    if drawn {
+        (owned as isize, iw, ih)
+    } else {
+        if !owned.is_null() {
+            let _ = GdipDisposeImage(owned as *mut GpImage);
+        }
+        (0, iw, ih)
+    }
+}
+
+/// Buang cache wallpaper terdecode bila ada.
+unsafe fn evict_wallpaper_cache(sh: &Shared) {
+    if let Some((_, _, _, old)) = sh.wallpaper_cache.borrow_mut().take() {
+        dispose_image(old);
+    }
+}
+
 /// Wallpaper beranda pilihan user: didecode sekali
 /// lewat GDI+ bawaan Windows lalu di-cache di Shared,
 /// digambar cover + lapisan warna tema supaya teks
@@ -1397,89 +1536,61 @@ unsafe fn paint(hwnd: HWND, sh: &Shared) {
 /// false, pemanggil jatuh ke langit prosedural.
 /// Nol crate gambar, nol proses baru.
 unsafe fn paint_wallpaper(hdc: HDC, w: i32, top: i32, h: i32, sh: &Shared, p: &Palette) -> bool {
+    use std::io::Read;
     use windows_sys::Win32::Graphics::GdiPlus::*;
     let path = sh.snap.wallpaper.clone();
-    let size = if path.is_empty() {
-        0
+    let meta = if path.is_empty() {
+        None
     } else {
-        std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0)
+        std::fs::metadata(&path).ok()
     };
+    let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+    // Kunci cache ikut mtime: berkas diganti dengan
+    // ukuran sama persis tetap terdecode ulang.
+    let mtime: i128 = meta
+        .as_ref()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos() as i128)
+        .unwrap_or(0);
     if path.is_empty() || size == 0 || size > 12 * 1024 * 1024 {
         // Buang cache juga di jalur ini: bitmap lama
         // tidak boleh menahan apa pun sesudah wallpaper
         // dikosongkan atau berkasnya hilang.
-        if let Some((_, _, old)) = sh.wallpaper_cache.borrow_mut().take() {
-            if old != 0 {
-                let _ = GdipDisposeImage(old as *mut GpImage);
-            }
-        }
+        evict_wallpaper_cache(sh);
         return false;
     }
     let mut cache = sh.wallpaper_cache.borrow_mut();
-    let stale = !matches!(&*cache, Some((cp, cs, _)) if *cp == path && *cs == size);
+    let stale = !matches!(
+        &*cache,
+        Some((cp, cs, cm, _)) if *cp == path && *cs == size && *cm == mtime
+    );
     if stale {
-        if let Some((_, _, old)) = cache.take() {
-            if old != 0 {
-                let _ = GdipDisposeImage(old as *mut GpImage);
-            }
+        if let Some((_, _, _, old)) = cache.take() {
+            dispose_image(old);
         }
-        static GDIPLUS: std::sync::Once = std::sync::Once::new();
-        GDIPLUS.call_once(|| {
-            let input = GdiplusStartupInput { GdiplusVersion: 1, ..Default::default() };
-            let mut token = 0usize;
-            let _ = GdiplusStartup(&mut token, &input, std::ptr::null_mut());
-        });
-        // Decode dari salinan memori, bukan dari berkas:
-        // bitmap dari berkas mengunci berkasnya selama
-        // hidup, sehingga ganti/hapus wallpaper macet
-        // sampai aplikasi ditutup.
-        let bytes = std::fs::read(&path).unwrap_or_default();
-        let mut bitmap: *mut GpBitmap = std::ptr::null_mut();
-        let ok = !bytes.is_empty() && {
-            use windows::Win32::Foundation::HGLOBAL;
-            use windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
-            use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
-            use windows_core::Interface;
-            let hglobal: HGLOBAL = match GlobalAlloc(GMEM_MOVEABLE, bytes.len()) {
-                std::result::Result::Ok(h) => h,
-                std::result::Result::Err(_) => return false,
-            };
-            let dst = GlobalLock(hglobal);
-            if dst.is_null() {
-                return false;
-            }
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst as *mut u8, bytes.len());
-            let _ = GlobalUnlock(hglobal);
-            match CreateStreamOnHGlobal(hglobal, true) {
-                std::result::Result::Ok(stream) => {
-                    GdipCreateBitmapFromStream(stream.as_raw(), &mut bitmap) == Ok
-                        && !bitmap.is_null()
-                }
-                std::result::Result::Err(_) => {
-                    let _ = windows::Win32::Foundation::GlobalFree(Some(hglobal));
-                    false
-                }
-            }
-        };
-        let ptr = if ok {
-            let (mut iw, mut ih) = (0u32, 0u32);
-            let dims_ok = GdipGetImageWidth(bitmap as *mut GpImage, &mut iw) == Ok
-                && GdipGetImageHeight(bitmap as *mut GpImage, &mut ih) == Ok
-                && iw > 0 && ih > 0 && iw <= 8192 && ih <= 8192
-                && (iw as u64) * (ih as u64) <= 24_000_000;
-            if dims_ok {
-                bitmap as isize
-            } else {
-                let _ = GdipDisposeImage(bitmap as *mut GpImage);
-                0
-            }
-        } else {
+        // Baca dibatasi ukuran maksimum + 1 (berkas bisa
+        // tumbuh sesudah metadata), format dicek magic
+        // bytes, decode jadi bitmap milik sendiri yang
+        // sudah downscale: stream tidak pernah ditahan.
+        let bytes = std::fs::File::open(&path)
+            .and_then(|f| {
+                let mut buf = Vec::with_capacity(size as usize);
+                f.take(12 * 1024 * 1024 + 1).read_to_end(&mut buf)?;
+                std::result::Result::Ok(buf)
+            })
+            .unwrap_or_default();
+        let ptr = if bytes.len() > 12 * 1024 * 1024
+            || hampa::logic::wallpaper_format_from_magic(&bytes).is_none()
+        {
             0
+        } else {
+            decode_image_owned(&bytes).0
         };
-        *cache = Some((path, size, ptr));
+        *cache = Some((path, size, mtime, ptr));
     }
     let bitmap = match &*cache {
-        Some((_, _, ptr)) if *ptr != 0 => *ptr as *mut GpBitmap,
+        Some((_, _, _, ptr)) if *ptr != 0 => *ptr as *mut GpBitmap,
         _ => return false,
     };
     let (mut iw, mut ih) = (0u32, 0u32);
@@ -1520,6 +1631,117 @@ unsafe fn paint_wallpaper(hdc: HDC, w: i32, top: i32, h: i32, sh: &Shared, p: &P
     drawn
 }
 
+/// Bitmap ikon pintasan ke-i dari cache; decode sekali
+/// dari byte bundel pada paint beranda pertama.
+unsafe fn shortcut_icon(sh: &Shared, i: usize) -> isize {
+    let mut cache = sh.shortcut_icon_cache.borrow_mut();
+    if cache.is_none() {
+        *cache = Some(
+            SHORTCUTS
+                .iter()
+                .map(|(_, _, _, png)| decode_image_owned(png).0)
+                .collect(),
+        );
+    }
+    cache.as_ref().and_then(|v| v.get(i).copied()).unwrap_or(0)
+}
+
+/// Gambar ikon pintasan di tengah lingkaran. false bila
+/// bitmap tidak ada/gagal, pemanggil menggambar huruf.
+unsafe fn draw_shortcut_icon(hdc: HDC, circ: &RECT, ptr: isize) -> bool {
+    use windows_sys::Win32::Graphics::GdiPlus::*;
+    if ptr == 0 {
+        return false;
+    }
+    let bitmap = ptr as *mut GpBitmap;
+    let (mut iw, mut ih) = (0u32, 0u32);
+    if GdipGetImageWidth(bitmap as *mut GpImage, &mut iw) != Ok
+        || GdipGetImageHeight(bitmap as *mut GpImage, &mut ih) != Ok
+        || iw == 0 || ih == 0
+    {
+        return false;
+    }
+    let mut graphics: *mut GpGraphics = std::ptr::null_mut();
+    if GdipCreateFromHDC(hdc, &mut graphics) != Ok || graphics.is_null() {
+        return false;
+    }
+    let _ = GdipSetInterpolationMode(graphics, InterpolationModeHighQualityBicubic);
+    // Ikon ~60% diameter lingkaran, rasio asli dipertahankan.
+    let d = (circ.right - circ.left) as f32;
+    let side = d * 0.60;
+    let (dw, dh) = if iw >= ih {
+        (side, side * ih as f32 / iw as f32)
+    } else {
+        (side * iw as f32 / ih as f32, side)
+    };
+    let cx = (circ.left + circ.right) as f32 / 2.0;
+    let cy = (circ.top + circ.bottom) as f32 / 2.0;
+    let drawn = GdipDrawImageRectRect(
+        graphics, bitmap as *mut GpImage,
+        cx - dw / 2.0, cy - dh / 2.0, dw, dh,
+        0.0, 0.0, iw as f32, ih as f32,
+        UnitPixel, std::ptr::null(), 0, std::ptr::null_mut(),
+    ) == Ok;
+    let _ = GdipDeleteGraphics(graphics);
+    drawn
+}
+
+/// Galaksi prosedural tema Void: cakram pipih miring
+/// bercahaya di void hitam, digambar elips GDI+ berlapis
+/// alfa (inti putih terang, lengan biru pudar, jalur debu
+/// gelap di bawah inti). Seirama referensi user, digambar
+/// ulang kode, nol aset gambar, nol matahari.
+unsafe fn paint_void_galaxy(hdc: HDC, w: i32, top: i32, hh: i32) {
+    use windows_sys::Win32::Graphics::GdiPlus::*;
+    // Pastikan GDI+ hidup walau wallpaper tidak pernah dipakai.
+    ensure_gdiplus();
+    let mut graphics: *mut GpGraphics = std::ptr::null_mut();
+    if GdipCreateFromHDC(hdc, &mut graphics) != Ok || graphics.is_null() {
+        return;
+    }
+    let _ = GdipSetSmoothingMode(graphics, SmoothingModeAntiAlias);
+    let cx = w as f32 / 2.0;
+    let cy = top as f32 + hh as f32 * 0.40;
+    let _ = GdipTranslateWorldTransform(graphics, cx, cy, MatrixOrderPrepend);
+    let _ = GdipRotateWorldTransform(graphics, -8.0, MatrixOrderPrepend);
+    let gw = w as f32 * 0.80;
+    let gh = (hh as f32 * 0.22).max(40.0);
+    let fill_ellipse = |x: f32, y: f32, ew: f32, eh: f32, argb: u32| {
+        let mut brush: *mut GpSolidFill = std::ptr::null_mut();
+        if GdipCreateSolidFill(argb, &mut brush) == Ok && !brush.is_null() {
+            let _ = GdipFillEllipse(graphics, brush as *mut GpBrush, x, y, ew, eh);
+            let _ = GdipDeleteBrush(brush as *mut GpBrush);
+        }
+    };
+    // Pijar luar ke inti: lapisan menyusut, alfa naik,
+    // warna biru pudar ke putih.
+    for i in 0..28 {
+        let t = i as f32 / 27.0;
+        let ew = gw * (1.0 - t * 0.86);
+        let eh = gh * (1.0 - t * 0.80);
+        let alpha = (6.0 + t * t * 90.0) as u32;
+        let (r, g, b) = (
+            (120.0 + t * 135.0) as u32,
+            (140.0 + t * 115.0) as u32,
+            255u32,
+        );
+        fill_ellipse(-ew / 2.0, -eh / 2.0, ew, eh, (alpha << 24) | (r << 16) | (g << 8) | b);
+    }
+    // Inti terang padat.
+    fill_ellipse(-gw * 0.13, -gh * 0.20, gw * 0.26, gh * 0.40, (235u32 << 24) | 0xF4F7FF);
+    fill_ellipse(-gw * 0.07, -gh * 0.12, gw * 0.14, gh * 0.24, (255u32 << 24) | 0xFFFFFF);
+    // Jalur debu gelap memotong bawah inti, ciri galaksi
+    // pipih dilihat dari samping.
+    for i in 0..10 {
+        let t = i as f32 / 9.0;
+        let ew = gw * (0.92 - t * 0.30);
+        let eh = gh * (0.16 - t * 0.08);
+        let alpha = (28.0 + t * 70.0) as u32;
+        fill_ellipse(-ew / 2.0, gh * 0.06, ew, eh, (alpha << 24) | 0x05070F);
+    }
+    let _ = GdipDeleteGraphics(graphics);
+}
+
 /// Beranda hidup Hampa: langit tema yang bereaksi jam
 /// lokal dan RAM terukur (logic::home_scene). Bintang
 /// memudar saat RAM penuh, pijar horizon naik, cincin
@@ -1539,6 +1761,9 @@ unsafe fn paint_home(hdc: HDC, w: i32, h: i32, sh: &Shared, p: &Palette) {
     let mut lt: windows_sys::Win32::Foundation::SYSTEMTIME = std::mem::zeroed();
     GetLocalTime(&mut lt);
     let scene = home_scene(lt.wHour, lt.wMinute, snap.ram_mb, snap.ram_limit_mb);
+    // Void: hitam pekat kosong, langit tidak berubah jam,
+    // tidak ada matahari, tidak ada horizon.
+    let void = snap.theme == "void";
     let has_wallpaper = paint_wallpaper(hdc, w, top, h, sh, p);
     if !has_wallpaper {
         // Langit: gradasi tema ditint fase jam. Tint
@@ -1550,9 +1775,9 @@ unsafe fn paint_home(hdc: HDC, w: i32, h: i32, sh: &Shared, p: &Palette) {
             "siang" => (170, 215, 255),
             _ => tp.sky_top,
         };
-        let tint = if snap.dark { 220 } else { 140 };
-        let sky_top = mix_rgb(tp.sky_top, phase_tint, if scene.phase == "malam" { 0 } else { tint });
-        let sky_bottom = mix_rgb(tp.sky_bottom, phase_tint, if scene.phase == "malam" { 0 } else { tint + 120 });
+        let tint = if void { 0 } else if snap.dark { 220 } else { 140 };
+        let sky_top = mix_rgb(tp.sky_top, phase_tint, if scene.phase == "malam" || void { 0 } else { tint });
+        let sky_bottom = mix_rgb(tp.sky_bottom, phase_tint, if scene.phase == "malam" || void { 0 } else { tint + 120 });
         let bands: i32 = 28;
         for i in 0..bands {
             let t = (i * 1000 / (bands - 1)) as u16;
@@ -1568,8 +1793,8 @@ unsafe fn paint_home(hdc: HDC, w: i32, h: i32, sh: &Shared, p: &Palette) {
         // Bintang deterministik: jumlah + terang mengikuti
         // star_permille (fase jam dan RAM). Tema terang
         // tetap dapat bintang redup di fajar/senja.
-        let star_total = 170u32 * scene.star_permille as u32 / 1000;
-        let milky_total = 340u32 * scene.star_permille as u32 / 1000;
+        let star_total = if void { 46 } else { 170u32 * scene.star_permille as u32 / 1000 };
+        let milky_total = if void { 0 } else { 340u32 * scene.star_permille as u32 / 1000 };
         let star_target = if snap.dark { tp.fg } else { (255, 255, 255) };
         let star_color = mix_rgb(sky_bottom, star_target, 350 + scene.star_permille * 3 / 5);
         let milky_color = mix_rgb(sky_bottom, tp.accent, 200 + scene.star_permille / 3);
@@ -1601,7 +1826,10 @@ unsafe fn paint_home(hdc: HDC, w: i32, h: i32, sh: &Shared, p: &Palette) {
         // Matahari mengikuti jam di fajar/siang/senja.
         // Malam tidak ada bulan penuh kedua: sabit logo
         // adalah bulannya, langit malam cukup bintang.
-        if scene.phase != "malam" {
+        if void {
+            paint_void_galaxy(hdc, w, top, hh);
+        }
+        if !void && scene.phase != "malam" {
             let cx = w * scene.celestial_x_permille as i32 / 1000;
             let cy = top + hh * scene.celestial_y_permille as i32 / 1000;
             let cr = s(scale, 26);
@@ -1616,12 +1844,15 @@ unsafe fn paint_home(hdc: HDC, w: i32, h: i32, sh: &Shared, p: &Palette) {
             }
             ellipse_fill(hdc, &body, rgb(255, 214, 120), rgb(255, 190, 90), 1);
         }
+        if !void {
         // Pijar horizon: pita aksen di atas horizon yang
         // tingginya naik mengikuti porsi RAM.
         let glow_h = s(scale, 6) + (hh / 6) * scene.horizon_glow_permille as i32 / 1000;
         let glow_bands: i32 = 8;
         for i in 0..glow_bands {
-            let t = (i * 1000 / glow_bands) as u16;
+            // Pijar paling kuat di pita terbawah dekat
+            // horizon, memudar ke atas.
+            let t = ((glow_bands - 1 - i) * 1000 / glow_bands) as u16;
             let c = mix_rgb(tp.accent, sky_bottom, 250 + t * 3 / 4);
             let r = RECT {
                 left: 0,
@@ -1641,6 +1872,7 @@ unsafe fn paint_home(hdc: HDC, w: i32, h: i32, sh: &Shared, p: &Palette) {
             bottom: h + s(scale, 300),
         };
         ellipse_fill(hdc, &horizon, rgb(tp.horizon.0, tp.horizon.1, tp.horizon.2), p.accent, s(scale, 2));
+        }
     }
 
     // Bulan sabit kecil di atas logo + cincin RAM:
@@ -1686,9 +1918,9 @@ unsafe fn paint_home(hdc: HDC, w: i32, h: i32, sh: &Shared, p: &Palette) {
             "siang" => (170, 215, 255),
             _ => tp.sky_top,
         };
-        let tint = if scene.phase == "malam" { 0 } else if snap.dark { 220 } else { 140 };
+        let tint = if void || scene.phase == "malam" { 0 } else if snap.dark { 220 } else { 140 };
         let sky_top = mix_rgb(tp.sky_top, phase_tint, tint);
-        let sky_bottom = mix_rgb(tp.sky_bottom, phase_tint, if scene.phase == "malam" { 0 } else { tint + 120 });
+        let sky_bottom = mix_rgb(tp.sky_bottom, phase_tint, if scene.phase == "malam" || void { 0 } else { tint + 120 });
         let bite_rgb = mix_rgb(sky_top, sky_bottom, frac);
         let bite_c = rgb(bite_rgb.0, bite_rgb.1, bite_rgb.2);
         ellipse_fill(hdc, &bite, bite_c, bite_c, 1);
@@ -1706,20 +1938,11 @@ unsafe fn paint_home(hdc: HDC, w: i32, h: i32, sh: &Shared, p: &Palette) {
         ellipse_fill(hdc, &dot, if lit { p.accent } else { p.line }, if lit { p.accent } else { p.line }, 1);
     }
 
-    // Logo + tagline tengah.
+    // Logo tengah, tanpa tagline (keputusan user).
     SelectObject(hdc, sh.font_logo as _);
     let logo_r = RECT { left: 0, top: logo_top, right: w, bottom: logo_top + s(scale, 72) };
     text(hdc, &logo_r, "Hampa", p.fg, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
     SelectObject(hdc, sh.font as _);
-    let tag = if snap.lang_en {
-        "A lightweight browser that stays out of your way."
-    } else {
-        "Browser ringan yang tidak mengganggu."
-    };
-    let tag_r = RECT { left: 0, top: logo_top + s(scale, 74), right: w, bottom: logo_top + s(scale, 100) };
-    if tag_r.bottom <= search_rect(w, h, scale).top - s(scale, 4) {
-        text(hdc, &tag_r, tag, p.fg, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
-    }
 
     // Search pill: kaca pembesar prosedural + placeholder.
     let sr = search_rect(w, h, scale);
@@ -1756,7 +1979,7 @@ unsafe fn paint_home(hdc: HDC, w: i32, h: i32, sh: &Shared, p: &Palette) {
 
     // Shortcut bulat sebaris + label.
     let rects = shortcut_rects(w, h, scale);
-    for ((name, _, icon), r) in SHORTCUTS.iter().zip(rects.iter()) {
+    for (i, ((name, _, icon, _), r)) in SHORTCUTS.iter().zip(rects.iter()).enumerate() {
         let hovered = in_rect(r, sh.hover.0, sh.hover.1);
         let d = s(scale, 56).min((r.right - r.left - s(scale, 12)).max(s(scale, 36)));
         let circ = RECT {
@@ -1765,16 +1988,20 @@ unsafe fn paint_home(hdc: HDC, w: i32, h: i32, sh: &Shared, p: &Palette) {
             right: (r.left + r.right) / 2 + d / 2,
             bottom: r.top + d,
         };
+        // Lingkaran putih selalu: ikon asli (GitHub hitam,
+        // Wikipedia hitam) tetap kontras di tema gelap.
         ellipse_fill(
             hdc,
             &circ,
-            if hovered { p.field } else { p.bg2 },
+            rgb(255, 255, 255),
             if hovered { p.accent } else { p.line },
             if hovered { 2 } else { 1 },
         );
-        SelectObject(hdc, sh.font_reader as _);
-        text(hdc, &circ, icon, p.accent, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
-        SelectObject(hdc, sh.font as _);
+        if !draw_shortcut_icon(hdc, &circ, shortcut_icon(sh, i)) {
+            SelectObject(hdc, sh.font_reader as _);
+            text(hdc, &circ, icon, p.accent, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
+            SelectObject(hdc, sh.font as _);
+        }
         let nr = RECT { left: r.left, top: circ.bottom + s(scale, 6), right: r.right, bottom: r.bottom };
         text(hdc, &nr, name, p.fg, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_END_ELLIPSIS);
     }
@@ -3079,16 +3306,60 @@ unsafe fn show_menu(hwnd: HWND, x: i32, y: i32, lang_en: bool, close_others: usi
         AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, wide(&head).as_ptr());
         AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
     }
-    for (label, _, id, enabled) in &items {
-        // Pemisah kelompok: pustaka, halaman, salin, cetak,
-        // ekstensi/pengaturan. Menu 44 item tanpa kelompok
-        // wajib gulir di 1080p.
-        if matches!(*id, 3 | 6 | 26 | 10 | 15) {
-            AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+    // Menu utama ringkas berkelompok submenu: daftar
+    // datar 44+ item wajib gulir dan tidak enak dilihat.
+    // Aksi/id tidak berubah, hanya susunan tampilnya.
+    // Item terlipat toolbar (216-218) dan aksi tab baru
+    // tetap di permukaan, sisanya masuk kelompok logis.
+    let append = |parent: HMENU, label: &str, id: u32, enabled: bool| {
+        let flags = if enabled { MF_STRING } else { MF_STRING | MF_GRAYED };
+        AppendMenuW(parent, flags, id as usize, wide(label).as_ptr());
+    };
+    let by_id = |want: u32| items.iter().find(|(_, _, id, _)| *id == want);
+    let append_id = |parent: HMENU, want: u32| {
+        if let Some((label, _, id, enabled)) = by_id(want) {
+            append(parent, label, *id, *enabled);
         }
-        let flags = if *enabled { MF_STRING } else { MF_STRING | MF_GRAYED };
-        AppendMenuW(menu, flags, *id as usize, wide(label).as_ptr());
+    };
+    let submenu = |label: &str, ids: &[u32]| {
+        let sub = CreatePopupMenu();
+        for want in ids {
+            append_id(sub, *want);
+        }
+        AppendMenuW(menu, MF_STRING | MF_POPUP, sub as usize, wide(label).as_ptr());
+    };
+    for want in [216, 217, 218, 219, 2, 1, 14, 209] {
+        append_id(menu, want);
     }
+    AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+    // Submenu Tab termasuk item grup dinamis (id >= 31).
+    {
+        let sub = CreatePopupMenu();
+        for want in [208, 215, 30, 17, 27, 28, 21, 22, 11, 18, 19] {
+            append_id(sub, want);
+        }
+        let group: Vec<_> = items.iter().filter(|(_, _, id, _)| *id >= 31 && *id < 200).collect();
+        if !group.is_empty() {
+            AppendMenuW(sub, MF_SEPARATOR, 0, std::ptr::null());
+            for (label, _, id, enabled) in group {
+                append(sub, label, *id, *enabled);
+            }
+        }
+        AppendMenuW(menu, MF_STRING | MF_POPUP, sub as usize,
+            wide(if lang_en { "Tab" } else { "Tab" }).as_ptr());
+    }
+    submenu(if lang_en { "Library" } else { "Pustaka" }, &[3, 16, 4, 5, 205, 204]);
+    submenu(if lang_en { "Page" } else { "Halaman" },
+        &[6, 7, 8, 9, 23, 24, 25, 200, 201, 13, 20, 29]);
+    submenu(if lang_en { "Copy && share" } else { "Salin && bagikan" },
+        &[26, 210, 211, 212, 213, 214]);
+    submenu(if lang_en { "Print && save" } else { "Cetak && simpan" }, &[10, 206, 207]);
+    AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+    append_id(menu, 202);
+    append_id(menu, 203);
+    AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+    append_id(menu, 15);
+    append_id(menu, 12);
     let mut pt = windows_sys::Win32::Foundation::POINT { x, y };
     ClientToScreen(hwnd, &mut pt);
     let cmd = TrackPopupMenu(
@@ -3400,7 +3671,7 @@ unsafe fn on_click(hwnd: HWND, x: i32, y: i32) {
     }
     if snap.home_active {
         let rects = shortcut_rects(w, h, scale);
-        for ((_, url, _), r) in SHORTCUTS.iter().zip(rects.iter()) {
+        for ((_, url, _, _), r) in SHORTCUTS.iter().zip(rects.iter()) {
             if in_rect(r, x, y) {
                 push_action(Action::Navigate(url.to_string()));
                 return;
@@ -4491,6 +4762,7 @@ pub fn install(hwnd_isize: isize, scale: f64, wake: Box<dyn Fn()>) {
                 toast: None,
                 paint_cache: std::cell::Cell::new((0, 0, 0, 0)),
                 wallpaper_cache: RefCell::new(None),
+                shortcut_icon_cache: RefCell::new(None),
             });
         });
         SetFocus(edit);

@@ -1,7 +1,7 @@
 # Hampa documentation
 
 Detail moved out of the README so the front page stays short. This
-describes the current `main` branch and the v0.19.53 release.
+describes the current `main` branch and the v0.19.54 release.
 
 ## Install detail
 
@@ -23,31 +23,26 @@ cargo xwin build --release --target x86_64-pc-windows-msvc
 ## Why it stays light
 
 - **Native shell, lazy engine.** The home page and interface run with
-  no web-engine process. One shared engine environment serves normal
-  and private tabs and is created on the first site, not at startup.
+  no web-engine process. Normal and private tabs use separate
+  engine environments (disposable tabs get their own folder), each
+  created lazily on the first site of its kind, not at startup.
 - **Sleeping tabs.** Background tabs are suspended, then put to sleep
   after the configured idle time (default 10 minutes): the renderer
-  is shut down and only the URL and title are kept. At most 3 tabs
-  stay awake; under memory pressure the least recently used
+  is shut down and only the URL and title are kept. The target is
+  at most 3 clean tabs awake (active plus two most recent); busy
+  tabs (unsaved form, playing media), the picture-in-picture tab,
+  and tabs only briefly in the background are exempt, so more can
+  stay awake. Under memory pressure the least recently used
   background tab sleeps first. Clicking a tab wakes it at its
   previous scroll position.
 - **Honest RAM meter.** The toolbar shows the private memory of
   Hampa's own process tree only. Clicking the meter sleeps the other
   tabs.
 
-Measured on 26 December 2026 (v0.3.0, private memory of the process
-tree; home page plus Wikipedia, GitHub, and Mozilla tabs clicked
-awake in turn):
-
-| Session | Memory | Processes |
-| --- | ---: | ---: |
-| Home page only | 2.7 MB | 1 |
-| Three sites clicked awake | 267 MB | 7 |
-| Same tabs after 30 s idle | 131 MB | 6 |
-
-These numbers are from v0.3.0 and have not been re-measured as a
-benchmark for the current release. Treat them as evidence of the
-design, not a current benchmark.
+No current RAM benchmark is claimed: the last measurement was on
+v0.3.0 (26 December 2026) and the browser has changed a lot since,
+so those numbers were removed instead of being repeated as if
+current. The toolbar meter shows the live number on your machine.
 
 ## Features
 
@@ -104,9 +99,12 @@ design, not a current benchmark.
   exception keeps working until the tab leaves that host.
   Affiliate and cashback click-through links can need such
   an exception. Interception filters are WebView2 glob
-  patterns covering scheme, non-default port, and
+  patterns covering scheme, non-default port, userinfo, and
   trailing-dot host variants, with the exact host rechecked
-  before anything is blocked; whether the host raises the
+  before anything is blocked. On current WebView2 runtimes the
+  filters are registered for all request sources, so cross-origin
+  iframes and workers are covered too; older runtimes fall back to
+  the document-only filter. Whether the host raises the
   interception event for WebSocket handshakes is not yet
   verified on real Windows hardware.
 - Popup and popunder defense: popups not initiated by the user and
@@ -133,7 +131,7 @@ design, not a current benchmark.
   it. Download file names are sanitized for Windows.
 - Unpacked-folder extensions (normal tabs only), search engine
   choice, DNS-over-HTTPS setting, Indonesian and English UI.
-- Six themes (Night, Pure black, Dusk, Forest, Light, Paper) color
+- Seven themes (Night, Void, Pure black, Dusk, Forest, Light, Paper) color
   the whole shell: tab strip, toolbar, address bar, panels, and the
   home page. The home sky is alive: its phase follows the local
   clock (dawn, day, dusk, night), the sun crosses with the hour
@@ -145,7 +143,12 @@ design, not a current benchmark.
   before it is saved) can replace the sky;
   it is copied into the profile folder, decoded once, and shown
   under a strong theme-tinted layer so text stays readable. A missing or
-  unreadable wallpaper falls back to the sky.
+  unreadable wallpaper falls back to the sky. Void is the empty
+  one: near-black shell, a procedural tilted galaxy on the home
+  page, minimal stars, no sun, and no clock-tinted sky. The six home shortcuts
+  (YouTube, Google, GitHub, Wikipedia, DuckDuckGo, Instagram) show
+  each site's real icon, bundled in the executable so the home page
+  needs no network; a letter marker remains the fallback.
 - Address-bar hygiene: embedded passwords are never shown on reading
   surfaces or copied, deceptive user names get a persistent real-host
   marker, and internationalized hosts are stored as canonical

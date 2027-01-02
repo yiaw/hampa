@@ -48,9 +48,11 @@ cargo build --release
   wake at the previous scroll position.
 - Honest RAM meter. The toolbar shows the private memory of Hampa's
   own process tree.
-- A living home sky. Six themes color the whole window; the home
-  sky reacts to the local clock and measured RAM, and you can set
-  your own wallpaper image instead.
+- A living home sky. Seven themes color the shell around pages; the home
+  sky reacts to the local clock and measured RAM (Void stays a
+  black galaxy with no sun), and you can set
+  your own wallpaper image instead. Home shortcuts show each
+  site's real icon, bundled in the executable, no network needed.
 
 ## Features
 

@@ -4171,21 +4171,28 @@ pub fn toast_duration_ms(text_chars: usize) -> u32 {
 /// Pola filter WebResourceRequested per domain
 /// terblokir. Filter WebView2 adalah glob atas URI utuh
 /// yang sudah dinormalkan (`*` cocok nol/lebih karakter
-/// lintas bagian URI, dokumentasi Microsoft), jadi dua
-/// pola per domain mencakup semua skema (http/https/
-/// ws/wss), port bukan bawaan, dan host bertitik ekor:
-/// `*://{domain}*` dan `*://*.{domain}*`. Pola ini
+/// lintas bagian URI, dokumentasi Microsoft), jadi pola
+/// per domain mencakup semua skema (http/https/
+/// ws/wss), port bukan bawaan, host bertitik ekor, dan
+/// userinfo (`https://x@domain/` tidak boleh lolos
+/// hanya karena ada `@` sebelum host):
+/// `*://{domain}*` dan `*://*.{domain}*` per domain,
+/// ditambah satu pola userinfo umum `*://*@*` (bukan
+/// dua pola per domain: handler memeriksa host persis,
+/// jadi satu pola cukup dan jumlah filter tidak
+/// berlipat). Pola ini
 /// sengaja boleh kelebihan cocok (mis.
 /// doubleclick.net.evil.com atau teks domain di query
 /// ikut masuk handler); keputusan blokir tetap
 /// pemeriksaan host persis di handler
 /// (should_block_subresource), bukan pola ini.
 pub fn adblock_filters() -> Vec<String> {
-    let mut out = Vec::with_capacity(BLOCKED_DOMAINS.len() * 2);
+    let mut out = Vec::with_capacity(BLOCKED_DOMAINS.len() * 2 + 1);
     for d in BLOCKED_DOMAINS {
         out.push(format!("*://{d}*"));
         out.push(format!("*://*.{d}*"));
     }
+    out.push("*://*@*".to_string());
     out
 }
 
@@ -4475,18 +4482,30 @@ pub fn adblock_site_label(
 }
 
 /// Toast sesudah toggle pengecualian adblock situs ini.
-/// excepted true: pengecualian baru tersimpan; false:
-/// pengecualian terhapus dan adblock aktif lagi buat
+/// excepted true: pengecualian baru tersimpan (entry =
+/// entri baru). false: entri paling spesifik terhapus;
+/// entry adalah entri lain yang masih mencakup situs
+/// ini sesudah penghapusan (pengecualian bersarang,
+/// mis. example.com di bawah sub.example.com) — bila
+/// masih ada, situs tetap dikecualikan dan toast wajib
+/// bilang begitu, bukan mengklaim adblock aktif lagi.
+/// Entry kosong berarti adblock aktif lagi buat
 /// permintaan berikutnya (isi yang sudah terblokir di
 /// halaman tampil baru ikut dimuat sesudah muat ulang).
 pub fn adblock_toggle_toast(en: bool, excepted: bool, entry: &str) -> String {
-    match (en, excepted) {
-        (true, true) => format!("Adblock exception saved for {entry}"),
-        (true, false) => {
+    match (en, excepted, entry.is_empty()) {
+        (true, true, _) => format!("Adblock exception saved for {entry}"),
+        (true, false, false) => format!(
+            "Adblock exception removed; this site is still excepted via {entry}"
+        ),
+        (true, false, true) => {
             "Adblock exception removed; adblock is on again for this site".into()
         }
-        (false, true) => format!("Pengecualian adblock disimpan untuk {entry}"),
-        (false, false) => {
+        (false, true, _) => format!("Pengecualian adblock disimpan untuk {entry}"),
+        (false, false, false) => format!(
+            "Pengecualian adblock dihapus; situs ini tetap dikecualikan lewat {entry}"
+        ),
+        (false, false, true) => {
             "Pengecualian adblock dihapus; adblock aktif lagi di situs ini".into()
         }
     }
@@ -4625,6 +4644,19 @@ where
         .collect())
 }
 
+/// String settings yang toleran tipe: nilai bukan string
+/// (angka/objek/daftar hasil edit tangan) jadi string
+/// kosong buat field itu saja, bukan menggagalkan parse
+/// seluruh settings dan menjatuhkan semua pengaturan ke
+/// default. Dipakai field tema/wallpaper.
+fn de_string_or_empty<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let v = Box::<serde_json::value::RawValue>::deserialize(deserializer)?;
+    Ok(serde_json::from_str::<String>(v.get()).unwrap_or_default())
+}
+
 /// Baca settings.json dengan toleransi per entri: token NaN /
 /// Infinity / -Infinity di luar string (bukan JSON sah, tapi bisa
 /// muncul dari edit tangan atau penulis lain) diganti null dulu
@@ -4718,17 +4750,20 @@ fn nullify_nonfinite_tokens(text: &str) -> String {
 pub const ACCENT_DARK: &str = "#57c8ff";
 pub const ACCENT_LIGHT: &str = "#0b6fa8";
 
-/// Tema shell Hampa. Identitasnya langit kosong: enam
+/// Tema shell Hampa. Identitasnya langit kosong: tujuh
 /// suasana, bukan sekadar gelap/terang. Id stabil di
 /// settings.json; label boleh berubah tanpa migrasi.
-pub const THEMES: [&str; 6] = ["malam", "hitam", "senja", "hutan", "terang", "kertas"];
+/// Void: hitam pekat kosong bergalaksi prosedural,
+/// tanpa matahari dan tanpa langit berubah jam.
+pub const THEMES: [&str; 7] = ["malam", "void", "hitam", "senja", "hutan", "terang", "kertas"];
 
 pub fn theme_is_dark(id: &str) -> bool {
-    matches!(id, "malam" | "hitam" | "senja" | "hutan")
+    matches!(id, "malam" | "void" | "hitam" | "senja" | "hutan")
 }
 
 pub fn theme_label(id: &str, en: bool) -> &'static str {
     match (id, en) {
+        ("void", _) => "Void",
         ("hitam", false) => "Hitam pekat",
         ("hitam", true) => "Pure black",
         ("senja", false) => "Senja",
@@ -4771,6 +4806,12 @@ pub struct ThemePalette {
 
 pub fn theme_palette(id: &str) -> ThemePalette {
     match id {
+        "void" => ThemePalette {
+            bg: (2, 3, 8), bg2: (6, 8, 16), fg: (235, 240, 255),
+            muted: (148, 158, 184), line: (26, 32, 52), field: (8, 10, 20),
+            accent: (170, 190, 255), sky_top: (1, 2, 6), sky_bottom: (4, 6, 16),
+            horizon: (2, 3, 8),
+        },
         "hitam" => ThemePalette {
             bg: (0, 0, 0), bg2: (8, 10, 14), fg: (242, 245, 250),
             muted: (158, 170, 188), line: (34, 40, 52), field: (12, 15, 22),
@@ -4849,17 +4890,21 @@ pub fn home_scene(hour: u16, minute: u16, ram_mb: u64, ram_limit_mb: u64) -> Hom
     // Bintang pudar sampai 40% saat RAM penuh: kosongnya
     // berkurang terasa, tapi langit tidak pernah mati.
     let star_permille = (base_stars * (1000 - ram_permille as u32 * 3 / 5) / 1000) as u16;
-    // Benda langit: matahari 06.00-18.00, bulan sisanya,
-    // busur parabola rendah di kanan-atas sampai kiri.
+    // Benda langit: matahari 04.30-19.00, bulan sisanya.
+    // Kedua busur bertemu persis di ujungnya (matahari
+    // terbit x=100, terbenam x=900; bulan mulai di titik
+    // terbenam dan berakhir di titik terbit, tinggi
+    // ujung sama), jadi tidak ada lompatan posisi di
+    // 04.29->04.30 maupun 18.59->19.00.
+    let arc_y = |t: f64| 320.0 - 240.0 * (1.0 - (2.0 * t - 1.0).powi(2));
     let (x, y) = if (270..1140).contains(&mins) {
-        // Busur matahari fajar-siang-senja utuh, tidak
-        // pernah berjalan mundur di ujung fase.
         let t = (mins - 270) as f64 / 870.0;
-        (100.0 + 800.0 * t, 320.0 - 240.0 * (1.0 - (2.0 * t - 1.0).powi(2)))
+        (100.0 + 800.0 * t, arc_y(t))
     } else {
-        let night = if mins >= 1080 { mins - 1080 } else { mins + 360 };
-        let t = night as f64 / 720.0;
-        (880.0 - 760.0 * t, 300.0 - 220.0 * (1.0 - (2.0 * t - 1.0).powi(2)))
+        // Malam 19.00-04.30 = 570 menit.
+        let night = if mins >= 1140 { mins - 1140 } else { mins + 300 };
+        let t = night as f64 / 570.0;
+        (900.0 - 800.0 * t, arc_y(t))
     };
     HomeScene {
         phase,
@@ -4879,6 +4924,74 @@ pub fn mix_rgb(a: Rgb, b: Rgb, permille: u16) -> Rgb {
     (c(a.0, b.0), c(a.1, b.1), c(a.2, b.2))
 }
 
+/// Format wallpaper dari magic bytes awal berkas, bukan
+/// dari ekstensi nama: PNG/JPG/BMP saja yang diterima,
+/// berkas GIF/WebP yang diganti namanya jadi .png
+/// ditolak, dan ekstensi salinan di folder profil
+/// mengikuti format aslinya. None = bukan ketiganya.
+pub fn wallpaper_format_from_magic(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]) {
+        Some("png")
+    } else if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        Some("jpg")
+    } else if bytes.starts_with(b"BM") && bytes.len() >= 26 {
+        Some("bmp")
+    } else {
+        None
+    }
+}
+
+/// Path wallpaper settings hanya boleh menunjuk salinan
+/// `wallpaper.<png|jpg|jpeg|bmp>` persis di folder
+/// profil aktif: settings hasil edit tangan tidak boleh
+/// membuat Hampa membaca (decode) atau menghapus berkas
+/// sembarang lewat jalur wallpaper. Perbandingan string
+/// murni (pemisah `\\` dan `/` disamakan, huruf besar/
+/// kecil diabaikan seperti filesystem Windows) supaya
+/// bisa dites di platform mana pun; `..` dan subfolder
+/// tidak lolos karena folder induknya harus persis.
+pub fn wallpaper_path_allowed(path: &str, profile_dir: &str) -> bool {
+    let norm = |v: &str| {
+        v.trim()
+            .replace('\\', "/")
+            .trim_end_matches('/')
+            .to_ascii_lowercase()
+    };
+    let path = norm(path);
+    let dir = norm(profile_dir);
+    if dir.is_empty() {
+        return false;
+    }
+    let Some(file) = path
+        .strip_prefix(&dir)
+        .and_then(|rest| rest.strip_prefix('/'))
+    else {
+        return false;
+    };
+    matches!(
+        file,
+        "wallpaper.png" | "wallpaper.jpg" | "wallpaper.jpeg" | "wallpaper.bmp"
+    )
+}
+
+/// Ukuran cache wallpaper terdecode: sisi terpanjang
+/// dibatasi supaya bitmap 24 megapiksel tidak menahan
+/// ~96 MB RAM selama proses hidup; di bawah lapisan
+/// tint tema 80% penurunan ini tidak terlihat, dan
+/// gambar yang sudah kecil tidak diubah.
+pub fn wallpaper_cache_dims(width: u32, height: u32) -> (u32, u32) {
+    const MAX_EDGE: u32 = 2560;
+    let longest = width.max(height);
+    if longest <= MAX_EDGE || longest == 0 {
+        return (width, height);
+    }
+    let scale = MAX_EDGE as f64 / longest as f64;
+    (
+        ((width as f64 * scale).round() as u32).max(1),
+        ((height as f64 * scale).round() as u32).max(1),
+    )
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Settings {
@@ -4887,13 +5000,20 @@ pub struct Settings {
     /// diturunkan dari dark saat sanitized, lalu dark
     /// selalu mengikuti tema supaya jalur lama yang
     /// membaca dark tidak pernah beda pendapat.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_string_or_empty")]
     pub theme: String,
+    /// Tema gelap terakhir sebelum sakelar Mode gelap
+    /// dimatikan: mematikan lalu menyalakan lagi kembali
+    /// ke tema gelap yang sama (hitam/hutan/senja tidak
+    /// hilang jadi malam). Kosong/tidak sah berarti
+    /// malam. Diisi hanya jalur sakelar itu.
+    #[serde(default, deserialize_with = "de_string_or_empty")]
+    pub theme_dark_last: String,
     /// Wallpaper beranda pilihan user: path berkas
     /// salinan di folder profil. Kosong = langit
     /// prosedural. Berkas hilang/rusak jatuh kembali
     /// ke langit, tidak pernah menghalangi beranda.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_string_or_empty")]
     pub wallpaper: String,
     pub lang: String,
     pub memory_limit_mb: u64,
@@ -4971,6 +5091,7 @@ impl Default for Settings {
         Self {
             dark: true,
             theme: String::new(),
+            theme_dark_last: String::new(),
             wallpaper: String::new(),
             lang: "id".into(),
             memory_limit_mb: 1024,
@@ -5037,21 +5158,30 @@ fn clean_site_zoom(raw: Vec<serde_json::Value>) -> Vec<serde_json::Value> {
 fn clean_adblock_exceptions(
     raw: Vec<serde_json::Value>,
 ) -> Vec<serde_json::Value> {
+    // Jalan dari belakang dan berhenti sesudah batas
+    // entri unik tercapai: daftar mentah hasil edit
+    // tangan bisa jauh lebih besar dari batas, dan
+    // retain per entri atas daftar tak terbatas itu
+    // kuadratik. Hasilnya sama persis dengan cara lama
+    // (dedupe kemunculan terakhir menang, 200 entri
+    // dengan kemunculan terakhir paling baru disimpan,
+    // urutan tertua di depan).
     let mut out: Vec<String> = Vec::new();
-    for e in &raw {
+    for e in raw.iter().rev() {
+        if out.len() >= ADBLOCK_EXCEPTION_MAX_ENTRIES {
+            break;
+        }
         let Some(host) = e
             .as_str()
             .and_then(canonical_adblock_exception_host)
         else {
             continue;
         };
-        out.retain(|x| x != &host);
-        out.push(host);
+        if !out.contains(&host) {
+            out.push(host);
+        }
     }
-    if out.len() > ADBLOCK_EXCEPTION_MAX_ENTRIES {
-        let drop = out.len() - ADBLOCK_EXCEPTION_MAX_ENTRIES;
-        out.drain(..drop);
-    }
+    out.reverse();
     out.into_iter().map(serde_json::Value::String).collect()
 }
 
@@ -5365,6 +5495,9 @@ impl Settings {
             self.theme = if self.dark { "malam".into() } else { "terang".into() };
         }
         self.dark = theme_is_dark(&self.theme);
+        if !theme_is_dark(&self.theme_dark_last) {
+            self.theme_dark_last.clear();
+        }
         self.wallpaper = self.wallpaper.trim().to_string();
         if self.wallpaper.chars().count() > 1024
             || self.wallpaper.chars().any(|c| c.is_control())
@@ -5668,8 +5801,37 @@ impl Settings {
         }
     }
 
+    /// Sakelar Mode gelap: tema gelap apa pun pergi ke
+    /// pasangan terangnya (senja ke kertas, sisanya ke
+    /// terang) sambil mengingat tema gelapnya; tema
+    /// terang kembali ke tema gelap terakhir yang
+    /// diingat (kertas tanpa ingatan ke senja, terang
+    /// tanpa ingatan ke malam). Hitam/hutan tidak
+    /// pernah hilang diam-diam jadi malam.
+    pub fn toggle_dark_theme(&mut self) {
+        let current = self.theme_id();
+        if theme_is_dark(current) {
+            self.theme_dark_last = current.into();
+            self.theme = if current == "senja" {
+                "kertas".into()
+            } else {
+                "terang".into()
+            };
+        } else if theme_is_dark(&self.theme_dark_last) {
+            self.theme = self.theme_dark_last.clone();
+        } else {
+            self.theme = if current == "kertas" {
+                "senja".into()
+            } else {
+                "malam".into()
+            };
+        }
+        self.dark = theme_is_dark(&self.theme);
+    }
+
     pub fn accent(&self) -> &'static str {
         match self.theme_id() {
+            "void" => "#aabeff",
             "hitam" => "#60cdff",
             "senja" => "#ffa658",
             "hutan" => "#5ce0a4",
@@ -18784,7 +18946,23 @@ mod tests {
         let f = adblock_filters();
         assert!(f.contains(&"*://doubleclick.net*".to_string()));
         assert!(f.contains(&"*://*.doubleclick.net*".to_string()));
-        assert_eq!(f.len(), BLOCKED_DOMAINS.len() * 2);
+        // Userinfo tidak boleh meloloskan host terblokir
+        // dari filter: pola *@ menjangkau bentuk itu,
+        // handler tetap memeriksa host persisnya.
+        assert!(f.contains(&"*://*@*".to_string()));
+        assert_eq!(f.len(), BLOCKED_DOMAINS.len() * 2 + 1);
+        assert!(should_block_subresource(
+            "https://x@ads.doubleclick.net/x.js",
+            false
+        ));
+        assert!(should_block_subresource(
+            "https://user:pass@doubleclick.net/x.js",
+            false
+        ));
+        assert!(!should_block_subresource(
+            "https://doubleclick.net@evil.example/x.js",
+            false
+        ));
         assert!(should_block_subresource(
             "https://ads.doubleclick.net:8443/x.js",
             false
@@ -19268,6 +19446,31 @@ mod tests {
         assert_eq!(list.len(), ADBLOCK_EXCEPTION_MAX_ENTRIES);
         assert!(!list.contains(&"s0.example.com".to_string()));
         assert!(list.contains(&"s204.example.com".to_string()));
+        // Bersarang: menghapus entri paling spesifik
+        // menyisakan entri induk, toast wajib jujur situs
+        // masih dikecualikan, bukan adblock aktif lagi.
+        let mut nested = parse_settings(
+            r#"{"adblock_exceptions":["example.com","sub.example.com"]}"#,
+        );
+        assert_eq!(
+            nested.toggle_adblock_exception("https://a.sub.example.com/"),
+            Some(false)
+        );
+        let sisa = nested
+            .adblock_exception_entry_for_url("https://a.sub.example.com/")
+            .unwrap_or_default();
+        assert_eq!(sisa, "example.com");
+        let toast = adblock_toggle_toast(false, false, &sisa);
+        assert!(toast.contains("tetap dikecualikan"), "{toast}");
+        assert!(adblock_toggle_toast(false, false, "")
+            .contains("aktif lagi"));
+        // Daftar mentah raksasa dibatasi sebelum dedupe:
+        // hasil tetap 200 entri terakhir yang unik.
+        let raksasa: Vec<serde_json::Value> = (0..50_000)
+            .map(|i| serde_json::json!(format!("s{}.example.com", i % 1000)))
+            .collect();
+        let bersih = clean_adblock_exceptions(raksasa);
+        assert_eq!(bersih.len(), ADBLOCK_EXCEPTION_MAX_ENTRIES);
         // Roundtrip JSON settings utuh.
         let json = serde_json::to_string(&s).unwrap();
         let balik = parse_settings(&json);
@@ -19377,13 +19580,14 @@ mod tests {
         assert!(!s.dark);
         let s = Settings { theme: "hitam".into(), dark: false, ..Default::default() }.sanitized();
         assert!(s.dark);
-        // tema asing jatuh ke turunan dark, siklus utuh 6
+        // tema asing jatuh ke turunan dark, siklus utuh 7
         let s = Settings { theme: "ngawur".into(), dark: false, ..Default::default() }.sanitized();
         assert_eq!(s.theme, "terang");
         let mut id = "malam";
-        for _ in 0..6 { id = next_theme(id); }
+        for _ in 0..7 { id = next_theme(id); }
         assert_eq!(id, "malam");
-        assert_eq!(THEMES.len(), 6);
+        assert_eq!(THEMES.len(), 7);
+        assert!(theme_is_dark("void") && theme_label("void", false) == "Void");
         assert!(theme_is_dark("senja") && theme_is_dark("hutan"));
         assert!(!theme_is_dark("terang") && !theme_is_dark("kertas"));
         // wallpaper: kontrol/panjang dibuang, path wajar utuh
@@ -19391,6 +19595,53 @@ mod tests {
         assert_eq!(s.wallpaper, "C:\\gambar\\langit.png");
         let s = Settings { wallpaper: "a\nb".into(), ..Default::default() }.sanitized();
         assert!(s.wallpaper.is_empty());
+        // Sakelar Mode gelap mengingat tema gelapnya:
+        // hitam/hutan/senja kembali persis, tidak hilang.
+        for gelap in ["malam", "void", "hitam", "senja", "hutan"] {
+            let mut s = Settings { theme: gelap.into(), ..Default::default() }.sanitized();
+            s.toggle_dark_theme();
+            assert!(!s.dark, "{gelap} ke terang");
+            s.toggle_dark_theme();
+            assert_eq!(s.theme, gelap);
+            assert!(s.dark);
+        }
+        // Tipe salah di theme/wallpaper hanya menjatuhkan
+        // field itu, pengaturan lain tetap terbaca.
+        let s = parse_settings(
+            r#"{"lang":"en","theme":42,"wallpaper":{"x":1},"memory_limit_mb":1536}"#,
+        );
+        assert_eq!(s.lang, "en");
+        assert_eq!(s.memory_limit_mb, 1536);
+        assert!(s.wallpaper.is_empty());
+        assert_eq!(s.theme, "malam");
+        // Magic bytes menentukan format, bukan ekstensi.
+        assert_eq!(
+            wallpaper_format_from_magic(&[0x89, b'P', b'N', b'G', 13, 10, 26, 10, 0]),
+            Some("png")
+        );
+        assert_eq!(wallpaper_format_from_magic(&[0xff, 0xd8, 0xff, 0xe0]), Some("jpg"));
+        assert_eq!(wallpaper_format_from_magic(b"BM123456789012345678901234"), Some("bmp"));
+        assert_eq!(wallpaper_format_from_magic(b"GIF89a......"), None);
+        assert_eq!(wallpaper_format_from_magic(b"RIFF....WEBP"), None);
+        // Path wallpaper hanya salinan di folder profil aktif.
+        let dir = r"C:\Users\x\AppData\Roaming\Hampa";
+        assert!(wallpaper_path_allowed(
+            r"C:\Users\x\AppData\Roaming\Hampa\wallpaper.png", dir));
+        assert!(wallpaper_path_allowed(
+            r"c:\users\x\appdata\roaming\hampa\WALLPAPER.JPG", dir));
+        assert!(!wallpaper_path_allowed(r"C:\Windows\win.ini", dir));
+        assert!(!wallpaper_path_allowed(
+            r"C:\Users\x\AppData\Roaming\Hampa\..\wallpaper.png", dir));
+        assert!(!wallpaper_path_allowed(
+            r"C:\Users\x\AppData\Roaming\Hampa\sub\wallpaper.png", dir));
+        assert!(!wallpaper_path_allowed(
+            r"C:\Users\x\AppData\Roaming\Hampa\settings.json", dir));
+        assert!(!wallpaper_path_allowed(
+            r"C:\Users\x\AppData\Roaming\Hampa2\wallpaper.png", dir));
+        // Cache terdecode dibatasi sisi terpanjangnya.
+        assert_eq!(wallpaper_cache_dims(800, 600), (800, 600));
+        assert_eq!(wallpaper_cache_dims(6000, 4000), (2560, 1707));
+        assert_eq!(wallpaper_cache_dims(1000, 8000), (320, 2560));
     }
 
     #[test]
@@ -19448,6 +19699,22 @@ mod tests {
             < home_scene(16, 0, 0, 1024).celestial_x_permille);
         assert!(home_scene(0, 0, 0, 1024).celestial_y_permille
             < home_scene(19, 0, 0, 1024).celestial_y_permille);
+        // Tidak ada lompatan di batas fajar/senja:
+        // posisi menit sebelum dan sesudah batas berdekatan.
+        for (h1, m1, h2, m2) in [(4, 29, 4, 30), (18, 59, 19, 0)] {
+            let a = home_scene(h1, m1, 0, 1024);
+            let b = home_scene(h2, m2, 0, 1024);
+            assert!(
+                a.celestial_x_permille.abs_diff(b.celestial_x_permille) <= 3,
+                "{h1}:{m1} x={} -> {h2}:{m2} x={}",
+                a.celestial_x_permille, b.celestial_x_permille
+            );
+            assert!(
+                a.celestial_y_permille.abs_diff(b.celestial_y_permille) <= 3,
+                "{h1}:{m1} y={} -> {h2}:{m2} y={}",
+                a.celestial_y_permille, b.celestial_y_permille
+            );
+        }
         // jam rusak diklem, tidak panik
         let _ = home_scene(99, 99, u64::MAX, 1);
         assert_eq!(mix_rgb((0, 0, 0), (100, 200, 255), 0), (0, 0, 0));
