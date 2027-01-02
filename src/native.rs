@@ -1701,7 +1701,7 @@ unsafe fn paint_void_galaxy(hdc: HDC, w: i32, top: i32, hh: i32) {
     }
     let _ = GdipSetSmoothingMode(graphics, SmoothingModeAntiAlias);
     let cx = w as f32 / 2.0;
-    let cy = top as f32 + hh as f32 * 0.40;
+    let cy = top as f32 + hh as f32 * 0.54;
     let _ = GdipTranslateWorldTransform(graphics, cx, cy, MatrixOrderPrepend);
     let _ = GdipRotateWorldTransform(graphics, -8.0, MatrixOrderPrepend);
     let gw = w as f32 * 0.80;
@@ -1715,11 +1715,11 @@ unsafe fn paint_void_galaxy(hdc: HDC, w: i32, top: i32, hh: i32) {
     };
     // Pijar luar ke inti: lapisan menyusut, alfa naik,
     // warna biru pudar ke putih.
-    for i in 0..28 {
-        let t = i as f32 / 27.0;
+    for i in 0..56 {
+        let t = i as f32 / 55.0;
         let ew = gw * (1.0 - t * 0.86);
         let eh = gh * (1.0 - t * 0.80);
-        let alpha = (6.0 + t * t * 90.0) as u32;
+        let alpha = (3.0 + t * t * 46.0) as u32;
         let (r, g, b) = (
             (120.0 + t * 135.0) as u32,
             (140.0 + t * 115.0) as u32,
@@ -1728,8 +1728,8 @@ unsafe fn paint_void_galaxy(hdc: HDC, w: i32, top: i32, hh: i32) {
         fill_ellipse(-ew / 2.0, -eh / 2.0, ew, eh, (alpha << 24) | (r << 16) | (g << 8) | b);
     }
     // Inti terang padat.
-    fill_ellipse(-gw * 0.13, -gh * 0.20, gw * 0.26, gh * 0.40, (235u32 << 24) | 0xF4F7FF);
-    fill_ellipse(-gw * 0.07, -gh * 0.12, gw * 0.14, gh * 0.24, (255u32 << 24) | 0xFFFFFF);
+    fill_ellipse(-gw * 0.11, -gh * 0.16, gw * 0.22, gh * 0.32, (190u32 << 24) | 0xF4F7FF);
+    fill_ellipse(-gw * 0.055, -gh * 0.09, gw * 0.11, gh * 0.18, (235u32 << 24) | 0xFFFFFF);
     // Jalur debu gelap memotong bawah inti, ciri galaksi
     // pipih dilihat dari samping.
     for i in 0..10 {
