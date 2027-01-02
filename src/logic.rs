@@ -4084,6 +4084,22 @@ pub fn parse_settings(text: &str) -> Settings {
         .unwrap_or_default()
 }
 
+/// Bahasa UI pertama jalan dari locale sistem (mis. "id-ID",
+/// "en-US"): Indonesia hanya bila bahasa utamanya id, selain
+/// itu Inggris. Pilihan manual tersimpan tidak lewat sini.
+pub fn ui_lang_from_locale(locale: &str) -> &'static str {
+    let primary = locale
+        .split(['-', '_', '.'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if primary == "id" || primary == "in" {
+        "id"
+    } else {
+        "en"
+    }
+}
+
 fn nullify_nonfinite_tokens(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
@@ -17836,6 +17852,12 @@ mod tests {
         );
         // Settings lama tanpa sakelar berarti mati;
         // sakelar menyala terbaca apa adanya.
+        // Bahasa pertama jalan ikut locale sistem.
+        assert_eq!(ui_lang_from_locale("id-ID"), "id");
+        assert_eq!(ui_lang_from_locale("in_ID"), "id");
+        assert_eq!(ui_lang_from_locale("en-US"), "en");
+        assert_eq!(ui_lang_from_locale("de-DE"), "en");
+        assert_eq!(ui_lang_from_locale(""), "en");
         assert!(!parse_settings(r#"{"dark":true}"#).always_punycode);
         assert!(parse_settings(r#"{"always_punycode":true}"#).always_punycode);
         // Judul cadangan riwayat host+path ikut tampilan.

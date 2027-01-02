@@ -5,6 +5,7 @@ use crate::logic::{
     export_bookmarks_html, export_history_html,
     host_of,
     parse_bookmark_import, parse_settings, reading_list_url_ok, resolve_bookmark_index,
+    ui_lang_from_locale,
     resolve_history_index, resolve_reading_index, validate_bookmark_edit,
     BookmarkEditError, Settings, MAX_READING_ENTRIES, MAX_READING_TITLE_CHARS,
 };
@@ -20,6 +21,30 @@ use std::path::{Path, PathBuf};
 /// isi apa adanya, tidak diklaim terenkripsi.
 const PROFILE_ENVELOPE_KEY: &str = "hampa_dpapi_v1";
 const PROFILE_ENTROPY: &[u8] = b"Hampa profile v1";
+
+/// Locale pengguna Windows (mis. "id-ID") buat bahasa UI
+/// pertama jalan. Gagal deteksi berarti string kosong dan
+/// pemetaan jatuh ke Inggris. Luar Windows pakai LANG
+/// (jalur tes logika saja).
+fn system_locale() -> String {
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetUserDefaultLocaleName(buf: *mut u16, len: i32) -> i32;
+        }
+        let mut buf = [0u16; 85];
+        let n = unsafe { GetUserDefaultLocaleName(buf.as_mut_ptr(), buf.len() as i32) };
+        if n > 1 {
+            return String::from_utf16_lossy(&buf[..(n as usize - 1)]);
+        }
+        String::new()
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var("LANG").unwrap_or_default()
+    }
+}
 
 fn base64_encode(data: &[u8]) -> String {
     const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -1401,7 +1426,16 @@ impl Store {
         // (termasuk token NaN/Infinity), bukan default se-file.
         let settings_read = read_profile(&dir.join("settings.json"));
         if settings_read.decrypt_failed && !quarantine_corrupt_file(&dir.join("settings.json")) { blocked.push("settings.json".to_string()); }
-        let settings = settings_read.plain.map(|t| parse_settings(&t)).unwrap_or_default();
+        // Pertama jalan (belum ada settings.json): bahasa UI
+        // ikut locale Windows. Pilihan manual tersimpan di
+        // berkas selalu menang karena jalur ini tidak jalan.
+        let settings = match settings_read.plain {
+            Some(t) => parse_settings(&t),
+            None => Settings {
+                lang: ui_lang_from_locale(&system_locale()).into(),
+                ..Settings::default()
+            },
+        };
         for name in ["settings.json","bookmarks.json","history.json","reading-list.json","session.json",SESSION_BACKUP,SESSION_CORRUPT] {
             if dir.join(name).exists() && !migrate_profile_file(&dir.join(name)) {
                 rewrites_ok = false;
